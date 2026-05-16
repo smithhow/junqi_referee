@@ -88,25 +88,27 @@ class ColorDetector {
       final s = hsv.s;
       final v = hsv.v;
 
-      // Black: very low value (dark)
-      if (v < 0.35) {
+      // Black: very low value (dark) - 军棋红黑，黑色棋子
+      if (v < 0.45) {
         black++;
         continue;
       }
 
-      // White: low saturation, high value
-      if (s < 0.15 && v > 0.75) {
+      // White: 更严格的高亮度白色判断
+      if (s < 0.05 && v > 0.9) {
         white++;
         continue;
       }
 
-      // Skip low saturation (gray-ish)
-      if (s < 0.25) continue;
+      // Skip very low saturation (gray-ish) - 降低阈值
+      if (s < 0.08) continue;
 
-      // Classify by hue
-      if ((h >= 345 || h < 20) || (h >= 330 && s > 0.5)) {
+      // Classify by hue - 红黑军棋，更宽松的红色范围
+      if ((h >= 340 || h < 25) || (h >= 320 && s > 0.4)) {
+        // 红色棋子（军棋通常是红色）
         red++;
-      } else if (h >= 200 && h < 260) {
+      } else if (h >= 190 && h < 270) {
+        // 蓝色棋子 - 扩大范围
         blue++;
       } else if (h >= 80 && h < 160) {
         green++;

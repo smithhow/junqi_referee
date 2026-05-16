@@ -21,8 +21,8 @@ class RectangleDetection {
         final r1 = rectangles[i];
         final r2 = rectangles[j];
         final ratio = math.min(r1.area, r2.area) / math.max(r1.area, r2.area);
-        // 大小接近 (比例 > 0.5)
-        if (ratio > 0.5) {
+        // 大小接近 (比例 > 0.35，放宽条件)
+        if (ratio > 0.35) {
           return true;
         }
       }

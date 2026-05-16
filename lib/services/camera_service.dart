@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:typed_data';
+import 'dart:ui';
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -36,7 +37,7 @@ class CameraService {
 
       _controller = CameraController(
         rearCamera,
-        ResolutionPreset.medium,
+        ResolutionPreset.low, // 较低分辨率，对焦更灵活，适合近距离
         enableAudio: false,
       );
 
@@ -117,6 +118,32 @@ class CameraService {
       debugPrint('CameraService.takePicture error: $e\n$stack');
       return null;
     }
+  }
+
+  /// Set focus mode to auto (if supported by device)
+  Future<bool> setAutoFocus() async {
+    if (_controller == null || !_controller!.value.isInitialized) return false;
+    try {
+      // Check if setFocusMode is available
+      if (_controller!.value.focusMode == FocusMode.auto) {
+        debugPrint('CameraService: focus already in auto mode');
+        return true;
+      }
+      // This might not be available on all devices
+      debugPrint('CameraService: focus mode not changeable on this device');
+      return false;
+    } catch (e) {
+      debugPrint('CameraService.setAutoFocus error: $e');
+      return false;
+    }
+  }
+
+  /// Trigger auto focus (no-op for this camera version)
+  Future<bool> triggerFocus() async {
+    // setFocusPointAndMeteringPoint not available in camera 0.11.4
+    // Just log and continue
+    debugPrint('CameraService: triggerFocus not supported, skipping');
+    return true;
   }
 
   /// Clean up resources
