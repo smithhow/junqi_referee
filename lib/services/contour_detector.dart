@@ -19,7 +19,7 @@ class ScanParams {
 
   const ScanParams({
     this.rowDiffRatioThreshold = 0.30,
-    this.diffThreshold = 20,  // 提高到20减少误报
+    this.diffThreshold = 18,  // 降低到18更容易检测到
     this.areaThreshold = 1300,
     this.coverageThreshold = 0.25,
     this.regionMinArea = 15000,
@@ -30,7 +30,7 @@ class ScanParams {
   static List<ScanParams> generateGrid() {
     final List<ScanParams> params = [];
     // 测试不同组合
-    for (final diff in [20, 22, 25, 28, 30]) {
+    for (final diff in [15, 18, 20, 22, 25]) {
       for (final area in [1000, 1300, 1600, 2000]) {
         for (final coverage in [0.25, 0.30, 0.35]) {
           for (final ratio in [0.30, 0.35, 0.40]) {

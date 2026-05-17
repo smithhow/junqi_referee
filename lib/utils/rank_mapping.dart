@@ -41,28 +41,77 @@ class RankMapping {
       }
     }
 
-    // 单字匹配（有些棋子可能只识别出一个字）
-    // 司→司令, 军→军长, 师→师长, 旅→旅长, 团→团长
-    // 营→营长, 连→连长, 排→排长, 工→工兵
-    // 炸→炸弹, 地→地雷, 旗→军旗
-    const singleCharMap = <String, Rank>{
-      '司': Rank.commander,
-      '军': Rank.general,
-      '师': Rank.divisionCommander,
-      '旅': Rank.brigadeCommander,
-      '团': Rank.regimentCommander,
-      '营': Rank.battalionCommander,
-      '连': Rank.companyCommander,
+    // 关键词列表：用于从乱码中提取有效字符
+    // OCR可能返回 "鍥㈠崱" 这样的乱码，需要提取其中的有效字符
+    const rankKeywords = {
+      // 司令
+      '司', '閾', '令',
+      // 师长
+      '师', '甯傞',
+      // 旅长 (旅的乱码: 鍥, 浠)
+      '旅', '鍥', '浠',
+      // 团长 (团的乱码: 闀, 銆, 楼, 銆?)
+      '团', '闀', '銆', '楼',
+      // 营长
+      '营', '甯堥',
+      // 连长
+      '连', '鍐涢',
+      // 排长
+      '排',
+      // 工兵
+      '工', '兵', '宸ユ',
+      // 炸弹
+      '炸', '弹', '鏃犵',
+      // 地雷 (地的乱码: 鍦)
+      '地', '雷', '鍦',
+      // 军旗
+      '旗', '鍐版',
+    };
+    
+    const keywordToRank = {
+      // 司令
+      '司': Rank.commander, '閾': Rank.commander, '令': Rank.commander,
+      // 师长
+      '师': Rank.divisionCommander, '甯傞': Rank.divisionCommander,
+      // 旅长
+      '旅': Rank.brigadeCommander, '鍥': Rank.brigadeCommander, 
+      '浠': Rank.brigadeCommander,
+      // 团长
+      '团': Rank.regimentCommander, '闀': Rank.regimentCommander, 
+      '銆': Rank.regimentCommander, '楼': Rank.regimentCommander,
+      // 营长
+      '营': Rank.battalionCommander, '甯堥': Rank.battalionCommander,
+      // 连长
+      '连': Rank.companyCommander, '鍐涢': Rank.companyCommander,
+      // 排长
       '排': Rank.platoonCommander,
-      '工': Rank.engineer,
-      '炸': Rank.bomb,
-      '地': Rank.landmine,
-      '旗': Rank.flag,
+      // 工兵
+      '工': Rank.engineer, '兵': Rank.engineer, '宸ユ': Rank.engineer,
+      // 炸弹
+      '炸': Rank.bomb, '弹': Rank.bomb, '鏃犵': Rank.bomb,
+      // 地雷
+      '地': Rank.landmine, '雷': Rank.landmine, '鍦': Rank.landmine,
+      // 军旗
+      '旗': Rank.flag, '鍐版': Rank.flag,
     };
 
-    if (trimmed.length == 1 && singleCharMap.containsKey(trimmed)) {
+    // 从乱码中提取有效字符 - 遍历OCR文本，查找已知关键词
+    for (int i = 0; i < trimmed.length; i++) {
+      for (int len = 3; len >= 1; len--) {
+        if (i + len <= trimmed.length) {
+          final sub = trimmed.substring(i, i + len);
+          if (keywordToRank.containsKey(sub)) {
+            debugPrint('RankMapping: keyword extracted: $sub from $trimmed');
+            return keywordToRank[sub]!;
+          }
+        }
+      }
+    }
+
+    // 回退：单字精确匹配
+    if (trimmed.length == 1 && keywordToRank.containsKey(trimmed)) {
       debugPrint('RankMapping: single char match: $trimmed');
-      return singleCharMap[trimmed]!;
+      return keywordToRank[trimmed]!;
     }
 
     // 模糊匹配：OCR可能有编码问题，尝试基于乱码特征匹配
@@ -73,15 +122,29 @@ class RankMapping {
       '鍐涢暱': Rank.companyCommander,   // 连长
       '甯堥暱': Rank.battalionCommander, // 营长
       '宸ュ叺': Rank.engineer,           // 工兵
+      '宸ュ': Rank.engineer,              // 工兵乱码
+      '宸ュ叿': Rank.engineer,           // 工兵乱码
       '鍖呭皵': Rank.commander,          // 司令
       '鍐抽暱': Rank.general,            // 军长
       '甯傞暱': Rank.divisionCommander,  // 师长
       '鏃犵嚎': Rank.bomb,              // 炸弹
       '鍦伴収': Rank.landmine,          // 地雷
+      '鍦板?': Rank.landmine,           // 地雷乱码
+      '鍦板': Rank.landmine,            // 地雷乱码
+      '鍦伴': Rank.landmine,            // 地雷乱码
       '鍐版潈': Rank.flag,              // 军旗
       // 旅长/团长的OCR乱码
       '鍥介暱': Rank.brigadeCommander,   // 旅长乱码
       '鍥介': Rank.brigadeCommander,     // 旅长乱码
+      '楼鍥': Rank.brigadeCommander,     // 旅长乱码
+      '鍥?': Rank.brigadeCommander,       // 旅长乱码
+      '鍥?': Rank.brigadeCommander,       // 旅长乱码
+      '楼鍥': Rank.brigadeCommander,       // 旅长乱码
+      '鍥㈠': Rank.brigadeCommander,    // 旅长乱码
+      '鍥㈠崱': Rank.brigadeCommander,  // 旅长乱码
+      '-鍥': Rank.brigadeCommander,      // 旅长乱码
+      '-鍥?': Rank.brigadeCommander,    // 旅长乱码
+      '澶?': Rank.brigadeCommander,     // 旅长乱码
       '浠佸暱': Rank.regimentCommander, // 团长乱码
       '銆岄暱': Rank.regimentCommander,  // 团长乱码
       '銆': Rank.regimentCommander,      // 团长乱码

@@ -138,7 +138,7 @@ class _HomeScreenState extends State<HomeScreen> {
     // 限制检测频率
     final now = DateTime.now();
     if (_lastDetectionTime != null &&
-        now.difference(_lastDetectionTime!).inMilliseconds < 1000) {
+        now.difference(_lastDetectionTime!).inMilliseconds < 500) {
       return;
     }
     _lastDetectionTime = now;
@@ -166,13 +166,13 @@ class _HomeScreenState extends State<HomeScreen> {
       // 触发UI刷新显示检测信息
       if (mounted) setState(() {});
       
-      // 使用 hasTwoSimilarRegions 判断，连续4次检测到才触发（减少误报）
+      // 使用 hasTwoSimilarRegions 判断，连续2次检测到就触发（加速）
       if (result != null && result.hasTwoSimilarRegions) {
         _detectionCount++;
-        debugPrint('Contour detection: $_detectionCount / 4, regions=${result.regionCount}, hasTwoSimilar=${result.hasTwoSimilarRegions}');
+        debugPrint('Contour detection: $_detectionCount / 2, regions=${result.regionCount}, hasTwoSimilar=${result.hasTwoSimilarRegions}');
         
-        if (_detectionCount >= 4) {
-          // 连续4次检测到目标才触发
+        if (_detectionCount >= 2) {
+          // 连续2次检测到目标
           debugPrint('Target detected, triggering capture!');
           _stopAutoDetection();
           _triggerAutoCapture();
