@@ -9,8 +9,15 @@ class AppConstants {
   static const double ttsVolume = 1.0;
 
   // 欢迎/告别语
-  static const String welcomeSpeech = '欢迎使用军棋裁判';
-  static const String welcomeDisplay = '欢迎使用军棋裁判\n将手机倒扣在桌面即可开始';
+  static const String welcomeSpeech = '报告，陆战棋裁判就位，让我见证你们的韬略、胆魄和战争吧；一各位要遵守陆战棋的规则，不能耍赖，不准偷看；二点击"战争开始"后请倒扣手机；三叫杀时，请将两个子面朝下移到镜头上方8-10cm处，等待裁决。';
+  static const String welcomeDisplay = '使用说明：\n'
+      '1. 遵守陆战棋规则，不能耍赖，不准偷看\n'
+      '2. 点击"战争开始"后，请倒扣手机于桌面\n'
+      '3. 叫杀时，将两子面朝下，置于镜头上方约8-10cm处\n'
+      '4. 等待语音播报裁决结果';
+  static const String ttsFlipPhone = '现在请倒扣手机';
+  static const String ttsCharge = '可以开始冲锋陷阵了';
+  static const String ttsDetectionDone = '检测成功';
   static const String goodbyeSpeech = '感谢使用军棋裁判，再见！';
   static const String goodbyeDisplay = '感谢使用，再见！';
 

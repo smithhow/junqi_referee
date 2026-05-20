@@ -1,4 +1,5 @@
 import 'piece.dart';
+import 'rank.dart';
 
 /// 一次碰撞的裁决结果
 class BattleResult {
@@ -24,22 +25,35 @@ class BattleResult {
     this.isFlagCaptured = false,
   });
 
+  /// 是否军棋（军旗）被拔
+  bool get isFlagCapturedKilled {
+    return isFlagCaptured;
+  }
+
+  /// 军棋被拔方（如果有）
+  String? get flagKilledSide {
+    if (!isFlagCapturedKilled || loser == null) return null;
+    return loser!.color.label;
+  }
+
   /// 生成播报文本
   String get announcement {
     final aColor = attacker.color.label;
     final dColor = defender.color.label;
 
-    if (isFlagCaptured && winner != null) {
-      return '$aColor胜！${winner!.color.label}方全军覆没！';
+    // 军棋被拔，战争结束
+    if (isFlagCaptured && loser != null) {
+      return '${loser!.color.label}方军棋被拔';
     }
 
+    // 同归于尽
     if (isTie) {
-      return '$aColor vs $dColor，同归于尽！';
+      return '$aColor vs $dColor，同归于尽';
     }
 
+    // 某方获胜
     if (winner != null) {
-      final wColor = winner!.color.label;
-      return '$aColor vs $dColor，$wColor胜！';
+      return '${winner!.color.label}胜';
     }
 
     return '裁决失败';

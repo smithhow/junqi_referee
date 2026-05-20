@@ -119,36 +119,83 @@ class RankMapping {
     // 閾佸皵 → 司令, 鍐抽暱 → 军长, 甯傞暱 → 师长
     // 鍥介暱 → 旅长, 銆岄暱H → 团长 (OCR乱码)
     final fuzzyMap = <String, Rank>{
-      '鍐涢暱': Rank.companyCommander,   // 连长
-      '甯堥暱': Rank.battalionCommander, // 营长
-      '宸ュ叺': Rank.engineer,           // 工兵
-      '宸ュ': Rank.engineer,              // 工兵乱码
-      '宸ュ叿': Rank.engineer,           // 工兵乱码
-      '鍖呭皵': Rank.commander,          // 司令
-      '鍐抽暱': Rank.general,            // 军长
-      '甯傞暱': Rank.divisionCommander,  // 师长
-      '鏃犵嚎': Rank.bomb,              // 炸弹
-      '鍦伴収': Rank.landmine,          // 地雷
-      '鍦板?': Rank.landmine,           // 地雷乱码
-      '鍦板': Rank.landmine,            // 地雷乱码
-      '鍦伴': Rank.landmine,            // 地雷乱码
-      '鍐版潈': Rank.flag,              // 军旗
-      // 旅长/团长的OCR乱码
-      '鍥介暱': Rank.brigadeCommander,   // 旅长乱码
-      '鍥介': Rank.brigadeCommander,     // 旅长乱码
-      '楼鍥': Rank.brigadeCommander,     // 旅长乱码
-      '鍥?': Rank.brigadeCommander,       // 旅长乱码
-      '鍥?': Rank.brigadeCommander,       // 旅长乱码
-      '楼鍥': Rank.brigadeCommander,       // 旅长乱码
-      '鍥㈠': Rank.brigadeCommander,    // 旅长乱码
-      '鍥㈠崱': Rank.brigadeCommander,  // 旅长乱码
-      '-鍥': Rank.brigadeCommander,      // 旅长乱码
-      '-鍥?': Rank.brigadeCommander,    // 旅长乱码
-      '澶?': Rank.brigadeCommander,     // 旅长乱码
-      '浠佸暱': Rank.regimentCommander, // 团长乱码
-      '銆岄暱': Rank.regimentCommander,  // 团长乱码
-      '銆': Rank.regimentCommander,      // 团长乱码
-      '闀滃暱': Rank.regimentCommander,  // 团长
+      // === 连长 ===
+      '鍐涢暱': Rank.companyCommander,
+      '鍐涢': Rank.companyCommander,
+      '杩為暱': Rank.companyCommander,
+      '连': Rank.companyCommander,
+      // === 营长 ===
+      '甯堥暱': Rank.battalionCommander,
+      '甯堥': Rank.battalionCommander,
+      '钀ラ暱': Rank.battalionCommander,
+      // === 工兵 ===
+      '宸ュ叺': Rank.engineer,
+      '宸ュ': Rank.engineer,
+      '宸ュ叿': Rank.engineer,
+      '宸ュ叵': Rank.engineer,
+      '宸ュ?': Rank.engineer,
+      '宸ュ叺': Rank.engineer,
+      '宸ラ': Rank.engineer,
+      // === 司令 ===
+      '鍖呭皵': Rank.commander,
+      '鍖呭': Rank.commander,
+      '鍙告': Rank.commander,
+      '鍙': Rank.commander,
+      '鍙告湀': Rank.commander,
+      // === 军长 ===
+      '鍐抽暱': Rank.general,
+      '鍐涢暱': Rank.general,
+      '鍐涢': Rank.general,
+      '鍐涢?': Rank.general,
+      // === 师长 ===
+      '甯傞暱': Rank.divisionCommander,
+      '甯堥暱': Rank.divisionCommander,
+      '甯堥': Rank.divisionCommander,
+      // === 炸弹 ===
+      '鏃犵嚎': Rank.bomb,
+      '鐐稿脊': Rank.bomb,
+      '鐐稿': Rank.bomb,
+      '鐐稿脊': Rank.bomb,
+      '鐐稿脊': Rank.bomb,
+      '涔辩牍': Rank.bomb,
+      '镐庝箞': Rank.bomb,
+      // === 地雷 ===
+      '鍦伴収': Rank.landmine,
+      '鍦板?': Rank.landmine,
+      '鍦板': Rank.landmine,
+      '鍦伴': Rank.landmine,
+      '鍦伴浈': Rank.landmine,
+      '鍦伴浘': Rank.landmine,
+      '鍦伴浂': Rank.landmine,
+      // === 军旗 ===
+      '鍐版潈': Rank.flag,
+      '鍐涙棗': Rank.flag,
+      '鍐版': Rank.flag,
+      // === 旅长（最常见误认，常被认成团长/其它）===
+      '鍥介暱': Rank.brigadeCommander,
+      '鍥介': Rank.brigadeCommander,
+      '楼鍥': Rank.brigadeCommander,
+      '鍥?': Rank.brigadeCommander,
+      '鍥㈠': Rank.brigadeCommander,
+      '鍥㈠崱': Rank.brigadeCommander,
+      '-鍥': Rank.brigadeCommander,
+      '-鍥?': Rank.brigadeCommander,
+      '澶?': Rank.brigadeCommander,
+      '鏃呴暱': Rank.brigadeCommander,
+      '鏃呴': Rank.brigadeCommander,
+      '鏃呴暱': Rank.brigadeCommander,
+      // === 团长 ===
+      '浠佸暱': Rank.regimentCommander,
+      '銆岄暱': Rank.regimentCommander,
+      '銆': Rank.regimentCommander,
+      '闀滃暱': Rank.regimentCommander,
+      '闀滃': Rank.regimentCommander,
+      '鍥㈤暱': Rank.regimentCommander,
+      '鍥㈤': Rank.regimentCommander,
+      '鍥㈤?': Rank.regimentCommander,
+      // === 排长 ===
+      '鎺掗暱': Rank.platoonCommander,
+      '鎺掗': Rank.platoonCommander,
     };
     
     for (final entry in fuzzyMap.entries) {

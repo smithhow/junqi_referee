@@ -9,6 +9,7 @@ import '../models/piece.dart';
 import '../models/piece_color.dart';
 import '../models/rank.dart';
 import '../services/camera_service.dart';
+import '../services/center_detector.dart';
 import '../services/color_detector.dart';
 import '../services/contour_detector.dart';
 import '../services/history_service.dart';
@@ -53,6 +54,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final ColorDetector _colorDetector = ColorDetector();
   final RectangleDetector _rectangleDetector = RectangleDetector();
   final ContourDetector _contourDetector = ContourDetector();
+  final CenterDetector _centerDetector = CenterDetector();
   final RefereeService _refereeService = RefereeService();
   final TtsService _ttsService = TtsService();
   final HistoryService _historyService = HistoryService.instance;
@@ -73,12 +75,15 @@ class _HomeScreenState extends State<HomeScreen> {
   
   // 调试：存储检测帧图像，用于显示检测到了什么
   String? _lastDetectionFrame;
+  String? _referenceFramePath; // 参考帧（净空照）
   double? _lastDarkPixelRatio;
   double? _lastChangeAmount;
+  final ValueNotifier<int> _galleryPageNotifier = ValueNotifier<int>(0);
 
   Timer? _detectionTimer;
   DateTime? _lastDetectionTime;
   DateTime? _detectionStartTime;
+  bool _isCapturingFrame = false; // 防止检测帧拍照重叠
 
   @override
   void initState() {
@@ -103,31 +108,87 @@ class _HomeScreenState extends State<HomeScreen> {
       await Future.delayed(const Duration(milliseconds: 500));
       if (!mounted) return;
       setState(() => _state = AppState.ready);
-      // 语音提示开始检测
-      await _ttsService.speak('开始检测，请将棋子靠近镜头');
-      // 开始自动检测
+      // 语音提示用户倒扣手机（摄像头朝上）
+      await _ttsService.speak(AppConstants.ttsFlipPhone);
+      // 等2秒让用户完成倒扣动作，然后拍净空照（天花板/天空）
+      await Future.delayed(const Duration(seconds: 2));
+      if (!mounted) return;
+      // 开始自动检测（先拍净空照作为参考帧）
       _startAutoDetection();
     } else {
       setState(() => _errorMessage = '无法启动摄像头，请检查权限设置');
     }
   }
 
-  /// 开始自动检测 - 预览时持续检测 (每0.5秒一次)
+  /// 开始自动检测 - 链式调度，上一帧处理完才排下一帧
+  /// 先拍一张参考帧，之后通过对比中心区域变化检测棋子
   void _startAutoDetection() {
     _detectionStartTime = DateTime.now();
+    _detectionCount = 0;
+    _isCapturingFrame = false;
+    _centerDetector.clearReference();
     debugPrint('Detection started at: $_detectionStartTime');
-    
-    // 每0.5秒检测一次，加快响应
-    _detectionTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+    // 先拍参考帧
+    _takeReferenceFrame();
+  }
+
+  /// 拍参考帧（净空背景），然后开启检测循环
+  Future<void> _takeReferenceFrame() async {
+    if (_state != AppState.ready) return;
+    try {
+      _isCapturingFrame = true;
+      // 确保闪光灯关闭（避免上次残留）
+      try { await _cameraService.turnOff(); } catch (_) {}
+      await Future.delayed(const Duration(milliseconds: 100));
+      
+      debugPrint('Taking reference frame...');
+      final imagePath = await _cameraService.captureFrame();
+      if (imagePath == null) {
+        debugPrint('Failed to capture reference frame');
+        _isCapturingFrame = false;
+        // 重试一次
+        _scheduleNextDetection(phase: 'retry_reference');
+        return;
+      }
+      _referenceFramePath = imagePath; // 保存供调试查看
+      final ok = await _centerDetector.setReferenceFromPath(imagePath);
+      if (ok) {
+        debugPrint('Reference frame set, starting detection chain');
+        await _ttsService.speak(AppConstants.ttsCharge);
+      } else {
+        debugPrint('Failed to set reference, starting anyway (fallback mode)');
+      }
+    } catch (e, st) {
+      debugPrint('Reference frame error: $e\n$st');
+    } finally {
+      _isCapturingFrame = false;
+      // 参考帧拍完开始真正检测
+      _scheduleNextDetection();
+    }
+  }
+
+  /// 调度下一帧检测
+  void _scheduleNextDetection({String phase = 'detect'}) {
+    if (_state != AppState.ready) {
+      if (phase == 'retry_reference') {
+        // 重试参考帧
+        _detectionTimer = Timer(const Duration(milliseconds: 500), () {
+          _takeReferenceFrame();
+        });
+      }
+      return;
+    }
+    // 上一帧处理完等 200ms 再拍下一帧，避免摄像头忙碌
+    _detectionTimer = Timer(const Duration(milliseconds: 200), () {
       _processDetectionFrame();
     });
-    debugPrint('Auto detection started (0.5s interval)');
   }
 
   /// 停止自动检测
   void _stopAutoDetection() {
     _detectionTimer?.cancel();
     _detectionTimer = null;
+    _isCapturingFrame = false;
     debugPrint('Auto detection stopped');
   }
 
@@ -135,53 +196,62 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _processDetectionFrame() async {
     if (_state != AppState.ready) return;
 
-    // 限制检测频率
-    final now = DateTime.now();
-    if (_lastDetectionTime != null &&
-        now.difference(_lastDetectionTime!).inMilliseconds < 500) {
-      return;
-    }
-    _lastDetectionTime = now;
-
     try {
-      // 拍照用于检测（不打开闪光灯，避免引人注意）
+      _isCapturingFrame = true;
+      // 拍照用于检测
       final imagePath = await _cameraService.captureFrame();
       if (imagePath == null) {
         debugPrint('Failed to capture frame for detection');
+        _isCapturingFrame = false;
+        _scheduleNextDetection();
         return;
       }
 
       // 保存检测帧用于调试显示
       _lastDetectionFrame = imagePath;
       
-      // 用轮廓检测（不依赖文字，黑暗中也能工作）
-      final result = await _contourDetector.detectFromPath(imagePath);
+      // 中心遮挡检测：判断镜头中央是否被棋子遮挡
+      final result = await _centerDetector.detectFromPath(imagePath);
       
       // 保存检测数据用于UI显示
       if (result != null) {
-        _lastDarkPixelRatio = result.darkPixelRatio;
-        _lastChangeAmount = result.changeAmount;
+        _lastDarkPixelRatio = result.changedRatio; // 改为变化比例
+        _lastChangeAmount = result.overallAvgBrightness / 255.0;
       }
       
       // 触发UI刷新显示检测信息
       if (mounted) setState(() {});
       
-      // 使用 hasTwoSimilarRegions 判断，连续2次检测到就触发（加速）
-      if (result != null && result.hasTwoSimilarRegions) {
+      // 变化检测判定：中心区域与参考帧有明显差异 → 有棋子
+      if (result != null && result.objectDetected) {
+        debugPrint(
+          'ChangeDetection: changed=${result.changedRatio.toStringAsFixed(3)} '
+          'avgChange=${result.avgChange.toStringAsFixed(1)} '
+          'dark=${result.centerDarkRatio.toStringAsFixed(2)} '
+          '→ DETECTED'
+        );
+        debugPrint('Object detected in center, triggering capture!');
+        _stopAutoDetection();
+        _triggerAutoCapture();
+        return; // 不继续调度
+      } else if (result != null && _centerDetector.hasReference) {
+        // 没检测到，打印调试信息（每5帧一次，减少日志量）
         _detectionCount++;
-        debugPrint('Contour detection: $_detectionCount / 2, regions=${result.regionCount}, hasTwoSimilar=${result.hasTwoSimilarRegions}');
-        
-        if (_detectionCount >= 2) {
-          // 连续2次检测到目标
-          debugPrint('Target detected, triggering capture!');
-          _stopAutoDetection();
-          _triggerAutoCapture();
+        if (_detectionCount % 5 == 0) {
+          debugPrint(
+            'ChangeDetection: clear (changed=${result.changedRatio.toStringAsFixed(3)} '
+            'avgChange=${result.avgChange.toStringAsFixed(1)})'
+          );
         }
-      } else {
-        _detectionCount = 0;
       }
     } catch (e, st) {
       debugPrint('Detection frame error: $e\n$st');
+    } finally {
+      _isCapturingFrame = false;
+      // 如果还没触发捕获，继续调度下一帧
+      if (_state == AppState.ready) {
+        _scheduleNextDetection();
+      }
     }
   }
 
@@ -248,31 +318,25 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
-      // 等待1秒让LED稳定 + 相机准备好
-      await Future.delayed(const Duration(milliseconds: 1000));
-      
-      // 等待2秒让相机对焦稳定（总共3秒）
-      await Future.delayed(const Duration(milliseconds: 2000));
-      debugPrint('Focus stabilization wait complete (3s total)');
+      // 不需要额外的对焦等待——相机已在预览状态，闪光灯瞬间即可拍照
+      // 等待 200ms 让闪光灯稳定即可
+      await Future.delayed(const Duration(milliseconds: 200));
+      debugPrint('Torch stabilized, starting OCR photos');
 
-      // 步骤 2: 拍照3次，分别在不同时间点拍摄，利用余辉/渐稳效应
-      // 先拍OCR照片，此时相机已对焦稳定
-      setState(() => _processingStep = '2. 拍照中 (3张)');
-      debugPrint('=== Step 2: Taking 3 OCR pictures at different times ===');
+      // 步骤 2: 连续拍照3次
+      setState(() => _processingStep = '2. 拍照中');
+      debugPrint('=== Step 2: Taking 3 OCR pictures ===');
       
       // 收集所有照片的识别结果
       List<_RecognizedPiece> allPieces = [];
       int photosWithResults = 0;
       
       for (int i = 0; i < 3; i++) {
-        // OCR拍照时机缩短：从800/1400/2000ms改为400/800/1200ms
-        // 闪光灯总时长从2秒缩短到1.2秒
-        if (i == 0) {
-          await Future.delayed(const Duration(milliseconds: 400));
-        } else {
-          await Future.delayed(const Duration(milliseconds: 400));
+        // 等 200ms 间隔
+        if (i > 0) {
+          await Future.delayed(const Duration(milliseconds: 200));
         }
-        debugPrint('Photo[$i] taken at ${400 + i * 400}ms after torch on');
+        debugPrint('Photo[$i]');
         
         // 每次拍照前尝试自动对焦
         try {
@@ -323,37 +387,6 @@ class _HomeScreenState extends State<HomeScreen> {
         
 if (ocrResults.isNotEmpty) photosWithResults++;
       }
-      
-      // 步骤 3: 在不同距离拍照（OCR完成后，相机已稳定）
-      setState(() => _processingStep = '3. 不同距离拍照');
-      debugPrint('=== Step 3: Taking photos at different distances ===');
-      
-      // 距离6cm (较近，对焦较弱)
-      await _ttsService.speak('距离6厘米');
-      await Future.delayed(const Duration(milliseconds: 700));
-      String? photo6cm = await _cameraService.takePicture();
-      if (photo6cm != null) {
-        _debugPhotos.add(photo6cm);
-        debugPrint('Distance photo 6cm: $photo6cm');
-      }
-      
-      // 距离8cm (最佳距离)
-      await _ttsService.speak('距离8厘米');
-      await Future.delayed(const Duration(milliseconds: 500));
-      String? photo8cm = await _cameraService.takePicture();
-      if (photo8cm != null) {
-        _debugPhotos.add(photo8cm);
-        debugPrint('Distance photo 8cm: $photo8cm');
-      }
-      
-      // 距离10cm (稍远，更清晰)
-      await _ttsService.speak('距离10厘米');
-      await Future.delayed(const Duration(milliseconds: 500));
-      String? photo10cm = await _cameraService.takePicture();
-      if (photo10cm != null) {
-        _debugPhotos.add(photo10cm);
-        debugPrint('Distance photo 10cm: $photo10cm');
-      }
 
       debugPrint('Total pieces found: ${allPieces.length} from $photosWithResults photos');
       
@@ -378,10 +411,9 @@ if (ocrResults.isNotEmpty) photosWithResults++;
         setState(() => _errorMessage = '未能识别，自动重试...');
         setState(() => _state = AppState.ready);
         
-        Future.delayed(const Duration(seconds: 2), () {
+        Future.delayed(const Duration(seconds: 1), () {
           if (mounted && _state == AppState.ready) {
             _detectionCount = 0;
-            _contourDetector.resetBaseline();
             _startAutoDetection();
             if (mounted) setState(() => _errorMessage = null);
           }
@@ -433,10 +465,9 @@ if (ocrResults.isNotEmpty) photosWithResults++;
         setState(() => _errorMessage = '只找到一颗棋子，自动重试...');
         setState(() => _state = AppState.ready);
         
-        Future.delayed(const Duration(seconds: 2), () {
+        Future.delayed(const Duration(seconds: 1), () {
           if (mounted && _state == AppState.ready) {
             _detectionCount = 0;
-            _contourDetector.resetBaseline();
             _startAutoDetection();
             if (mounted) setState(() => _errorMessage = null);
           }
@@ -453,9 +484,8 @@ if (ocrResults.isNotEmpty) photosWithResults++;
         await _ttsService.speak(announcement);
       } catch (_) {}
 
-      // 步骤 3: 关闭闪光灯
-      setState(() => _processingStep = '3. 关闭闪光灯');
-      debugPrint('=== Step 3: About to turn off flash ===');
+      // 关闭闪光灯
+      debugPrint('=== About to turn off flash ===');
       try {
         await _cameraService.turnOff();
         debugPrint('Flash turned off successfully');
@@ -480,8 +510,12 @@ if (ocrResults.isNotEmpty) photosWithResults++;
 
     // Announce result - 恢复 TTS
     setState(() => _processingStep = '9. 语音播报');
+    
+    // 检查是否某方已被消灭（通过历史记录）
+    final resultAnnouncement = await _checkGameOver(result);
+    
     try {
-      await _ttsService.speak(result.announcement);
+      await _ttsService.speak(resultAnnouncement);
     } catch (e, st) {
       debugPrint('TTS error: $e\n$st');
     }
@@ -498,9 +532,9 @@ if (ocrResults.isNotEmpty) photosWithResults++;
       }
     });
 
-    // 非旗帜捕获时，3秒后自动继续检测（用户无法点击按钮）
+    // 非旗帜捕获时，1秒后自动继续检测
     if (!result.isFlagCaptured) {
-      Future.delayed(const Duration(seconds: 3), () {
+      Future.delayed(const Duration(seconds: 1), () {
         if (mounted && _state == AppState.resultDisplay) {
           _continuePlaying();
         }
@@ -604,27 +638,58 @@ if (ocrResults.isNotEmpty) photosWithResults++;
 );
   }
   
-/// 获取照片标签
-  String _getPhotoLabel(int index) {
-    final isDetectionFrame = index == 0 && _lastDetectionFrame != null;
-    if (isDetectionFrame) return '检测帧';
-    // 索引1-3是OCR照片, 4-6是距离6/8/10cm
-    if (index >= 1 && index <= 3) {
-      return 'OCR照片${index - 1}';
+  /// 获取照片标签（带 OCR 识别标记）
+  String _getPhotoLabel(int index, {required bool hasReference, required bool hasDetection}) {
+    int i = index;
+    // 参考帧
+    if (hasReference) {
+      if (i == 0) return '📷 样板（净空）';
+      i--;
     }
-    if (index >= 4 && index <= 6) {
-      final distances = ['6cm', '8cm', '10cm'];
-      return '距离${distances[index - 4]}';
+    // 检测帧
+    if (hasDetection) {
+      if (i == 0) return '🔍 检测帧';
+      i--;
     }
-    return '照片$index';
+    // OCR照片
+    if (i >= 0 && i < 3) {
+      return '📸 OCR照片${i + 1}';
+    }
+    return '照片${index + 1}';
+  }
+
+  /// 获取照片的注释信息
+  String _getPhotoAnnotation(int index, {required bool hasReference, required bool hasDetection}) {
+    int i = index;
+    // 参考帧
+    if (hasReference) {
+      if (i == 0) return '净空样板';
+      i--;
+    }
+    // 检测帧
+    if (hasDetection) {
+      if (i == 0) {
+        final ratio = _lastDarkPixelRatio;
+        if (ratio != null) return '变化率 ${(ratio * 100).toStringAsFixed(0)}%';
+        return '检测帧';
+      }
+      i--;
+    }
+    return '';
   }
   
-  /// 显示所有调试照片（检测帧 + 识别照片）
+  /// 显示所有调试照片（参考帧 + 检测帧 + OCR照片），带标记和滚动查看
   Future<void> _showAllDebugPhotos() async {
     final allPhotos = <String>[];
+    // 1. 参考帧（净空照）
+    if (_referenceFramePath != null) {
+      allPhotos.add(_referenceFramePath!);
+    }
+    // 2. 检测帧
     if (_lastDetectionFrame != null) {
       allPhotos.add(_lastDetectionFrame!);
     }
+    // 3. OCR照片
     allPhotos.addAll(_debugPhotos);
     
     if (allPhotos.isEmpty) {
@@ -642,47 +707,84 @@ if (ocrResults.isNotEmpty) photosWithResults++;
     await showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('调试相册 (用时: ${_detectionTiming ?? "--"})'),
+        title: Text('🖼 拍摄记录 (${_detectionTiming ?? "--"})'),
         content: SizedBox(
           width: double.maxFinite,
-          height: 400,
+          height: MediaQuery.of(context).size.height * 0.65,
           child: GridView.builder(
-            shrinkWrap: true,
             gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 3,
-              crossAxisSpacing: 4,
-              mainAxisSpacing: 4,
+              crossAxisCount: 2,
+              crossAxisSpacing: 6,
+              mainAxisSpacing: 6,
+              childAspectRatio: 0.8,
             ),
             itemCount: allPhotos.length,
             itemBuilder: (BuildContext context, int index) {
+              final hasRef = _referenceFramePath != null;
+              final hasDet = _lastDetectionFrame != null;
+              final label = _getPhotoLabel(index, hasReference: hasRef, hasDetection: hasDet);
+              final annotation = _getPhotoAnnotation(index, hasReference: hasRef, hasDetection: hasDet);
               return GestureDetector(
-                onTap: () {
-                  showDialog(
-                    context: context,
-                    builder: (ctx2) => Dialog(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Image.file(File(allPhotos[index]), fit: BoxFit.contain),
-                          Padding(
-                            padding: const EdgeInsets.all(8),
-                            child: Text(_getPhotoLabel(index)),
-                          ),
-                          TextButton(
-                            onPressed: () => Navigator.pop(ctx2),
-                            child: const Text('关闭'),
-                          ),
-                        ],
+                onTap: () => _showPhotoSwipeGallery(context, allPhotos, index),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    // 照片
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: Image.file(
+                        File(allPhotos[index]),
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => Container(
+                          color: Colors.grey[200],
+                          child: const Center(child: Icon(Icons.broken_image)),
+                        ),
                       ),
                     ),
-                  );
-                },
-                child: Column(
-                  children: [
-                    Expanded(
-                      child: Image.file(File(allPhotos[index]), fit: BoxFit.cover),
+                    // 标记图层
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: Container(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.bottomCenter,
+                            end: Alignment.topCenter,
+                            colors: [Colors.black.withValues(alpha: 0.7), Colors.transparent],
+                          ),
+                          borderRadius: const BorderRadius.only(
+                            bottomLeft: Radius.circular(8),
+                            bottomRight: Radius.circular(8),
+                          ),
+                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(label, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
+                            if (annotation.isNotEmpty)
+                              Text(annotation, style: const TextStyle(color: Colors.yellow, fontSize: 11)),
+                          ],
+                        ),
+                      ),
                     ),
-                    Text(_getPhotoLabel(index), style: const TextStyle(fontSize: 10)),
+                    // 照片序号角标
+                    Positioned(
+                      top: 4,
+                      right: 4,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.5),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          '${index + 1}',
+                          style: const TextStyle(color: Colors.white, fontSize: 11),
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               );
@@ -699,6 +801,88 @@ if (ocrResults.isNotEmpty) photosWithResults++;
     );
   }
 
+  /// 左右滑动查看照片大图（PageView）
+  void _showPhotoSwipeGallery(BuildContext context, List<String> allPhotos, int initialIndex) {
+    final hasRef = _referenceFramePath != null;
+    final hasDet = _lastDetectionFrame != null;
+    
+    showDialog(
+      context: context,
+      builder: (ctx2) => Dialog(
+        insetPadding: const EdgeInsets.all(8),
+        child: SizedBox(
+          width: double.infinity,
+          height: MediaQuery.of(context).size.height * 0.85,
+          child: Column(
+            children: [
+              // 顶部：照片序号/总数 + 标签
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: ValueListenableBuilder<int>(
+                        valueListenable: _galleryPageNotifier,
+                        builder: (_, page, __) {
+                          final label = page >= 0 && page < allPhotos.length
+                              ? _getPhotoLabel(page, hasReference: hasRef, hasDetection: hasDet)
+                              : '';
+                          final annotation = page >= 0 && page < allPhotos.length
+                              ? _getPhotoAnnotation(page, hasReference: hasRef, hasDetection: hasDet)
+                              : '';
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(label,
+                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                              if (annotation.isNotEmpty)
+                                Text(annotation,
+                                  style: const TextStyle(color: Colors.grey, fontSize: 13)),
+                            ],
+                          );
+                        },
+                      ),
+                    ),
+                    Text('${initialIndex + 1} / ${allPhotos.length}',
+                      style: const TextStyle(color: Colors.grey)),
+                    const SizedBox(width: 8),
+                    IconButton(
+                      icon: const Icon(Icons.close),
+                      onPressed: () => Navigator.pop(ctx2),
+                    ),
+                  ],
+                ),
+              ),
+              // 主体：PageView 左右滑动
+              Expanded(
+                child: PageView.builder(
+                  controller: PageController(initialPage: initialIndex),
+                  onPageChanged: (p) => _galleryPageNotifier.value = p,
+                  itemCount: allPhotos.length,
+                  itemBuilder: (_, i) {
+                    return InteractiveViewer(
+                      minScale: 1.0,
+                      maxScale: 4.0,
+                      child: Center(
+                        child: Image.file(
+                          File(allPhotos[i]),
+                          fit: BoxFit.contain,
+                          errorBuilder: (_, __, ___) => const Center(
+                            child: Icon(Icons.broken_image, size: 64, color: Colors.grey),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   void _continuePlaying() {
     setState(() {
       _state = AppState.ready;
@@ -706,19 +890,13 @@ if (ocrResults.isNotEmpty) photosWithResults++;
       _detectionCount = 0;
     });
     
-    // 延迟1秒后再重置baseline（实际场景可能需要连续检测）
-    Future.delayed(const Duration(seconds: 1), () {
-      if (mounted && _state == AppState.ready) {
-        _contourDetector.resetBaseline();
-        debugPrint('Baseline reset after 1s delay');
-      }
-    });
+    // 中心检测不需要 baseline 重置（无状态算法），只需延迟等待棋子移开
     
-    // 延迟2秒后再开始检测
-    Future.delayed(const Duration(seconds: 2), () {
+    // 延迟0.5秒后再开始检测，给用户时间移开棋子
+    Future.delayed(const Duration(milliseconds: 500), () {
       if (mounted && _state == AppState.ready) {
         _startAutoDetection();
-        debugPrint('Auto detection restarted after 2s delay');
+        debugPrint('Auto detection restarted after 0.5s delay');
       }
     });
   }
@@ -752,32 +930,145 @@ if (ocrResults.isNotEmpty) photosWithResults++;
     }
   }
 
-  /// 结束游戏 - 手动触发游戏结束
-  void _endGame() {
-    showDialog(
+  /// 结束战争 - 手动触发游戏结束
+  Future<void> _endWar() async {
+    // 语音提示
+    await _ttsService.speak('友谊第一，比赛第二，纯属游戏，可不要伤感情哟！');
+    
+    if (!mounted) return;
+    
+    // 显示选项对话框
+    final choice = await showDialog<String>(
       context: context,
+      barrierDismissible: false,
       builder: (ctx) => AlertDialog(
-        title: const Text('结束游戏'),
-        content: const Text('确定要结束当前游戏吗？'),
+        title: const Text('战争结束', style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
+        content: const Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('请选择：', style: TextStyle(fontSize: 16)),
+            SizedBox(height: 20),
+          ],
+        ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
+            onPressed: () => Navigator.pop(ctx, 'review'),
+            style: TextButton.styleFrom(backgroundColor: Colors.blue.shade100),
+            child: const Text('复盘查询', style: TextStyle(fontSize: 18)),
           ),
           TextButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              _ttsService.speak('游戏结束');
-              setState(() {
-                _lastResult = null;
-                _state = AppState.gameOver;
-              });
-            },
-            child: const Text('确定'),
+            onPressed: () => Navigator.pop(ctx, 'continue'),
+            style: TextButton.styleFrom(backgroundColor: Colors.green.shade100),
+            child: const Text('继续游戏', style: TextStyle(fontSize: 18)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'exit'),
+            style: TextButton.styleFrom(backgroundColor: Colors.red.shade100),
+            child: const Text('退出游戏', style: TextStyle(fontSize: 18)),
           ),
         ],
       ),
     );
+    
+    if (!mounted) return;
+    
+    switch (choice) {
+      case 'review':
+        _goToReview();
+        break;
+      case 'continue':
+        // 继续游戏，重新开始检测
+        _continuePlaying();
+        break;
+      case 'exit':
+        _showExitScreen();
+        break;
+    }
+  }
+
+  /// 检查游戏是否结束（军棋被拔或失败次数）
+  Future<String> _checkGameOver(BattleResult result) async {
+    String announcement = result.announcement;
+    bool warEnded = false;
+    String endMessage = '';
+    
+    try {
+      // 1. 检查当前结果是否军棋（军旗）被拔
+      if (result.isFlagCaptured && result.loser != null) {
+        warEnded = true;
+        endMessage = '${result.loser!.color.label}方军棋被拔，战争结束';
+        announcement = '${result.loser!.color.label}方军棋被拔，战争结束';
+      }
+      
+      // 2. 检查历史记录中的失败次数
+      if (!warEnded) {
+        final records = await _historyService.getAllRecords();
+        if (records.isNotEmpty) {
+          int redLost = 0;
+          int blueLost = 0;
+          
+          for (final record in records) {
+            final loserColor = record['loser_color'] as String?;
+            if (loserColor == 'red') redLost++;
+            if (loserColor == 'blue') blueLost++;
+          }
+          
+          // 失败>=25次视为被消灭
+          if (redLost >= 25) {
+            warEnded = true;
+            endMessage = '红方全军覆灭，战争结束';
+            announcement += '，战争结束';
+          } else if (blueLost >= 25) {
+            warEnded = true;
+            endMessage = '蓝方全军覆灭，战争结束';
+            announcement += '，战争结束';
+          }
+        }
+      }
+      
+      // 播报战争结束
+      if (warEnded) {
+        await _ttsService.speak(endMessage);
+      }
+    } catch (e) {
+      debugPrint('_checkGameOver error: $e');
+    }
+    
+    return announcement;
+  }
+
+  /// 退出游戏 - 显示最终界面和语音
+  Future<void> _showExitScreen() async {
+    // 语音和界面提示
+    await _ttsService.speak('很高兴为你们服务，希望还有这样的机会！');
+    
+    if (!mounted) return;
+    
+    // 显示最终界面
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('很高兴为你们服务\n希望还有这样的机会！', 
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 22)),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              // 真正退出应用
+              SystemNavigator.pop();
+            },
+            child: const Text('再见', style: TextStyle(fontSize: 18)),
+          ),
+        ],
+      ),
+    );
+  }
+  
+  /// 结束游戏 - 手动触发游戏结束（保留兼容性）
+  void _endGame() {
+    _endWar();
   }
 
   @override
@@ -788,6 +1079,7 @@ if (ocrResults.isNotEmpty) photosWithResults++;
     _cameraService.dispose();
     _rectangleDetector.dispose();
     _contourDetector.dispose();
+    _centerDetector.dispose();
     // 关闭屏幕常亮
     WakelockPlus.disable();
     super.dispose();
@@ -826,62 +1118,73 @@ if (ocrResults.isNotEmpty) photosWithResults++;
     }
   }
 
-  Widget _buildWelcome() {
+Widget _buildWelcome() {
+    final bottomInset = MediaQuery.of(context).padding.bottom;
     return Container(
-      decoration: const BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [Color(0xFFFF8F00), Color(0xFFFFC107)],
-        ),
-      ),
-      child: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Icon(Icons.gavel, size: 80, color: Colors.white),
-              const SizedBox(height: 24),
-              const Text(
-                '军棋裁判',
-                style: TextStyle(
-                  fontSize: 42,
-                  fontWeight: FontWeight.bold,
-                  color: Colors.white,
+      color: const Color(0xFF1A237E),
+      child: SafeArea(
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SizedBox(height: 16),
+                const Icon(Icons.gavel, size: 64, color: Colors.white70),
+                const SizedBox(height: 12),
+                const Text(
+                  '军棋裁判',
+                  style: TextStyle(
+                    fontSize: 36,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                    letterSpacing: 6,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 16),
-              Text(
-                AppConstants.welcomeDisplay,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 20,
-                  color: Colors.white70,
-                  height: 1.5,
-                ),
-              ),
-              const SizedBox(height: 48),
-              SizedBox(
-                width: 200,
-height: 56,
-                child: ElevatedButton(
-                  onPressed: _startGame,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.white,
-                    foregroundColor: Colors.orange.shade800,
-                    textStyle: const TextStyle(
-                      fontSize: 22,
-                      fontWeight: FontWeight.bold,
-                    ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(28),
+                const SizedBox(height: 28),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Colors.white.withValues(alpha: 0.15)),
+                  ),
+                  child: Text(
+                    AppConstants.welcomeDisplay,
+                    style: const TextStyle(
+                      fontSize: 15,
+                      color: Colors.white,
+                      height: 1.7,
                     ),
                   ),
-                  child: const Text('开始游戏'),
                 ),
-              ),
-            ],
+                const SizedBox(height: 24),
+                SizedBox(
+                  width: 220,
+                  height: 52,
+                  child: ElevatedButton(
+                    onPressed: _startGame,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.white,
+                      foregroundColor: const Color(0xFF1A237E),
+                      elevation: 4,
+                      shadowColor: Colors.black38,
+                      textStyle: const TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 2,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(26),
+                      ),
+                    ),
+                    child: const Text('战争开始'),
+                  ),
+                ),
+                SizedBox(height: 8 + bottomInset),
+              ],
+            ),
           ),
         ),
       ),
@@ -1023,19 +1326,24 @@ height: 56,
                   // 亮度数据
                   Text(
                     _lastDarkPixelRatio != null 
-                      ? '暗像素:${(_lastDarkPixelRatio! * 100).toStringAsFixed(1)}%'
-                      : '--',
-                    style: const TextStyle(fontSize: 10, color: Colors.white70),
-                  ),
-                  Text(
-                    _lastChangeAmount != null
-                      ? '变化:${(_lastChangeAmount! * 100).toStringAsFixed(1)}%'
+                      ? '中央暗占比:${(_lastDarkPixelRatio! * 100).toStringAsFixed(1)}%'
                       : '--',
                     style: TextStyle(
                       fontSize: 10,
-                      color: _lastChangeAmount != null && _lastChangeAmount! > 0.05 
+                      color: _lastDarkPixelRatio != null && _lastDarkPixelRatio! > 0.55
                         ? Colors.green 
                         : Colors.white70,
+                    ),
+                  ),
+                  Text(
+                    _lastChangeAmount != null
+                      ? '全局亮度:${(_lastChangeAmount! * 255).toStringAsFixed(0)}'
+                      : '--',
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: _lastChangeAmount != null && _lastChangeAmount! * 255 > 15
+                        ? Colors.white70 
+                        : Colors.red,
                     ),
                   ),
                 ],
@@ -1061,6 +1369,27 @@ height: 56,
                   borderRadius: BorderRadius.circular(24),
                 ),
               ),
+            ),
+          ),
+        ),
+        
+        // 战争结束 button
+        Positioned(
+          bottom: 100,
+          left: 20,
+          child: SizedBox(
+            width: 100,
+            height: 40,
+            child: ElevatedButton(
+              onPressed: _endWar,
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.grey.shade700,
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(20),
+                ),
+              ),
+              child: const Text('战争结束', style: TextStyle(fontSize: 14)),
             ),
           ),
         ),
