@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -26,14 +27,24 @@ import '../widgets/result_overlay.dart';
 class _RecognizedPiece {
   final String text;
   final Rank rank;
-  final PieceColor color;
+
+  /// 完整颜色分析（含文字色和底色）
+  final PieceColorAnalysis colorAnalysis;
+
   final String imagePath;
+
+  /// OCR识别的边界框位置（用于调试排序和间距）
+  final Rect? boundingBox;
+
+  /// 用于区分阵营的侧边颜色（优先用底色）
+  PieceColor get sideColor => colorAnalysis.sideColor;
 
   _RecognizedPiece({
     required this.text,
     required this.rank,
-    required this.color,
+    required this.colorAnalysis,
     required this.imagePath,
+    this.boundingBox,
   });
 }
 
@@ -65,6 +76,9 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _detecting = false; // 检测中状态
   int _detectionCount = 0; // 连续检测到目标的次数
   bool _cooldown = false; // 触发后冷却
+
+  bool _warEnded = false; // 战争结束标记：用于阻止进行中的处理和定时器
+  bool _debugMode = true; // 调试模式：颜色无法识别时仍播报文字
 
   // 调试：存储拍摄的照片路径，用于显示实际拍摄效果
   List<String> _debugPhotos = [];
@@ -98,6 +112,10 @@ class _HomeScreenState extends State<HomeScreen> {
   
   
   Future<void> _startGame() async {
+    // 立即停止任何正在播放的语音（欢迎词等）
+    await _ttsService.stop();
+    final clickTime = DateTime.now();
+    
     // 启用屏幕常亮，防止手机休眠
     await WakelockPlus.enable();
     
@@ -108,10 +126,15 @@ class _HomeScreenState extends State<HomeScreen> {
       await Future.delayed(const Duration(milliseconds: 500));
       if (!mounted) return;
       setState(() => _state = AppState.ready);
+      _warEnded = false; // 重置战争结束标记
       // 语音提示用户倒扣手机（摄像头朝上）
       await _ttsService.speak(AppConstants.ttsFlipPhone);
-      // 等2秒让用户完成倒扣动作，然后拍净空照（天花板/天空）
-      await Future.delayed(const Duration(seconds: 2));
+      // 确保从点击"战争开始"到拍净空照大约3秒，给用户倒扣手机的时间
+      final elapsed = DateTime.now().difference(clickTime).inMilliseconds;
+      final remaining = 3000 - elapsed;
+      if (remaining > 100) {
+        await Future.delayed(Duration(milliseconds: remaining));
+      }
       if (!mounted) return;
       // 开始自动检测（先拍净空照作为参考帧）
       _startAutoDetection();
@@ -123,6 +146,7 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 开始自动检测 - 链式调度，上一帧处理完才排下一帧
   /// 先拍一张参考帧，之后通过对比中心区域变化检测棋子
   void _startAutoDetection() {
+    if (_warEnded) return;
     _detectionStartTime = DateTime.now();
     _detectionCount = 0;
     _isCapturingFrame = false;
@@ -259,6 +283,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// 自动触发捕获流程
   void _triggerAutoCapture() {
+    if (_warEnded) return;
     // 只有在ready状态且没有正在捕获且不在冷却期时才触发
     if (_state != AppState.ready || _isCapturing || _cooldown) {
       debugPrint('_triggerAutoCapture blocked: state=$_state, _isCapturing=$_isCapturing, _cooldown=$_cooldown');
@@ -280,8 +305,10 @@ class _HomeScreenState extends State<HomeScreen> {
     
     // 冷却2秒后清除
     Future.delayed(const Duration(seconds: 2), () {
-      _cooldown = false;
-      debugPrint('_triggerAutoCapture cooldown cleared');
+      if (!_warEnded) {
+        _cooldown = false;
+        debugPrint('_triggerAutoCapture cooldown cleared');
+      }
     });
     
     _callReferee().then((_) {
@@ -296,7 +323,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String _processingStep = '';
 
   Future<void> _callReferee() async {
-    if (_state != AppState.ready) return;
+    if (_state != AppState.ready || _warEnded) return;
     // 停止自动检测
     _stopAutoDetection();
     setState(() {
@@ -304,12 +331,16 @@ class _HomeScreenState extends State<HomeScreen> {
       _errorMessage = null;
       _processingStep = '';
     });
+    
+    // 清除上一轮的照片，避免累积导致索引越界
+    _debugPhotos.clear();
 
     try {
       // 步骤 1: 闪光灯
       setState(() => _processingStep = '1. 打开闪光灯');
       try {
         final ok = await _cameraService.turnOn();
+        if (_warEnded) return; // 战争结束，不再继续
         debugPrint('turnOn result: $ok');
       } catch (e, st) {
         debugPrint('turnOn exception: $e\n$st');
@@ -321,6 +352,7 @@ class _HomeScreenState extends State<HomeScreen> {
       // 不需要额外的对焦等待——相机已在预览状态，闪光灯瞬间即可拍照
       // 等待 200ms 让闪光灯稳定即可
       await Future.delayed(const Duration(milliseconds: 200));
+      if (_warEnded) return;
       debugPrint('Torch stabilized, starting OCR photos');
 
       // 步骤 2: 连续拍照3次
@@ -331,10 +363,17 @@ class _HomeScreenState extends State<HomeScreen> {
       List<_RecognizedPiece> allPieces = [];
       int photosWithResults = 0;
       
+      // 缓存图像尺寸（从第一张照片获取）
+      int _imageWidth = 0;
+      int _imageHeight = 0;
+      
       for (int i = 0; i < 3; i++) {
+        if (_warEnded) return; // 战争结束，不再继续
+        
         // 等 200ms 间隔
         if (i > 0) {
           await Future.delayed(const Duration(milliseconds: 200));
+          if (_warEnded) return;
         }
         debugPrint('Photo[$i]');
         
@@ -357,6 +396,19 @@ class _HomeScreenState extends State<HomeScreen> {
         // 保存照片路径用于调试显示
         _debugPhotos.add(imagePath);
         
+        // 从第一张照片获取图像尺寸
+        if (_imageWidth == 0) {
+          try {
+            final file = File(imagePath);
+            final bytes = await file.readAsBytes();
+            final codec = await instantiateImageCodec(bytes);
+            final frame = await codec.getNextFrame();
+            _imageWidth = frame.image.width;
+            _imageHeight = frame.image.height;
+            debugPrint('Image size: $_imageWidth x $_imageHeight');
+          } catch (_) {}
+        }
+        
         // 对每张照片做OCR
         List<dynamic> ocrResults = [];
         try {
@@ -366,19 +418,59 @@ class _HomeScreenState extends State<HomeScreen> {
           debugPrint('OCR[$i] error: $e');
         }
         
-        // 对每个文字块检测颜色
+        // 对每个文字块检测颜色（文字色 + 底色）
         for (final block in ocrResults) {
           try {
-            final color = await _colorDetector.analyzeColor(imagePath, block.boundingBox);
             final rank = RankMapping.fromText(block.text);
-            if (rank != Rank.unknown) {
+            if (rank == Rank.unknown) continue;
+            
+            final box = block.boundingBox;
+            final bool isWideBlock = _imageWidth > 0 && box.width > _imageWidth * 0.35;
+            
+            if (isWideBlock) {
+              // 超宽区块：两个短边相接的棋子被OCR合并为一个文本块
+              // 水平分割为左右两半，分别取色
+              debugPrint('WideBlock[$i]: ${box.width.toInt()}px > ${(_imageWidth * 0.35).toInt()}px, splitting for color');
+              final halfW = box.width / 2;
+              
+              final leftRect = Rect.fromLTRB(
+                  box.left, box.top, box.left + halfW, box.bottom);
+              final rightRect = Rect.fromLTRB(
+                  box.left + halfW, box.top, box.right, box.bottom);
+              
+              final leftColor = await _colorDetector.analyzeColor(imagePath, leftRect);
+              final rightColor = await _colorDetector.analyzeColor(imagePath, rightRect);
+              
               allPieces.add(_RecognizedPiece(
                 text: block.text,
                 rank: rank,
-                color: color,
+                colorAnalysis: leftColor,
                 imagePath: imagePath,
+                boundingBox: leftRect,
               ));
-              debugPrint('Piece[$i]: ${rank.label} ${color.label}');
+              allPieces.add(_RecognizedPiece(
+                text: block.text,
+                rank: rank,
+                colorAnalysis: rightColor,
+                imagePath: imagePath,
+                boundingBox: rightRect,
+              ));
+              debugPrint('Piece[$i](L): ${rank.label} ${leftColor.debugString} '
+                  'box=(${leftRect.left.toInt()},${leftRect.top.toInt()}) ${leftRect.width.toInt()}x${leftRect.height.toInt()}');
+              debugPrint('Piece[$i](R): ${rank.label} ${rightColor.debugString} '
+                  'box=(${rightRect.left.toInt()},${rightRect.top.toInt()}) ${rightRect.width.toInt()}x${rightRect.height.toInt()}');
+            } else {
+              final colorAnalysis = await _colorDetector.analyzeColor(imagePath, box);
+              allPieces.add(_RecognizedPiece(
+                text: block.text,
+                rank: rank,
+                colorAnalysis: colorAnalysis,
+                imagePath: imagePath,
+                boundingBox: box,
+              ));
+              debugPrint('Piece[$i]: ${rank.label} ${colorAnalysis.debugString} '
+                  'box=(${box.left.toInt()},${box.top.toInt()}) '
+                  '${box.width.toInt()}x${box.height.toInt()}');
             }
           } catch (e) {
             debugPrint('Color detect error: $e');
@@ -388,11 +480,12 @@ class _HomeScreenState extends State<HomeScreen> {
 if (ocrResults.isNotEmpty) photosWithResults++;
       }
 
+      if (_warEnded) return;
       debugPrint('Total pieces found: ${allPieces.length} from $photosWithResults photos');
       
       // 输出所有识别到的棋子
       for (final p in allPieces) {
-        debugPrint('  - ${p.color.label} ${p.rank.label} (${p.text})');
+        debugPrint('  - ${p.sideColor.label} ${p.rank.label} (${p.text}) ${p.colorAnalysis.debugString}');
       }
       
       // 如果没找到任何棋子，显示调试照片并自动重试
@@ -411,135 +504,213 @@ if (ocrResults.isNotEmpty) photosWithResults++;
         setState(() => _errorMessage = '未能识别，自动重试...');
         setState(() => _state = AppState.ready);
         
-        Future.delayed(const Duration(seconds: 1), () {
-          if (mounted && _state == AppState.ready) {
-            _detectionCount = 0;
-            _startAutoDetection();
-            if (mounted) setState(() => _errorMessage = null);
-          }
-        });
+        if (!_warEnded) {
+          Future.delayed(const Duration(seconds: 1), () {
+            if (mounted && _state == AppState.ready && !_warEnded) {
+              _detectionCount = 0;
+              _startAutoDetection();
+              if (mounted) setState(() => _errorMessage = null);
+            }
+          });
+        }
         return;
       }
       
-      // 拼凑成2个棋子（不同颜色各一个）
-      Piece? piece1;
-      Piece? piece2;
+      // ===== 动态颜色配对：通过镜头识别实际颜色，不预设红蓝 =====
+      // 策略：
+      // 1. 去重（同一文字只保留一个）
+      // 2. 按位置排序（由左到右）
+      // 3. 取前两个棋子，动态检测它们的阵营区分色
+      // 4. 如颜色无法区分但调试模式开启，仍播报文字
       
-      // 找红色方最高职位
-      final redPieces = allPieces.where((p) => p.color == PieceColor.red).toList();
-      if (redPieces.isNotEmpty) {
-        redPieces.sort((a, b) => b.rank.power.compareTo(a.rank.power));
-        piece1 = Piece(
-          chineseChar: redPieces[0].text,
-          rank: redPieces[0].rank,
-          color: redPieces[0].color,
-        );
+      // 去重：按文本去重，保留第一个出现的位置
+      final uniquePieces = <_RecognizedPiece>[];
+      final seenTexts = <String>{};
+      for (final p in allPieces) {
+        if (seenTexts.add(p.text)) {
+          uniquePieces.add(p);
+        }
       }
       
-      // 找蓝色方最高职位
-      final bluePieces = allPieces.where((p) => p.color == PieceColor.blue).toList();
-      if (bluePieces.isNotEmpty) {
-        bluePieces.sort((a, b) => b.rank.power.compareTo(a.rank.power));
-        piece2 = Piece(
-          chineseChar: bluePieces[0].text,
-          rank: bluePieces[0].rank,
-          color: bluePieces[0].color,
-        );
-      }
+      // 按位置排序（由左到右）
+      // 注：OCR boundingBox已在ocr_service中过滤到中央区域，
+      // 排序逻辑需要从OCR结果中获取位置，但_RecognizedPiece没有位置信息，
+      // 所以保留去重前的位置顺序（从allPieces的添加顺序推断）
       
-      // 如果没找到2个棋子，播报已找到的并自动重试
-      if (piece1 == null || piece2 == null) {
-        // 播报已找到的棋子
-        String found = '';
-        if (piece1 != null) found += piece1.color.label + piece1.rank.label;
-        if (piece2 != null) found += piece2.color.label + piece2.rank.label;
+      if (uniquePieces.length >= 2) {
+        // 取前两个棋子
+        final rp1 = uniquePieces[0];
+        final rp2 = uniquePieces[1];
         
-        if (found.isNotEmpty) {
-          debugPrint('已识别: $found');
+        // ===== 调试输出：每个棋子的详细信息 =====
+        void _debugPieceInfo(String label, _RecognizedPiece p) {
+          final box = p.boundingBox;
+          final boxStr = box != null
+              ? 'box=(${box.left.toInt()},${box.top.toInt()}) ${box.width.toInt()}x${box.height.toInt()} cx=${box.center.dx.toInt()} cy=${box.center.dy.toInt()}'
+              : 'box=null';
+          debugPrint('  $label: text="${p.text}" rank=${p.rank.label} '
+              'textColor=${p.colorAnalysis.textColor} bgColor=${p.colorAnalysis.bgColor} '
+              'sideColor=${p.sideColor} $boxStr');
+        }
+        debugPrint('====== ColorPair DEBUG ======');
+        _debugPieceInfo('rp1', rp1);
+        _debugPieceInfo('rp2', rp2);
+        
+        // 计算两个棋子边界框的间距
+        if (rp1.boundingBox != null && rp2.boundingBox != null) {
+          final b1 = rp1.boundingBox!;
+          final b2 = rp2.boundingBox!;
+          final dx = (b2.center.dx - b1.center.dx).abs();
+          final dy = (b2.center.dy - b1.center.dy).abs();
+          final overlapX = (b1.width / 2 + b2.width / 2) - dx;
+          final overlapY = (b1.height / 2 + b2.height / 2) - dy;
+          debugPrint('  spacing: dx=$dx dy=$dy overlapX=${overlapX.toStringAsFixed(0)} overlapY=${overlapY.toStringAsFixed(0)}');
+        }
+        
+        // 判断阵营区分色：检测两个棋子的差异
+        // 场景A：底色不同 → 用底色区分（如白底 vs 蓝底，同红字）
+        // 场景B：文字色不同 → 用文字色区分（如红字 vs 黑字，同底色）
+        // 场景C：都不同 → 优先用底色
+        
+        PieceColor sideColor1, sideColor2;
+        final bgDiff = rp1.colorAnalysis.bgColor != rp2.colorAnalysis.bgColor;
+        final textDiff = rp1.colorAnalysis.textColor != rp2.colorAnalysis.textColor;
+        
+        if (bgDiff) {
+          sideColor1 = rp1.colorAnalysis.bgColor;
+          sideColor2 = rp2.colorAnalysis.bgColor;
+          debugPrint('ColorPair: ✅ 底色区分 => $sideColor1 vs $sideColor2');
+        } else if (textDiff) {
+          sideColor1 = rp1.colorAnalysis.textColor;
+          sideColor2 = rp2.colorAnalysis.textColor;
+          debugPrint('ColorPair: ✅ 文字色区分 => $sideColor1 vs $sideColor2');
+        } else {
+          sideColor1 = rp1.sideColor;
+          sideColor2 = rp2.sideColor;
+          debugPrint('ColorPair: ❌ 无法区分颜色 => sideColor fallback: $sideColor1 vs $sideColor2 '
+              '(bg均=${rp1.colorAnalysis.bgColor}, text均=${rp1.colorAnalysis.textColor})');
+        }
+        
+        // 构建Piece对象（未知色则默认红/蓝）
+        final piece1 = Piece(
+          chineseChar: rp1.text,
+          rank: rp1.rank,
+          color: sideColor1 != PieceColor.unknown ? sideColor1 : PieceColor.red,
+        );
+        final piece2 = Piece(
+          chineseChar: rp2.text,
+          rank: rp2.rank,
+          color: sideColor2 != PieceColor.unknown ? sideColor2 : PieceColor.blue,
+        );
+        
+        debugPrint('Pieces: ${piece1.color.label}${piece1.rank.label} vs ${piece2.color.label}${piece2.rank.label} '
+            'sideColors: $sideColor1 vs $sideColor2');
+        
+        // 语音播报识别结果
+        String announceText;
+        if (rp1.rank != Rank.unknown && rp2.rank != Rank.unknown) {
+          announceText = '${piece1.color.label}${piece1.rank.label} 对 ${piece2.color.label}${piece2.rank.label}';
+        } else if (_debugMode) {
+          // 调试模式：军衔无法识别时，播报原始文字用于调试
+          announceText = '识别 ${rp1.text} 对 ${rp2.text}';
+        } else {
+          announceText = '${piece1.color.label}${piece1.rank.label} 对 ${piece2.color.label}${piece2.rank.label}';
+        }
+        
+        debugPrint('Announcing: $announceText');
+        try {
+          await _ttsService.speak(announceText);
+        } catch (_) {}
+        if (_warEnded) return;
+        
+        // --- 继续原来流程 ---
+        // 关闭闪光灯
+        debugPrint('=== About to turn off flash ===');
+        try {
+          await _cameraService.turnOff();
+          debugPrint('Flash turned off successfully');
+        } catch (e, st) {
+          debugPrint('turnOff EXCEPTION: $e\n$st');
+        }
+        
+        // --- 继续裁决流程 ---
+        setState(() {
+          _state = AppState.processing;
+          _processingStep = '4. 分析结果';
+        });
+
+        debugPrint('=== Step 4: Pieces assembled from multiple photos ===');
+
+        // 裁决
+        setState(() => _processingStep = '5. 裁决胜负');
+        final result = _refereeService.judge(piece1, piece2);
+
+        // Save to history
+        setState(() => _processingStep = '8. 保存记录');
+        await _historyService.addRecord(result);
+        if (_warEnded) return;
+
+        // Announce result
+        setState(() => _processingStep = '9. 语音播报');
+        
+        // 检查是否某方已被消灭（通过历史记录）
+        final resultAnnouncement = await _checkGameOver(result);
+        if (_warEnded) return;
+        
+        try {
+          await _ttsService.speak(resultAnnouncement);
+        } catch (e, st) {
+          debugPrint('TTS error: $e\n$st');
+        }
+        debugPrint('After TTS, showing result...');
+        if (_warEnded) return;
+
+        if (!mounted) return;
+        setState(() {
+          _lastResult = result;
+          _processingStep = '';
+          if (result.isFlagCaptured) {
+            _state = AppState.gameOver;
+          } else {
+            _state = AppState.resultDisplay;
+          }
+        });
+
+        // 非旗帜捕获时，1秒后自动继续检测
+        if (!result.isFlagCaptured && !_warEnded) {
+          Future.delayed(const Duration(seconds: 1), () {
+            if (mounted && _state == AppState.resultDisplay && !_warEnded) {
+              _continuePlaying();
+            }
+          });
+        }
+      } else {
+        // 只识别到一颗棋子（或没有）
+        if (uniquePieces.isNotEmpty && _debugMode) {
+          // 调试模式：播报已识别的文字，用于验证OCR准确性
+          final debugText = '已识别 ${uniquePieces[0].text}';
+          debugPrint('Debug mode: $debugText');
           try {
-            await _ttsService.speak('已识别 $found');
+            await _ttsService.speak(debugText);
           } catch (_) {}
         }
         
-        debugPrint('拼凑失败: piece1=$piece1, piece2=$piece2');
+        debugPrint('拼凑失败: unique=${uniquePieces.length} pieces from ${allPieces.length} total');
         setState(() => _errorMessage = '只找到一颗棋子，自动重试...');
         setState(() => _state = AppState.ready);
         
-        Future.delayed(const Duration(seconds: 1), () {
-          if (mounted && _state == AppState.ready) {
-            _detectionCount = 0;
-            _startAutoDetection();
-            if (mounted) setState(() => _errorMessage = null);
-          }
-        });
+        if (!_warEnded) {
+          Future.delayed(const Duration(seconds: 1), () {
+            if (mounted && _state == AppState.ready && !_warEnded) {
+              _detectionCount = 0;
+              _startAutoDetection();
+              if (mounted) setState(() => _errorMessage = null);
+            }
+          });
+        }
         return;
       }
-      
-      debugPrint('Pieces: ${piece1.color.label}${piece1.rank.label} vs ${piece2.color.label}${piece2.rank.label}');
-      
-      // 语音播报识别结果
-      final announcement = '${piece1.color.label}${piece1.rank.label} 对 ${piece2.color.label}${piece2.rank.label}';
-      debugPrint('Announcing: $announcement');
-      try {
-        await _ttsService.speak(announcement);
-      } catch (_) {}
 
-      // 关闭闪光灯
-      debugPrint('=== About to turn off flash ===');
-      try {
-        await _cameraService.turnOff();
-        debugPrint('Flash turned off successfully');
-      } catch (e, st) {
-        debugPrint('turnOff EXCEPTION: $e\n$st');
-      }
-
-    setState(() {
-      _state = AppState.processing;
-      _processingStep = '4. 分析结果';
-    });
-
-    debugPrint('=== Step 4: Pieces assembled from multiple photos ===');
-
-    // 裁决
-    setState(() => _processingStep = '5. 裁决胜负');
-    final result = _refereeService.judge(piece1, piece2);
-
-    // Save to history
-    setState(() => _processingStep = '8. 保存记录');
-    await _historyService.addRecord(result);
-
-    // Announce result - 恢复 TTS
-    setState(() => _processingStep = '9. 语音播报');
-    
-    // 检查是否某方已被消灭（通过历史记录）
-    final resultAnnouncement = await _checkGameOver(result);
-    
-    try {
-      await _ttsService.speak(resultAnnouncement);
-    } catch (e, st) {
-      debugPrint('TTS error: $e\n$st');
-    }
-    debugPrint('After TTS, showing result...');
-
-    if (!mounted) return;
-    setState(() {
-      _lastResult = result;
-      _processingStep = ''; // 清除进度显示
-      if (result.isFlagCaptured) {
-        _state = AppState.gameOver;
-      } else {
-        _state = AppState.resultDisplay;
-      }
-    });
-
-    // 非旗帜捕获时，1秒后自动继续检测
-    if (!result.isFlagCaptured) {
-      Future.delayed(const Duration(seconds: 1), () {
-        if (mounted && _state == AppState.resultDisplay) {
-          _continuePlaying();
-        }
-      });
-    }
     } catch (e, stack) {
       debugPrint('_callReferee error: $e\n$stack');
       if (!mounted) return;
@@ -680,6 +851,8 @@ if (ocrResults.isNotEmpty) photosWithResults++;
   
   /// 显示所有调试照片（参考帧 + 检测帧 + OCR照片），带标记和滚动查看
   Future<void> _showAllDebugPhotos() async {
+    // 重置画廊页面索引，避免旧值越界
+    _galleryPageNotifier.value = 0;
     final allPhotos = <String>[];
     // 1. 参考帧（净空照）
     if (_referenceFramePath != null) {
@@ -803,8 +976,14 @@ if (ocrResults.isNotEmpty) photosWithResults++;
 
   /// 左右滑动查看照片大图（PageView）
   void _showPhotoSwipeGallery(BuildContext context, List<String> allPhotos, int initialIndex) {
+    if (allPhotos.isEmpty) return; // 空列表不打开
+    
+    final safeIndex = initialIndex.clamp(0, allPhotos.length - 1); // 防止越界
     final hasRef = _referenceFramePath != null;
     final hasDet = _lastDetectionFrame != null;
+    
+    // 重置页面索引
+    _galleryPageNotifier.value = safeIndex;
     
     showDialog(
       context: context,
@@ -824,11 +1003,12 @@ if (ocrResults.isNotEmpty) photosWithResults++;
                       child: ValueListenableBuilder<int>(
                         valueListenable: _galleryPageNotifier,
                         builder: (_, page, __) {
-                          final label = page >= 0 && page < allPhotos.length
-                              ? _getPhotoLabel(page, hasReference: hasRef, hasDetection: hasDet)
+                          final safePage = page.clamp(0, allPhotos.length - 1);
+                          final label = safePage >= 0 && safePage < allPhotos.length
+                              ? _getPhotoLabel(safePage, hasReference: hasRef, hasDetection: hasDet)
                               : '';
-                          final annotation = page >= 0 && page < allPhotos.length
-                              ? _getPhotoAnnotation(page, hasReference: hasRef, hasDetection: hasDet)
+                          final annotation = safePage >= 0 && safePage < allPhotos.length
+                              ? _getPhotoAnnotation(safePage, hasReference: hasRef, hasDetection: hasDet)
                               : '';
                           return Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
@@ -843,12 +1023,15 @@ if (ocrResults.isNotEmpty) photosWithResults++;
                         },
                       ),
                     ),
-                    Text('${initialIndex + 1} / ${allPhotos.length}',
+                    Text('${safeIndex + 1} / ${allPhotos.length}',
                       style: const TextStyle(color: Colors.grey)),
                     const SizedBox(width: 8),
                     IconButton(
                       icon: const Icon(Icons.close),
-                      onPressed: () => Navigator.pop(ctx2),
+                      onPressed: () {
+                        _galleryPageNotifier.value = 0; // 关闭时重置
+                        Navigator.pop(ctx2);
+                      },
                     ),
                   ],
                 ),
@@ -856,16 +1039,18 @@ if (ocrResults.isNotEmpty) photosWithResults++;
               // 主体：PageView 左右滑动
               Expanded(
                 child: PageView.builder(
-                  controller: PageController(initialPage: initialIndex),
+                  controller: PageController(initialPage: safeIndex),
                   onPageChanged: (p) => _galleryPageNotifier.value = p,
                   itemCount: allPhotos.length,
                   itemBuilder: (_, i) {
+                    final photoPath = i < allPhotos.length ? allPhotos[i] : null;
+                    if (photoPath == null) return const SizedBox.shrink();
                     return InteractiveViewer(
                       minScale: 1.0,
                       maxScale: 4.0,
                       child: Center(
                         child: Image.file(
-                          File(allPhotos[i]),
+                          File(photoPath),
                           fit: BoxFit.contain,
                           errorBuilder: (_, __, ___) => const Center(
                             child: Icon(Icons.broken_image, size: 64, color: Colors.grey),
@@ -884,6 +1069,7 @@ if (ocrResults.isNotEmpty) photosWithResults++;
   }
 
   void _continuePlaying() {
+    _warEnded = false; // 重置战争结束标记，允许继续检测
     setState(() {
       _state = AppState.ready;
       _lastResult = null;
@@ -932,7 +1118,21 @@ if (ocrResults.isNotEmpty) photosWithResults++;
 
   /// 结束战争 - 手动触发游戏结束
   Future<void> _endWar() async {
-    // 语音提示
+    _warEnded = true; // 立即标记，阻止任何进行中/排队的自动处理
+    debugPrint('War ended, flag set to true');
+    // 停止自动检测和识别（按下按钮后不再需要检测）
+    _stopAutoDetection();
+    
+    // 关闭闪光灯
+    try { await _cameraService.turnOff(); } catch (_) {}
+    
+    // 关闭屏幕常亮
+    await WakelockPlus.disable();
+    
+    // 停止任何正在播放的语音（如正在播报的识别结果）
+    await _ttsService.stop();
+    
+    // 语音提示（先停止再播新语音，避免干扰）
     await _ttsService.speak('友谊第一，比赛第二，纯属游戏，可不要伤感情哟！');
     
     if (!mounted) return;
@@ -977,7 +1177,8 @@ if (ocrResults.isNotEmpty) photosWithResults++;
         _goToReview();
         break;
       case 'continue':
-        // 继续游戏，重新开始检测
+        // 继续游戏，重新开启屏幕常亮和检测
+        await WakelockPlus.enable();
         _continuePlaying();
         break;
       case 'exit':
@@ -993,11 +1194,11 @@ if (ocrResults.isNotEmpty) photosWithResults++;
     String endMessage = '';
     
     try {
-      // 1. 检查当前结果是否军棋（军旗）被拔
+      // 1. 检查当前结果是否军旗被拔
       if (result.isFlagCaptured && result.loser != null) {
         warEnded = true;
-        endMessage = '${result.loser!.color.label}方军棋被拔，战争结束';
-        announcement = '${result.loser!.color.label}方军棋被拔，战争结束';
+        endMessage = '${result.loser!.color.label}方军旗被拔，战争结束';
+        announcement = '${result.loser!.color.label}方军旗被拔，战争结束';
       }
       
       // 2. 检查历史记录中的失败次数

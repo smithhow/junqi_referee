@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../services/history_service.dart';
 import '../models/piece_color.dart';
+import '../models/rank.dart';
 
 class ReviewScreen extends StatefulWidget {
   const ReviewScreen({super.key});
@@ -68,6 +69,24 @@ class _ReviewScreenState extends State<ReviewScreen> {
     }
   }
 
+  /// 将存储的颜色枚举名转为可读标签（如 'red' → '红色'）
+  String _colorLabel(String name) {
+    try {
+      return PieceColor.values.firstWhere((c) => c.name == name).label;
+    } catch (_) {
+      return name; // 未知时返回原始值供调试
+    }
+  }
+
+  /// 将军衔枚举名转为可读标签（如 'regimentCommander' → '团长'）
+  String _rankLabel(String name) {
+    try {
+      return Rank.values.firstWhere((r) => r.name == name).label;
+    } catch (_) {
+      return name; // 未知时返回原始值供调试
+    }
+  }
+
   String _formatTimestamp(String iso) {
     try {
       final dt = DateTime.parse(iso);
@@ -123,10 +142,14 @@ class _ReviewScreenState extends State<ReviewScreen> {
         final record = _records[index];
         final id = record['id'] as int;
         final timestamp = record['timestamp'] as String;
-        final aColor = _colorFromName(record['attacker_color'] as String);
-        final aRank = record['attacker_rank'] as String;
-        final dColor = _colorFromName(record['defender_color'] as String);
-        final dRank = record['defender_rank'] as String;
+        final aColorName = record['attacker_color'] as String;
+        final aRankName = record['attacker_rank'] as String;
+        final dColorName = record['defender_color'] as String;
+        final dRankName = record['defender_rank'] as String;
+        final aColor = _colorFromName(aColorName);
+        final dColor = _colorFromName(dColorName);
+        final aLabel = '${_colorLabel(aColorName)}${_rankLabel(aRankName)}';
+        final dLabel = '${_colorLabel(dColorName)}${_rankLabel(dRankName)}';
         final announcement = record['announcement'] as String;
         final isFlag = record['is_flag_captured'] == 1;
 
@@ -161,9 +184,9 @@ class _ReviewScreenState extends State<ReviewScreen> {
                 // 战斗结果
                 Row(
                   children: [
-                    Text('$aColor$aRank', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: aColor)),
+                    Text(aLabel, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: aColor)),
                     const Padding(padding: EdgeInsets.symmetric(horizontal: 6), child: Text('vs', style: TextStyle(color: Colors.grey))),
-                    Text('$dColor$dRank', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: dColor)),
+                    Text(dLabel, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: dColor)),
                   ],
                 ),
                 const SizedBox(height: 4),
