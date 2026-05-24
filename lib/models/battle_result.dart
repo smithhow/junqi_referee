@@ -36,43 +36,49 @@ class BattleResult {
     return loser!.color.label;
   }
 
-  /// 生成播报文本
+  /// 获取棋子可读名称：已识别则用军衔名，未识别则用原始文字（供调试）
+  String _displayName(Piece p) {
+    if (p.isRecognized) return p.rank.label;
+    return p.chineseChar; // 未识别时保留原始文字供调试
+  }
+
+  /// 生成显示/记录文本（干净格式）
+  /// 格式示例：
+  /// - "红色旅长胜蓝色连长"
+  /// - "红色师长平黑色炸弹"
+  /// - "蓝方军旗被拔"
+  /// 未识别的棋子保留原始文字供调试
   String get announcement {
-    final aColor = attacker.color.label;
-    final dColor = defender.color.label;
-
-    // 军棋被拔，战争结束
+    // 军棋被拔
     if (isFlagCaptured && loser != null) {
-      return '${loser!.color.label}方军棋被拔';
+      return '${loser!.color.label}方军旗被拔';
     }
 
-    // 同归于尽
     if (isTie) {
-      return '$aColor vs $dColor，同归于尽';
+      return '${attacker.color.label}${_displayName(attacker)}平${defender.color.label}${_displayName(defender)}';
     }
 
-    // 某方获胜
     if (winner != null) {
-      return '${winner!.color.label}胜';
+      final wName = _displayName(winner!);
+      final lName = loser != null ? _displayName(loser!) : '?';
+      return '${winner!.color.label}$wName胜${loser?.color.label ?? '?'}$lName';
     }
 
     return '裁决失败';
   }
 
-  /// 简洁日志文本
+  /// 日志文本（格式同 announcement）
   String get logEntry {
-    final a = '${attacker.color.label}${attacker.rank.label}';
-    final d = '${defender.color.label}${defender.rank.label}';
-
-    if (isFlagCaptured) {
-      return '$a vs $d → ${winner?.color.label ?? '?'}胜，游戏结束';
+    if (isFlagCaptured && loser != null) {
+      final l = loser!;
+      return '${_displayName(winner ?? attacker)}胜${_displayName(l)}，${l.color.label}方军旗被拔';
     }
     if (isTie) {
-      return '$a vs $d → 同归于尽';
+      return '${_displayName(attacker)}平${_displayName(defender)}';
     }
-    if (winner != null) {
-      return '$a vs $d → ${winner!.color.label}胜';
+    if (winner != null && loser != null) {
+      return '${_displayName(winner!)}胜${_displayName(loser!)}';
     }
-    return '$a vs $d → 未知';
+    return '${_displayName(attacker)} vs ${_displayName(defender)} → 未知';
   }
 }
