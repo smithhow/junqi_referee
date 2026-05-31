@@ -127,6 +127,7 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted) return;
       setState(() => _state = AppState.ready);
       _warEnded = false; // 重置战争结束标记
+      _allDebugPhotos = []; // 清空上一轮战争的历史照片
       // 语音提示用户倒扣手机（摄像头朝上）
       await _ttsService.speak(AppConstants.ttsFlipPhone);
       // 确保从点击"战争开始"到拍净空照大约3秒，给用户倒扣手机的时间
@@ -175,6 +176,7 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
       _referenceFramePath = imagePath; // 保存供调试查看
+      _allDebugPhotos.add(imagePath); // 保存到战争历史照片
       final ok = await _centerDetector.setReferenceFromPath(imagePath);
       if (ok) {
         debugPrint('Reference frame set, starting detection chain');
@@ -255,6 +257,10 @@ class _HomeScreenState extends State<HomeScreen> {
           '→ DETECTED'
         );
         debugPrint('Object detected in center, triggering capture!');
+        // 保存此检测帧到战争历史照片
+        if (_lastDetectionFrame != null) {
+          _allDebugPhotos.add(_lastDetectionFrame!);
+        }
         _stopAutoDetection();
         _triggerAutoCapture();
         return; // 不继续调度
@@ -336,6 +342,35 @@ class _HomeScreenState extends State<HomeScreen> {
     _debugPhotos.clear();
 
     try {
+      // 步骤 0: 验证检测 - 拍一张无闪光照与净空照比对，防止误检测
+      setState(() => _processingStep = '0. 验证检测');
+      final verifyPath = await _cameraService.captureFrame();
+      if (verifyPath != null && _centerDetector.hasReference) {
+        final verifyResult = await _centerDetector.detectFromPath(verifyPath);
+        debugPrint('VerifyDetection: changedRatio=${verifyResult?.changedRatio ?? "null"} '
+            'objectDetected=${verifyResult?.objectDetected}');
+        if (verifyResult != null && !verifyResult.objectDetected) {
+          // 验证帧与净空照相似度 > 80% → 检测失误（实际无棋子）
+          debugPrint('⚠️ 检测失误：验证帧与净空照相似，重回检测状态');
+          await _ttsService.speak('请调整到镜头正上方10cm左右哟');
+          if (!_warEnded && mounted) {
+            setState(() {
+              _errorMessage = '检测失误';
+              _state = AppState.ready;
+              _processingStep = '';
+            });
+            Future.delayed(const Duration(seconds: 1), () {
+              if (mounted && _state == AppState.ready && !_warEnded) {
+                _detectionCount = 0;
+                _startAutoDetection();
+                if (mounted) setState(() => _errorMessage = null);
+              }
+            });
+          }
+          return;
+        }
+      }
+      
       // 步骤 1: 闪光灯
       setState(() => _processingStep = '1. 打开闪光灯');
       try {
@@ -393,8 +428,9 @@ class _HomeScreenState extends State<HomeScreen> {
         
         if (imagePath == null) continue;
         
-        // 保存照片路径用于调试显示
+        // 保存照片路径用于调试显示（本轮调试 + 全战争历史）
         _debugPhotos.add(imagePath);
+        _allDebugPhotos.add(imagePath);
         
         // 从第一张照片获取图像尺寸
         if (_imageWidth == 0) {
@@ -567,10 +603,11 @@ if (ocrResults.isNotEmpty) photosWithResults++;
           debugPrint('  spacing: dx=$dx dy=$dy overlapX=${overlapX.toStringAsFixed(0)} overlapY=${overlapY.toStringAsFixed(0)}');
         }
         
-        // 判断阵营区分色：检测两个棋子的差异
+        // 判断阵营区分色：检测两个棋子的差异来区分阵营
         // 场景A：底色不同 → 用底色区分（如白底 vs 蓝底，同红字）
-        // 场景B：文字色不同 → 用文字色区分（如红字 vs 黑字，同底色）
+        // 场景B：文字色不同 → 用文字色区分（如红字 vs 黑字，同白底）
         // 场景C：都不同 → 优先用底色
+        // 注意：这是区分用的颜色，和单棋子命名规则（sideColor）不同
         
         PieceColor sideColor1, sideColor2;
         final bgDiff = rp1.colorAnalysis.bgColor != rp2.colorAnalysis.bgColor;
@@ -685,18 +722,15 @@ if (ocrResults.isNotEmpty) photosWithResults++;
           });
         }
       } else {
-        // 只识别到一颗棋子（或没有）
-        if (uniquePieces.isNotEmpty && _debugMode) {
-          // 调试模式：播报已识别的文字，用于验证OCR准确性
-          final debugText = '已识别 ${uniquePieces[0].text}';
-          debugPrint('Debug mode: $debugText');
-          try {
-            await _ttsService.speak(debugText);
-          } catch (_) {}
-        }
-        
+        // 不能识别出双方（只识别出一方或未能识别）
         debugPrint('拼凑失败: unique=${uniquePieces.length} pieces from ${allPieces.length} total');
-        setState(() => _errorMessage = '只找到一颗棋子，自动重试...');
+        
+        // 语音提示用户调整位置
+        try {
+          await _ttsService.speak('请调整到镜头正上方10cm左右哟');
+        } catch (_) {}
+        
+        setState(() => _errorMessage = '未能识别双方，自动重试...');
         setState(() => _state = AppState.ready);
         
         if (!_warEnded) {
@@ -974,6 +1008,82 @@ if (ocrResults.isNotEmpty) photosWithResults++;
     );
   }
 
+  /// 显示本次战争所有拍摄的照片（按拍摄时间顺序排列）
+  Future<void> _showWarPhotos() async {
+    if (_allDebugPhotos.isEmpty) {
+      await showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('战争照片'),
+          content: const Text('暂无照片'),
+          actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('关闭'))],
+        ),
+      );
+      return;
+    }
+    
+    await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('战争历史照片 (共${_allDebugPhotos.length}张)'),
+        content: SizedBox(
+          width: double.maxFinite,
+          height: MediaQuery.of(context).size.height * 0.65,
+          child: GridView.builder(
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 3,
+              crossAxisSpacing: 4,
+              mainAxisSpacing: 4,
+            ),
+            itemCount: _allDebugPhotos.length,
+            itemBuilder: (context, index) {
+              return GestureDetector(
+                onTap: () => _showPhotoSwipeGallery(context, _allDebugPhotos, index),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(6),
+                      child: Image.file(
+                        File(_allDebugPhotos[index]),
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => Container(
+                          color: Colors.grey[200],
+                          child: const Center(child: Icon(Icons.broken_image)),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      right: 4,
+                      bottom: 4,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.6),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          '${index + 1}',
+                          style: const TextStyle(color: Colors.white, fontSize: 11),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// 左右滑动查看照片大图（PageView）
   void _showPhotoSwipeGallery(BuildContext context, List<String> allPhotos, int initialIndex) {
     if (allPhotos.isEmpty) return; // 空列表不打开
@@ -1157,6 +1267,14 @@ if (ocrResults.isNotEmpty) photosWithResults++;
             child: const Text('复盘查询', style: TextStyle(fontSize: 18)),
           ),
           TextButton(
+            onPressed: () {
+              // 查看照片后返回此对话框
+              Navigator.pop(ctx, 'photos');
+            },
+            style: TextButton.styleFrom(backgroundColor: Colors.amber.shade100),
+            child: const Text('查看照片', style: TextStyle(fontSize: 18)),
+          ),
+          TextButton(
             onPressed: () => Navigator.pop(ctx, 'continue'),
             style: TextButton.styleFrom(backgroundColor: Colors.green.shade100),
             child: const Text('继续游戏', style: TextStyle(fontSize: 18)),
@@ -1175,6 +1293,10 @@ if (ocrResults.isNotEmpty) photosWithResults++;
     switch (choice) {
       case 'review':
         _goToReview();
+        break;
+      case 'photos':
+        // 查看本次战争所有拍摄的照片，供调试用
+        await _showWarPhotos();
         break;
       case 'continue':
         // 继续游戏，重新开启屏幕常亮和检测

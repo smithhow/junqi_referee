@@ -17,7 +17,15 @@ class PieceColorAnalysis {
   });
 
   /// 有效颜色（优先用底色，因为底色通常是区分阵营的特征）
+  ///
+  /// 规则：
+  /// 1. 如果底色和文字色都检测到且不同 → 用底色（底色比文字色更可靠）
+  /// 2. 如果底色已知 → 用底色
+  /// 3. 否则 fallback 到文字色
   PieceColor get sideColor {
+    if (bgColor != PieceColor.unknown && textColor != PieceColor.unknown && bgColor != textColor) {
+      return bgColor; // 背景和字体颜色都不一样 → 以背景色命名
+    }
     if (bgColor != PieceColor.unknown) return bgColor;
     if (textColor != PieceColor.unknown) return textColor;
     return PieceColor.unknown;
