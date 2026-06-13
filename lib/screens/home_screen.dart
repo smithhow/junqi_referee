@@ -38,9 +38,6 @@ class _RecognizedPiece {
   /// OCR识别的边界框位置（用于调试排序和间距）
   final Rect? boundingBox;
 
-  /// 用于区分阵营的侧边颜色（优先用底色）
-  PieceColor get sideColor => colorAnalysis.sideColor;
-
   _RecognizedPiece({
     required this.text,
     required this.rank,
@@ -542,7 +539,7 @@ class _HomeScreenState extends State<HomeScreen> {
       
       // 输出所有识别到的棋子（含更新后的颜色）
       for (final p in allPieces) {
-        _log('  - ${p.sideColor.label} ${p.rank.label} (${p.text}) ${p.colorAnalysis.debugString}');
+        _log('  - ${p.colorAnalysis.bgColor.label}底+${p.colorAnalysis.textColor}字 ${p.rank.label} (${p.text}) ${p.colorAnalysis.debugString}');
       }
       
       // 如果没找到任何棋子，显示调试照片并自动重试
@@ -603,12 +600,7 @@ class _HomeScreenState extends State<HomeScreen> {
               (b.colorAnalysis.bgColor != PieceColor.unknown ? 1 : 0);
           if (scoreA != scoreB) return scoreB.compareTo(scoreA);
           
-          // 3. sideColor 确定性优先（避免因 OCR 误读文字色导致命名错误）
-          final certainA = a.colorAnalysis.isSideColorUncertain ? 1 : 0;
-          final certainB = b.colorAnalysis.isSideColorUncertain ? 1 : 0;
-          if (certainA != certainB) return certainA.compareTo(certainB);
-
-          // 4. 反光率低优先（反光越少的照片颜色分析越可信）
+          // 3. 反光率低优先（反光越少的照片颜色分析越可信）
           final glareA = a.colorAnalysis.glareRatio;
           final glareB = b.colorAnalysis.glareRatio;
           if (glareA != glareB) return glareA.compareTo(glareB);
@@ -649,8 +641,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ? 'box=(${box.left.toInt()},${box.top.toInt()}) ${box.width.toInt()}x${box.height.toInt()} cx=${box.center.dx.toInt()} cy=${box.center.dy.toInt()}'
               : 'box=null';
           _log('  $label: text="${p.text}" rank=${p.rank.label} '
-              'textColor=${p.colorAnalysis.textColor} bgColor=${p.colorAnalysis.bgColor} '
-              'sideColor=${p.sideColor} $boxStr');
+              'textColor=${p.colorAnalysis.textColor} bgColor=${p.colorAnalysis.bgColor} $boxStr');
         }
         _log('====== ColorPair DEBUG ======');
         _debugPieceInfo('rp1', rp1);
@@ -668,81 +659,68 @@ class _HomeScreenState extends State<HomeScreen> {
         }
         
         // 判断阵营区分色：检测两个棋子的差异来区分阵营
-        // 场景A：底色不同 → 用底色区分（如白底 vs 蓝底，同红字）
-        // 场景B：文字色不同 → 用文字色区分（如红字 vs 黑字，同白底）
-        // 场景C：都不同 → 优先用底色
-        // 注意：这是区分用的颜色，和单棋子命名规则（sideColor）不同
+        // 规则：
+        // 1. 底色不同 → 用底色命名阵营
+        // 2. 底色相同/未知 → 用文字色命名阵营
+        // color_detector 只负责输出每个棋子的 bgColor + textColor，
+        // 不推断阵营。此处是 assembly 层的比较逻辑。
+        
+        final bg1 = rp1.colorAnalysis.bgColor;
+        final bg2 = rp2.colorAnalysis.bgColor;
+        final text1 = rp1.colorAnalysis.textColor;
+        final text2 = rp2.colorAnalysis.textColor;
         
         PieceColor sideColor1, sideColor2;
-        final bgDiff = rp1.colorAnalysis.bgColor != rp2.colorAnalysis.bgColor;
-        final textDiff = rp1.colorAnalysis.textColor != rp2.colorAnalysis.textColor;
-        bool isTextFallback = false; // 文字色保底区分标识
+        String colorSource; // "底色" 或 "文字色"
         
-        if (bgDiff) {
-          // 底色不同 → 先用 sideColor 命名，但检查每个棋子是否 sideColor 不确定。
-          // 不确定时降级用文字色命名（如"红色字体师长"），确保通用性。
-          final uncertain1 = rp1.colorAnalysis.isSideColorUncertain;
-          final uncertain2 = rp2.colorAnalysis.isSideColorUncertain;
-
-          if (uncertain1 || uncertain2) {
-            isTextFallback = true;
-            sideColor1 = uncertain1 ? rp1.colorAnalysis.textColor : rp1.sideColor;
-            sideColor2 = uncertain2 ? rp2.colorAnalysis.textColor : rp2.sideColor;
-            _log('ColorPair: ✅ 底色区分(欠确定→文字色) => '
-                '${uncertain1 ? "(黄底${rp1.colorAnalysis.textColor}字)" : sideColor1.label} vs '
-                '${uncertain2 ? "(黄底${rp2.colorAnalysis.textColor}字)" : sideColor2.label}');
-          } else {
-            sideColor1 = rp1.sideColor;
-            sideColor2 = rp2.sideColor;
-            _log('ColorPair: ✅ 底色区分 => bg=${rp1.colorAnalysis.bgColor}/${rp2.colorAnalysis.bgColor} '
-                '=> (sideColor) $sideColor1 vs $sideColor2');
-          }
-        } else if (textDiff) {
-          // 底色无法区分时，依赖文字色差异做最后保底
-          isTextFallback = true;
-          sideColor1 = rp1.colorAnalysis.textColor;
-          sideColor2 = rp2.colorAnalysis.textColor;
-          _log('ColorPair: ✅ 文字色区分 => $sideColor1 vs $sideColor2');
+        if (bg1 != PieceColor.unknown && bg2 != PieceColor.unknown && bg1 != bg2) {
+          // 底色不同且都已知 → 用底色
+          sideColor1 = bg1;
+          sideColor2 = bg2;
+          colorSource = '底色';
+          _log('ColorPair: 底色区分 => $bg1 vs $bg2');
+        } else if (text1 != PieceColor.unknown && text2 != PieceColor.unknown && text1 != text2) {
+          // 底色相同或未知，文字色不同 → 用文字色
+          sideColor1 = text1;
+          sideColor2 = text2;
+          colorSource = '文字色';
+          _log('ColorPair: 文字色区分 => $text1 vs $text2');
         } else {
-          sideColor1 = rp1.sideColor;
-          sideColor2 = rp2.sideColor;
-          _log('ColorPair: ❌ 无法区分颜色 => sideColor fallback: $sideColor1 vs $sideColor2 '
-              '(bg均=${rp1.colorAnalysis.bgColor}, text均=${rp1.colorAnalysis.textColor})');
+          // 无法区分：给默认值红/蓝
+          sideColor1 = PieceColor.red;
+          sideColor2 = PieceColor.blue;
+          colorSource = '默认';
+          _log('ColorPair: ❌ 无法区分，默认红蓝 => bg=($bg1,$bg2) text=($text1,$text2)');
         }
         
-        // 构建Piece对象（未知色则默认红/蓝）
+        // 构建Piece对象
         final piece1 = Piece(
           chineseChar: rp1.text,
           rank: rp1.rank,
-          color: sideColor1 != PieceColor.unknown ? sideColor1 : PieceColor.red,
+          color: sideColor1,
         );
         final piece2 = Piece(
           chineseChar: rp2.text,
           rank: rp2.rank,
-          color: sideColor2 != PieceColor.unknown ? sideColor2 : PieceColor.blue,
+          color: sideColor2,
         );
         
         _log('Pieces: ${piece1.color.label}${piece1.rank.label} vs ${piece2.color.label}${piece2.rank.label} '
-            'sideColors: $sideColor1 vs $sideColor2');
+            '（$colorSource）');
         
-        // 语音播报识别结果
-        // 如果是以文字色保底区分，播报"红色字体司令"表明这是字体颜色命名
+        // 语音播报：文字色区分时加"字体"前缀
+        final bool isTextFallback = colorSource == '文字色';
         String announceText;
         if (rp1.rank != Rank.unknown && rp2.rank != Rank.unknown) {
-          if (isTextFallback) {
-            announceText = '${piece1.color.label}字体${piece1.rank.label} 对 ${piece2.color.label}字体${piece2.rank.label}';
-          } else {
-            announceText = '${piece1.color.label}${piece1.rank.label} 对 ${piece2.color.label}${piece2.rank.label}';
-          }
+          announceText = isTextFallback
+              ? '${piece1.color.label}字体${piece1.rank.label} 对 ${piece2.color.label}字体${piece2.rank.label}'
+              : '${piece1.color.label}${piece1.rank.label} 对 ${piece2.color.label}${piece2.rank.label}';
         } else if (_debugMode) {
-          // 调试模式：军衔无法识别时，播报原始文字用于调试
           announceText = '识别 ${rp1.text} 对 ${rp2.text}';
         } else {
-          if (isTextFallback) {
-            announceText = '${piece1.color.label}字体${piece1.rank.label} 对 ${piece2.color.label}字体${piece2.rank.label}';
-          } else {
-            announceText = '${piece1.color.label}${piece1.rank.label} 对 ${piece2.color.label}${piece2.rank.label}';
-          }
+          announceText = isTextFallback
+              ? '${piece1.color.label}字体${piece1.rank.label} 对 ${piece2.color.label}字体${piece2.rank.label}'
+              : '${piece1.color.label}${piece1.rank.label} 对 ${piece2.color.label}${piece2.rank.label}';
         }
         
         _log('Announcing: $announceText');
