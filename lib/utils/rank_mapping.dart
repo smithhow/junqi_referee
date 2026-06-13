@@ -34,8 +34,11 @@ class RankMapping {
     }
 
     // 尝试子串匹配（OCR 可能识别出多余字符）
+    // 注意：只检查 trimmed.contains(entry.key)，不反向检查 entry.key.contains(trimmed)。
+    // 反向检查（如"军长".contains("闀?")）会因 UTF-16 编码重叠导致假阳性，
+    // 如 garbled "闀?" 被错误匹配为军长。
     for (final entry in _charToRank.entries) {
-      if (trimmed.contains(entry.key) || entry.key.contains(trimmed)) {
+      if (trimmed.contains(entry.key)) {
         debugPrint('RankMapping: substring match: $trimmed contains ${entry.key}');
         return entry.value;
       }
@@ -58,6 +61,16 @@ class RankMapping {
       '甯堥暱': Rank.battalionCommander,
       '甯堥': Rank.battalionCommander,
       '钀ラ暱': Rank.battalionCommander,
+      // 闪光灯下红通道提取后的高频 garbled 形式
+      '鐣堕暱': Rank.battalionCommander,
+      '鐣堕': Rank.battalionCommander,
+      '鏇归暱': Rank.battalionCommander,
+      '鏇鹃暱': Rank.battalionCommander,
+      '鐕熼暱': Rank.battalionCommander,
+      '钀遍暱': Rank.battalionCommander,
+      '鐩ч暱': Rank.battalionCommander,
+      // 闪光灯下红通道提取后的高频 garbled 单字形式
+      '闀?': Rank.battalionCommander,
       // === 工兵 ===
       '宸ュ叺': Rank.engineer,
       '宸ュ': Rank.engineer,
@@ -165,6 +178,8 @@ class RankMapping {
     const keywordToRank = {
       // 司令
       '司': Rank.commander, '閾': Rank.commander, '令': Rank.commander,
+      // 军长
+      '军': Rank.general,
       // 师长
       '师': Rank.divisionCommander, '甯傞': Rank.divisionCommander,
       // 旅长

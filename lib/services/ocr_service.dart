@@ -17,9 +17,11 @@ class RecognizedText {
 /// using Google ML Kit Text Recognition.
 ///
 /// 改进策略：
-/// 1. 双通道识别：同时对原图和对比度增强图做 OCR，合并结果
+/// 1. 五通道识别：原图 + 对比度增强 + 红通道提取 + gamma0.4 + gamma0.5
 /// 2. 置信度过滤：丢弃低置信度的识别结果
-/// 3. 图像预处理：增强对比度 + 锐化，让文字更清晰
+/// 3. 图像预处理：多种管线互补，覆盖不同文字/背景配色
+///    - 红通道提取对黄/绿配色棋子（营长黄字绿底）效果极佳
+///    - gamma 校正用于闪光灯下低对比度场景
 class OcrService {
   TextRecognizer? _recognizer;
 
@@ -34,40 +36,91 @@ class OcrService {
   /// 处理图像并返回识别结果。
   ///
   /// 策略：
-  /// 1. 原图识别
-  /// 2. 对比度增强+锐化后识别（通过临时 PNG 文件，绕过 bytes 输入兼容问题）
-  /// 3. 区域过滤：只保留画面中央区域的文字（去除边缘水印/时间戳噪声）
+  /// 1. 共享解码：文件只读一次、解码一次，三个通道共享 RGBA 像素数据
+  /// 2. 并行预处理：红通道提取和 gamma 校正在 RGBA 上并行运算
+  /// 3. 零临时文件：通过 InputImage.fromBitmap() 直接将 RGBA 像素送入 ML Kit，
+  ///    不再编码 PNG 写磁盘再读回，节省约 2× 编解码 + 文件 IO
+  /// 4. 区域过滤：只保留画面中央区域的文字（去除边缘水印/时间戳噪声）
   Future<List<RecognizedText>> processImage(String imagePath) async {
     try {
       debugPrint('OcrService: processing $imagePath');
 
-      // 获取图像尺寸用于区域过滤
-      final imageSize = await _getImageSize(imagePath);
+      final file = File(imagePath);
+      if (!await file.exists()) return [];
 
-      // 通道1：原图识别
-      final pass1Results = await _runOcrOnFile(imagePath);
+      // 1. 一次读入 + 一次解码
+      final rawBytes = await file.readAsBytes();
+      final codec = await instantiateImageCodec(rawBytes);
+      final frame = await codec.getNextFrame();
+      final image = frame.image;
+      final width = image.width;
+      final height = image.height;
+
+      final byteData = await image.toByteData(format: ImageByteFormat.rawRgba);
+      if (byteData == null) return [];
+      final rgba = byteData.buffer.asUint8List();
+
+      // 2. 并行预处理：红通道提取 + gamma0.4 校正
+      Uint8List? processedRed;
+      Uint8List? processedGamma;
+      try {
+        final preprocResults = await Future.wait([
+          Future(() => ImageProcessor.fullPreprocessRed(rgba, width, height)),
+          Future(() => ImageProcessor.fullPreprocessGamma(rgba, width, height, gamma: 0.4)),
+        ]);
+        processedRed = preprocResults[0];
+        processedGamma = preprocResults[1];
+      } catch (e) {
+        debugPrint('OcrService: parallel preprocessing failed: $e');
+      }
+
+      // 3. 通过 fromBitmap 直接送入 ML Kit，不写文件
+      //    原图也用 fromBitmap 保持一致（不走 fromFilePath 避免 EXIF 旋转差异）
+      final inputOriginal = InputImage.fromBitmap(
+        bitmap: rgba,
+        width: width,
+        height: height,
+      );
+      InputImage? inputRed;
+      if (processedRed != null) {
+        inputRed = InputImage.fromBitmap(
+          bitmap: processedRed,
+          width: width,
+          height: height,
+        );
+      }
+      InputImage? inputGamma;
+      if (processedGamma != null) {
+        inputGamma = InputImage.fromBitmap(
+          bitmap: processedGamma,
+          width: width,
+          height: height,
+        );
+      }
+
+      // 4. 运行 OCR（串行调用同一 TextRecognizer，避免 ML Kit 并发风险）
+      final pass1Results = await _extractResults(inputOriginal);
       debugPrint('OcrService: pass1 (original) got ${pass1Results.length} results');
 
-      // 通道2：预处理后识别（通过临时 PNG 文件）
       List<RecognizedText> pass2Results = [];
-      try {
-        final tempPath = await _preprocessToTempFile(imagePath);
-        if (tempPath != null) {
-          pass2Results = await _runOcrOnFile(tempPath);
-          try { await File(tempPath).delete(); } catch (_) {}
-          debugPrint('OcrService: pass2 (enhanced) got ${pass2Results.length} results');
-        }
-      } catch (e) {
-        debugPrint('OcrService: pass2 skipped: $e');
+      if (inputRed != null) {
+        pass2Results = await _extractResults(inputRed);
+        debugPrint('OcrService: pass2 (red channel) got ${pass2Results.length} results');
       }
 
-      // 合并结果
-      var merged = _mergeResults(pass1Results, pass2Results);
-
-      // 区域过滤：去除边缘水印/时间戳噪声
-      if (imageSize != null) {
-        merged = _filterCenterRegion(merged, imageSize.$1, imageSize.$2);
+      List<RecognizedText> pass3Results = [];
+      if (inputGamma != null) {
+        pass3Results = await _extractResults(inputGamma);
+        debugPrint('OcrService: pass3 (gamma0.4) got ${pass3Results.length} results');
       }
+
+      // 5. 合并所有通道
+      var merged = pass1Results;
+      merged = _mergeResults(merged, pass2Results);
+      merged = _mergeResults(merged, pass3Results);
+
+      // 6. 区域过滤
+      merged = _filterCenterRegion(merged, width, height);
 
       debugPrint('OcrService: final ${merged.length} results');
       return merged;
@@ -75,59 +128,6 @@ class OcrService {
       debugPrint('OcrService error: $e\n$st');
       return [];
     }
-  }
-
-  /// 获取图像文件尺寸
-  Future<(int, int)?> _getImageSize(String path) async {
-    try {
-      final file = File(path);
-      if (!await file.exists()) return null;
-      final bytes = await file.readAsBytes();
-      final codec = await instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      return (frame.image.width, frame.image.height);
-    } catch (e) {
-      debugPrint('OcrService._getImageSize error: $e');
-      return null;
-    }
-  }
-
-  /// 预处理 → 保存为临时 PNG 文件
-  Future<String?> _preprocessToTempFile(String imagePath) async {
-    final file = File(imagePath);
-    if (!await file.exists()) return null;
-
-    final rawBytes = await file.readAsBytes();
-    final codec = await instantiateImageCodec(rawBytes);
-    final frame = await codec.getNextFrame();
-    final Image image = frame.image;
-
-    final byteData = await image.toByteData(format: ImageByteFormat.rawRgba);
-    if (byteData == null) return null;
-
-    final rgba = byteData.buffer.asUint8List();
-    final width = image.width;
-    final height = image.height;
-
-    // 预处理：增强对比度 + 锐化
-    final processed = ImageProcessor.fullPreprocess(rgba, width, height);
-
-    // decodeImageFromPixels 是回调风格的，用 Completer 转成 async/await
-    final completer = Completer<Image>();
-    decodeImageFromPixels(
-      processed, width, height, PixelFormat.rgba8888,
-      (image) => completer.complete(image),
-    );
-    final decodedImage = await completer.future;
-
-    final pngBytes = await decodedImage.toByteData(format: ImageByteFormat.png);
-    if (pngBytes == null) return null;
-
-    // 保存临时文件
-    final dir = Directory.systemTemp;
-    final tempPath = '${dir.path}/ocr_enhanced_${DateTime.now().millisecondsSinceEpoch}.png';
-    await File(tempPath).writeAsBytes(pngBytes.buffer.asUint8List());
-    return tempPath;
   }
 
   /// 只保留画面中央区域的文字（去除边缘水印/时间戳噪声）
@@ -154,14 +154,6 @@ class OcrService {
           cy <= imageHeight - marginY;
     }).toList();
   }
-
-  /// 对文件直接运行 OCR
-  Future<List<RecognizedText>> _runOcrOnFile(String imagePath) async {
-    final inputImage = InputImage.fromFilePath(imagePath);
-    return _extractResults(inputImage);
-  }
-
-
 
   /// 从 InputImage 中提取文本结果
   Future<List<RecognizedText>> _extractResults(

@@ -46,3 +46,7 @@ app.*.map.json
 
 # Flutter Windows build
 /windows/
+
+# Debug/test output
+log_dump.txt
+字体和背景颜色*.txt

@@ -146,6 +146,48 @@ class CameraService {
     return true;
   }
 
+  /// 锁定曝光并设置曝光补偿。
+  ///
+  /// [offset] 曝光补偿值，范围由设备决定（通常 -2.0 ~ +2.0）。
+  ///   负值压暗画面，减小桌面反射影响；推荐 -0.7 ~ -1.0。
+  ///
+  /// 调用时机：闪光灯开启且画面稳定后。锁定后后续所有 takePicture()
+  /// 使用同一曝光参数，不受桌面亮度变化干扰。
+  Future<void> lockExposure({double offset = -0.7}) async {
+    if (_controller == null || !_controller!.value.isInitialized) return;
+    try {
+      await _controller!.setExposureMode(ExposureMode.locked);
+      await _controller!.setExposureOffset(offset);
+      debugPrint('CameraService: exposure locked at offset=$offset');
+    } catch (e) {
+      debugPrint('CameraService.lockExposure error (non-fatal): $e');
+    }
+  }
+
+  /// 在曝光锁定状态下，调整曝光补偿值。
+  /// 不同照片用不同 offset 进行包围曝光，让合并逻辑自动选最优结果。
+  Future<void> setExposureOffset(double offset) async {
+    if (_controller == null || !_controller!.value.isInitialized) return;
+    try {
+      await _controller!.setExposureOffset(offset);
+      debugPrint('CameraService: exposure offset changed to $offset');
+    } catch (e) {
+      debugPrint('CameraService.setExposureOffset error (non-fatal): $e');
+    }
+  }
+
+  /// 恢复自动曝光。
+  Future<void> unlockExposure() async {
+    if (_controller == null || !_controller!.value.isInitialized) return;
+    try {
+      await _controller!.setExposureMode(ExposureMode.auto);
+      await _controller!.setExposureOffset(0.0);
+      debugPrint('CameraService: exposure unlocked');
+    } catch (e) {
+      debugPrint('CameraService.unlockExposure error (non-fatal): $e');
+    }
+  }
+
   /// Clean up resources
   Future<void> dispose() async {
     await _controller?.dispose();

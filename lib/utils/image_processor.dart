@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 
@@ -59,10 +60,76 @@ class ImageProcessor {
     return result;
   }
 
+  /// Gamma 校正，适用于闪光灯下低对比度场景。
+  ///
+  /// [gamma] < 1 时暗化中间调，让亮部（文字）和暗部（背景/文字阴影）的对比更分明。
+  /// 对于"黄色文字在绿色背景"这种闪光灯下对比度极低的场景，gamma=0.4~0.5 效果较好。
+  ///
+  /// 与 enhanceContrast 的区别：
+  ///   - enhanceContrast 以 128 为界拉伸，亮者更亮暗者更暗
+  ///   - gamma 校正做的是非线性映射，对中间调影响更大
+  ///   - 两者组合可能会过度拉伸导致信息丢失，所以 gamma 管线不叠加 contrast
+  static Uint8List gammaCorrect(Uint8List rgbaBytes, {double gamma = 0.4}) {
+    final result = Uint8List(rgbaBytes.length);
+    // 预计算 gamma 查找表（0-255 → 0-255）
+    // gamma curve: output = 255 * (input/255)^(1/gamma)
+    // gamma < 1 时暗化中间调，让文字更突出
+    final lut = Uint8List(256);
+    for (int i = 0; i < 256; i++) {
+      lut[i] = (255.0 * pow(i / 255.0, 1.0 / gamma)).round().clamp(0, 255);
+    }
+
+    for (int i = 0; i < rgbaBytes.length; i += 4) {
+      if (i + 3 >= rgbaBytes.length) break;
+      result[i] = lut[rgbaBytes[i]];
+      result[i + 1] = lut[rgbaBytes[i + 1]];
+      result[i + 2] = lut[rgbaBytes[i + 2]];
+      result[i + 3] = rgbaBytes[i + 3];
+    }
+    return result;
+  }
+
   /// 完整预处理管线：先增强对比度，再锐化
   static Uint8List fullPreprocess(Uint8List rgbaBytes, int width, int height) {
     final enhanced = enhanceContrast(rgbaBytes, contrast: 1.8);
     return sharpen(enhanced, width, height);
+  }
+
+  /// 红通道提取：将 R 通道复制到 G 和 B，生成红通道灰度图。
+  ///
+  /// 原理：对于"黄字绿底"和"绿字黄底"这两种棋子，
+  /// R 通道的文字和背景亮度差异远大于原始 RGB：
+  ///   - 黄色（含黄字/黄底）: R 很高（~200），G 中等（~180），B 很低（~50）
+  ///   - 绿色（含绿字/绿底）: R 很低（~50-80），G 高（~160），B 低（~60）
+  /// → 红通道下：黄色 ~200 雪亮，绿色 ~50-80 深灰，对比度高达 150 级（59%）vs 原始 20-40 级（8-15%）
+  ///
+  /// 适用于：黄色/红色文字 vs 绿色/蓝色背景的棋子
+  static Uint8List extractRedChannel(Uint8List rgbaBytes) {
+    final result = Uint8List(rgbaBytes.length);
+    for (int i = 0; i < rgbaBytes.length; i += 4) {
+      if (i + 3 >= rgbaBytes.length) break;
+      final r = rgbaBytes[i];
+      // R=G=B=R  → 红通道灰度
+      result[i] = r;
+      result[i + 1] = r;
+      result[i + 2] = r;
+      result[i + 3] = rgbaBytes[i + 3];
+    }
+    return result;
+  }
+
+  /// Gamma 校正管线：先做 gamma 校正，再锐化
+  /// 用于闪光灯下低对比度场景（如黄色文字在绿色背景上）
+  static Uint8List fullPreprocessGamma(Uint8List rgbaBytes, int width, int height, {double gamma = 0.4}) {
+    final corrected = gammaCorrect(rgbaBytes, gamma: gamma);
+    return sharpen(corrected, width, height);
+  }
+
+  /// 红通道提取管线：红通道提取 + 锐化
+  /// 对黄/绿配色的棋子效果极佳
+  static Uint8List fullPreprocessRed(Uint8List rgbaBytes, int width, int height) {
+    final redOnly = extractRedChannel(rgbaBytes);
+    return sharpen(redOnly, width, height);
   }
 
   // === 内部 ===
