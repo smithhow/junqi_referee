@@ -140,7 +140,6 @@ class _ReviewScreenState extends State<ReviewScreen> {
       itemCount: _records.length,
       itemBuilder: (context, index) {
         final record = _records[index];
-        final id = record['id'] as int;
         final timestamp = record['timestamp'] as String;
         final aColorName = record['attacker_color'] as String;
         final aRankName = record['attacker_rank'] as String;

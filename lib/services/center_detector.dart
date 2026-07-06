@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui';
 import 'package:flutter/foundation.dart';
 
@@ -49,10 +48,6 @@ class CenterDetector {
   /// 参考帧的中心区域尺寸（采样后）
   int _refSampleW = 0;
   int _refSampleH = 0;
-
-  /// 原始图像宽高（用于坐标计算）
-  int _refOrigW = 0;
-  int _refOrigH = 0;
 
   /// 单个像素灰度差值超过此值视为"变化了"
   /// 范围 0~255
@@ -107,8 +102,6 @@ class CenterDetector {
   /// 从缓冲区提取中心区域并存储为参考帧
   void _extractAndStoreReference(
       Uint8List buffer, int width, int height) {
-    _refOrigW = width;
-    _refOrigH = height;
 
     final centerLeft = (width * 0.30).round();
     final centerTop = (height * 0.30).round();

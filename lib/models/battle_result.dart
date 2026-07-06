@@ -1,5 +1,4 @@
 import 'piece.dart';
-import 'rank.dart';
 
 /// 一次碰撞的裁决结果
 class BattleResult {

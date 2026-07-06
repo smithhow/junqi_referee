@@ -107,7 +107,6 @@ class ContourDetection {
 /// 轮廓检测器 - 基于图像亮度变化检测棋子
 /// 原理：棋子放在镜头上时，画面亮度发生变化
 class ContourDetector {
-  double? _baselineDarkRatio;
   int? _frameCount; // 跳过前几帧，等待相机稳定
   
   /// 当前使用的扫描参数（用于参数扫描）
@@ -384,7 +383,6 @@ class ContourDetector {
 
   /// 重置基准（识别完成后调用）
   void resetBaseline() {
-    _baselineDarkRatio = null;
     _frameCount = null;
   }
 

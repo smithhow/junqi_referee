@@ -1,4 +1,4 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 import 'package:flutter/foundation.dart';
@@ -9,8 +9,15 @@ import '../utils/image_processor.dart';
 class RecognizedText {
   final String text;
   final Rect boundingBox;
+  final List<Offset>? cornerPoints;
+  final double confidence;
 
-  const RecognizedText({required this.text, required this.boundingBox});
+  const RecognizedText({
+    required this.text,
+    required this.boundingBox,
+    this.cornerPoints,
+    this.confidence = 0.0,
+  });
 }
 
 /// Service for recognizing Chinese characters on chess pieces
@@ -131,19 +138,19 @@ class OcrService {
   }
 
   /// 只保留画面中央区域的文字（去除边缘水印/时间戳噪声）
-  /// [marginRatio] 边缘丢弃比例，默认 15%
+  /// [marginRatio] 边缘丢弃比例，默认 5%（原 15% 过于激进，会误杀有效结果）
   List<RecognizedText> _filterCenterRegion(
     List<RecognizedText> results,
     int imageWidth,
     int imageHeight, {
-    double marginRatio = 0.15,
+    double marginRatio = 0.05,
   }) {
     if (results.isEmpty) return results;
 
     final marginX = imageWidth * marginRatio;
     final marginY = imageHeight * marginRatio;
 
-    return results.where((r) {
+    final filtered = results.where((r) {
       final box = r.boundingBox;
       // 框的中心必须在画面中央区域
       final cx = box.center.dx;
@@ -153,9 +160,25 @@ class OcrService {
           cy >= marginY &&
           cy <= imageHeight - marginY;
     }).toList();
+
+    // Debug: 记录被过滤掉的结果
+    if (filtered.length < results.length) {
+      for (final r in results) {
+        if (!filtered.contains(r)) {
+          debugPrint('OcrService: _filterCenterRegion filtered out "${r.text}" '
+              'center=(${r.boundingBox.center.dx.toStringAsFixed(0)},'
+              '${r.boundingBox.center.dy.toStringAsFixed(0)}) '
+              'imageSize=($imageWidth,$imageHeight) '
+              'margin=($marginX,$marginY)');
+        }
+      }
+    }
+
+    return filtered;
   }
 
   /// 从 InputImage 中提取文本结果
+  /// 返回包含 cornerPoints 和 confidence 的 RecognizedText 列表。
   Future<List<RecognizedText>> _extractResults(
     InputImage inputImage, {
     double minConfidence = 0.0,
@@ -171,16 +194,25 @@ class OcrService {
         // 置信度过滤
         if (text.isEmpty || confidence < minConfidence) continue;
 
+        // 将 ML Kit 的 cornerPoints（List<Point<int>>?）转为 List<Offset>
+        final cornerPoints = line.cornerPoints
+            ?.map((p) => Offset(p.x.toDouble(), p.y.toDouble()))
+            .toList();
+
         results.add(RecognizedText(
           text: text,
           boundingBox: line.boundingBox,
+          cornerPoints: cornerPoints,
+          confidence: confidence,
         ));
       }
     }
     return results;
   }
 
-  /// 合并两通道结果：按文本去重
+  /// 合并两通道结果：按文本去重，择优保留。
+  /// 优先保留有 cornerPoints 的结果；
+  /// 如果都有 cornerPoints，保留置信度更高的。
   List<RecognizedText> _mergeResults(
     List<RecognizedText> pass1,
     List<RecognizedText> pass2,
@@ -192,7 +224,24 @@ class OcrService {
     final seenTexts = <String>{};
 
     for (final r in [...pass1, ...pass2]) {
-      if (seenTexts.add(r.text)) {
+      if (seenTexts.contains(r.text)) {
+        // 已有相同 text 的结果，择优保留
+        final idx = merged.indexWhere((m) => m.text == r.text);
+        if (idx >= 0) {
+          final existing = merged[idx];
+          // 优先选择有 cornerPoints 的
+          if (r.cornerPoints != null && existing.cornerPoints == null) {
+            merged[idx] = r;
+          } else if (r.cornerPoints != null && existing.cornerPoints != null) {
+            // 都有 cornerPoints，选置信度高的
+            if (r.confidence > existing.confidence) {
+              merged[idx] = r;
+            }
+          }
+          // 如果 r 没有 cornerPoints 而 existing 有，保留 existing
+        }
+      } else {
+        seenTexts.add(r.text);
         merged.add(r);
       }
     }

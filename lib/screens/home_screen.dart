@@ -1,4 +1,4 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui';
@@ -21,9 +21,12 @@ import '../services/rectangle_detector.dart';
 import '../services/referee_service.dart';
 import '../services/tts_service.dart';
 import '../utils/constants.dart';
+import '../utils/char_knowledge.dart';
+import '../utils/text_region_utils.dart';
 import '../utils/rank_mapping.dart';
 import '../widgets/camera_viewfinder.dart';
 import '../widgets/result_overlay.dart';
+import 'package:image_picker/image_picker.dart';
 
 /// 识别出的棋子（临时结构）
 class _RecognizedPiece {
@@ -45,6 +48,13 @@ class _RecognizedPiece {
     required this.imagePath,
     this.boundingBox,
   });
+}
+
+/// 调试覆盖图信息（标注框线的 PNG 及对应棋子标签）
+class _DebugOverlay {
+  final String path;
+  final String label;
+  const _DebugOverlay(this.path, this.label);
 }
 
 /// App state machine states
@@ -82,6 +92,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // 调试：存储拍摄的照片路径，用于显示实际拍摄效果
   List<String> _debugPhotos = [];
+
+  // 调试：采样区域标注图（PNG），带棋子标签
+  List<_DebugOverlay> _debugOverlays = [];
   
   // 调试：存储所有历史照片（检测+识别）
   List<String> _allDebugPhotos = [];
@@ -149,17 +162,159 @@ class _HomeScreenState extends State<HomeScreen> {
       _initFlipDetection(); // 启动加速度计监测手机翻转
       // 语音提示用户倒扣手机（摄像头朝上）
       await _ttsService.speak(AppConstants.ttsFlipPhone);
-      // 确保从点击"战争开始"到拍净空照大约3秒，给用户倒扣手机的时间
-      final elapsed = DateTime.now().difference(clickTime).inMilliseconds;
-      final remaining = 3000 - elapsed;
-      if (remaining > 100) {
-        await Future.delayed(Duration(milliseconds: remaining));
+      // 等待加速度计确认手机已倒扣（z < -6 持续3次 共600ms = 稳定倒扣）
+      // 不再使用固定定时器，防止在翻转过程中拍摄净空照
+      // 导致参考帧与检测时视野不一致，产生误检测
+      debugPrint('_startGame: waiting for face-down flip...');
+      if (!_wasFaceDown) {
+        for (int i = 0; i < 150; i++) { // 最多等 30 秒（150 × 200ms）
+          await Future.delayed(const Duration(milliseconds: 200));
+          if (_wasFaceDown) break;
+        }
+      }
+      if (!_wasFaceDown) {
+        debugPrint('_startGame: face-down timeout after 30s, starting anyway');
+      } else {
+        debugPrint('_startGame: face-down confirmed, stabilizing...');
+        // 倒扣确认后再等 300ms，确保手机完全稳定不动
+        await Future.delayed(const Duration(milliseconds: 300));
       }
       if (!mounted) return;
       // 开始自动检测（先拍净空照作为参考帧）
       _startAutoDetection();
     } else {
       setState(() => _errorMessage = '无法启动摄像头，请检查权限设置');
+    }
+  }
+
+  /// 从相册选照片并走识别流程（调试用）
+  Future<void> _pickPhotoFromGallery() async {
+    final picker = ImagePicker();
+    final XFile? image = await picker.pickImage(source: ImageSource.gallery);
+    if (image == null) return;
+
+    await WakelockPlus.enable();
+    setState(() {
+      _state = AppState.processing;
+      _debugPhotos = [];
+      _debugOverlays = [];
+    });
+
+    try {
+      // 复制到应用目录（避免路径权限问题）
+      final appDir = await getApplicationDocumentsDirectory();
+      final fileName = 'gallery_${DateTime.now().millisecondsSinceEpoch}.jpg';
+      final savedFile = await File(image.path).copy('${appDir.path}/$fileName');
+
+      final imagePath = savedFile.path;
+      _allDebugPhotos.add(imagePath);
+      _debugPhotos.add(imagePath);
+
+      // 获取图片尺寸
+      final decoded = await decodeImageFromList(await File(imagePath).readAsBytes());
+      final imgWidth = decoded.width;
+      final imgHeight = decoded.height;
+
+      // OCR 识别
+      final ocrResults = await _ocrService.processImage(imagePath);
+      if (!mounted) return;
+
+      if (ocrResults.isEmpty) {
+        setState(() {
+          _errorMessage = '未识别到文字，请换一张照片';
+          _state = AppState.welcome;
+        });
+        return;
+      }
+
+      // 识别颜色并构建棋子列表
+      final allPieces = <_RecognizedPiece>[];
+      final photoIdx = _allDebugPhotos.length - 1;
+
+      for (final block in ocrResults) {
+        final text = block.text.trim();
+        final rank = RankMapping.fromText(text);
+        if (rank == Rank.unknown) continue;
+
+        final box = block.boundingBox;
+        final cornerPoints = block.cornerPoints;
+
+        // 收集同棋子兄弟 TextLine
+        final siblingRects = <Rect>[];
+        for (final other in ocrResults) {
+          if (identical(other, block)) continue;
+          if (likelySamePiece(box, other.boundingBox)) {
+            siblingRects.add(other.boundingBox);
+          }
+        }
+
+        final tightBox = computeTextRegionFromGeometry(box, cornerPoints,
+            siblingTextRegions: siblingRects.isNotEmpty ? siblingRects : null,
+            imageSize: Size(imgWidth.toDouble(), imgHeight.toDouble()));
+        final bool isWideBlock =
+            imgWidth > 0 && tightBox.width > imgWidth * 0.35;
+
+        if (isWideBlock) {
+          final halfW = tightBox.width / 2;
+          final leftRect = Rect.fromLTRB(
+              tightBox.left, tightBox.top, tightBox.left + halfW, tightBox.bottom);
+          final rightRect = Rect.fromLTRB(
+              tightBox.left + halfW, tightBox.top, tightBox.right, tightBox.bottom);
+
+          final leftColor = await _colorDetector.analyzeColor(
+            imagePath, leftRect,
+            siblingTextRegions: siblingRects.isNotEmpty ? siblingRects : null,
+          );
+          final rightColor = await _colorDetector.analyzeColor(
+            imagePath, rightRect,
+            siblingTextRegions: siblingRects.isNotEmpty ? siblingRects : null,
+          );
+
+          if (leftColor.debugImagePath != null) _debugPhotos.add(leftColor.debugImagePath!);
+          if (rightColor.debugImagePath != null) _debugPhotos.add(rightColor.debugImagePath!);
+
+          allPieces.add(_RecognizedPiece(
+              text: text, rank: rank, colorAnalysis: leftColor,
+              imagePath: imagePath, boundingBox: leftRect));
+          allPieces.add(_RecognizedPiece(
+              text: text, rank: rank, colorAnalysis: rightColor,
+              imagePath: imagePath, boundingBox: rightRect));
+        } else {
+          final colorResult = await _colorDetector.analyzeColor(
+            imagePath, tightBox,
+            siblingTextRegions: siblingRects.isNotEmpty ? siblingRects : null,
+          );
+
+          if (colorResult.debugImagePath != null) _debugPhotos.add(colorResult.debugImagePath!);
+
+          allPieces.add(_RecognizedPiece(
+              text: text, rank: rank, colorAnalysis: colorResult,
+              imagePath: imagePath, boundingBox: tightBox));
+        }
+
+        _log('Gallery[' + photoIdx.toString() + ']: ' + text + ' -> ' + rank.label);
+      }
+
+      if (!mounted) return;
+
+      if (allPieces.isEmpty) {
+        setState(() {
+          _errorMessage = '未识别到已知棋子';
+          _state = AppState.welcome;
+        });
+        return;
+      }
+
+      // 跳到 debugReview 显示调试图
+      setState(() {
+        _state = AppState.debugReview;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorMessage = '处理失败: $e';
+        _state = AppState.welcome;
+      });
     }
   }
 
@@ -362,6 +517,7 @@ class _HomeScreenState extends State<HomeScreen> {
     
     // 清除上一轮的照片，避免累积导致索引越界
     _debugPhotos.clear();
+    _debugOverlays.clear();
 
     try {
       // 步骤 0: 验证检测 - 拍一张无闪光照与净空照比对，防止误检测
@@ -474,63 +630,263 @@ class _HomeScreenState extends State<HomeScreen> {
           debugPrint('OCR error: $e');
         }
         
+        // ===== OCR 空间邻近合并 =====
+        // ML Kit 可能把同一棋子的"司令"拆成"司""令"两条 TextLine。
+        // 如果它们 y 方向重叠且 x 间距 < 阈值，合并为一个 RecognizedText。
+        {
+          final mergedResults = <RecognizedText>[];
+          final used = List<bool>.filled(ocrResults.length, false);
+
+          for (int i = 0; i < ocrResults.length; i++) {
+            if (used[i]) continue;
+            final ri = ocrResults[i];
+
+            double bestDist = double.infinity;
+            int bestJ = -1;
+            for (int j = i + 1; j < ocrResults.length; j++) {
+              if (used[j]) continue;
+              final rj = ocrResults[j];
+              if (!likelySamePiece(ri.boundingBox, rj.boundingBox)) continue;
+              final dist = (ri.boundingBox.center.dx - rj.boundingBox.center.dx).abs();
+              if (dist < bestDist) {
+                bestDist = dist;
+                bestJ = j;
+              }
+            }
+
+            if (bestJ >= 0) {
+              final rj = ocrResults[bestJ];
+              final combinedText = ri.text + rj.text;
+              final combinedBox = ri.boundingBox.expandToInclude(rj.boundingBox);
+              final allCorners = <Offset>[];
+              if (ri.cornerPoints != null) allCorners.addAll(ri.cornerPoints!);
+              if (rj.cornerPoints != null) allCorners.addAll(rj.cornerPoints!);
+
+              mergedResults.add(RecognizedText(
+                text: combinedText,
+                boundingBox: combinedBox,
+                cornerPoints: allCorners.isNotEmpty ? allCorners : null,
+                confidence: ri.confidence > rj.confidence ? ri.confidence : rj.confidence,
+              ));
+              used[i] = true;
+              used[bestJ] = true;
+            } else {
+              used[i] = true;
+              mergedResults.add(ri);
+            }
+          }
+          ocrResults = mergedResults;
+          _log('SpatialMerge: ' + ocrResults.length.toString() + ' results after merge');
+        }
+
         // 对每个文字块检测颜色
+        // 瀵规瘃涓€枃瀛楀潡妫€娴嬮鑹?
         for (final block in ocrResults) {
           try {
-            final rank = RankMapping.fromText(block.text);
+            var text = block.text as String;
+            final box = block.boundingBox as Rect;
+            final cornerPoints = (block.cornerPoints as List<Offset>?);
+
+            // Clean text: remove OCR noise (non-17-set chars)
+            final rawText = text;
+            text = CharDeduction.filterToKnownChars(text);
+            if (text.isEmpty) {
+              _log('Cleaned[${photoIdx}]: ' + rawText + ' -> EMPTY, skipping');
+              continue;
+            }
+            if (text != rawText) {
+              _log('Cleaned[${photoIdx}]: ' + rawText + ' -> ' + text);
+            }
+
+            // ===== T4: Cross-piece merge detection =====
+            if (!CharDeduction.isValidTextForAnyRank(text)) {
+              _log('CrossPiece[' + photoIdx.toString() + ']: ' + text + ' is not valid rank, splitting...');
+              final splitTexts = CharDeduction.splitMergedText(text);
+
+               if (splitTexts.length >= 2) {
+                 final double splitX;
+                 if (cornerPoints != null && cornerPoints.length >= 4) {
+                   splitX = (cornerPoints[1].dx + cornerPoints[2].dx) / 2;
+                 } else {
+                   splitX = box.left + box.width / 2;
+                 }
+
+                 for (int si = 0; si < splitTexts.length; si++) {
+                   final subText = splitTexts[si];
+                   final subRank = RankMapping.fromText(subText);
+                   if (subRank == Rank.unknown) continue;
+
+                   final double subLeft = si == 0 ? box.left : splitX;
+                   final double subRight = si == 0 ? splitX : box.right;
+                   final Rect subBox = Rect.fromLTRB(
+                     subLeft, box.top, subRight, box.bottom,
+                   );
+
+                   final tightSubBox = computeTightTextRegion(subBox, cornerPoints);
+
+                   final subColor = await _colorDetector.analyzeColor(
+                     imagePath, tightSubBox,
+                     cornerPoints: cornerPoints,
+                   );
+                    if (subColor.debugImagePath != null) {
+                      _debugPhotos.add(subColor.debugImagePath!);
+                      _allDebugPhotos.add(subColor.debugImagePath!);
+                      _debugOverlays.add(_DebugOverlay(
+                        subColor.debugImagePath!,
+                        '${si == 0 ? "左" : "右"}-${subRank.label}',
+                      ));
+                    }
+                   allPieces.add(_RecognizedPiece(
+                     text: subText,
+                     rank: subRank,
+                     colorAnalysis: subColor,
+                     imagePath: imagePath,
+                     boundingBox: tightSubBox,
+                   ));
+                   _log('CrossPiece[' + photoIdx.toString() + '][' + si.toString() + ']: ' + subText + ' -> ' + subRank.label + ' box=' + tightSubBox.toString());
+                 }
+                 continue;
+               } else {
+                 _log('CrossPiece[' + photoIdx.toString() + ']: ' + text + ' could not be split');
+               }
+             }
+
+            // 收集同棋子兄弟 TextLine（用于两字合并后的缝隙采样）
+            final siblingRects = <Rect>[];
+            for (final other in ocrResults) {
+              if (identical(other, block)) continue;
+              if (likelySamePiece(block.boundingBox, other.boundingBox)) {
+                siblingRects.add(other.boundingBox);
+              }
+            }
+
+            // 找相邻棋子（用于接缝约束）
+            Offset? adjCenter;
+            Offset? myCenter;
+            for (final other in ocrResults) {
+              if (identical(other, block)) continue;
+              if (!likelySamePiece(block.boundingBox, other.boundingBox)) {
+                adjCenter = other.boundingBox.center;
+                myCenter = block.boundingBox.center;
+                break;
+              }
+            }
+
+            // ===== Normal processing =====
+            final rank = RankMapping.fromText(text);
             if (rank == Rank.unknown) continue;
-            
-            final box = block.boundingBox;
-            final bool isWideBlock = _imageWidth > 0 && box.width > _imageWidth * 0.35;
-            
+
+            final Rect tightBox = computeTextRegionFromGeometry(box, cornerPoints,
+                siblingTextRegions: siblingRects.isNotEmpty ? siblingRects : null,
+                imageSize: Size(_imageWidth.toDouble(), _imageHeight.toDouble()));
+            final bool isWideBlock = _imageWidth > 0 && tightBox.width > _imageWidth * 0.35;
+
             if (isWideBlock) {
-              _log('WideBlock[$photoIdx]: ${box.width.toInt()}px > ${(_imageWidth * 0.35).toInt()}px, splitting for color');
-              final halfW = box.width / 2;
-              
+              _log('WideBlock[' + photoIdx.toString() + ']: ' + tightBox.width.toInt().toString() + 'px > ' + (_imageWidth * 0.35).toInt().toString() + 'px');
+              final halfW = tightBox.width / 2;
+
               final leftRect = Rect.fromLTRB(
-                  box.left, box.top, box.left + halfW, box.bottom);
+                  tightBox.left, tightBox.top, tightBox.left + halfW, tightBox.bottom);
               final rightRect = Rect.fromLTRB(
-                  box.left + halfW, box.top, box.right, box.bottom);
-              
-              final leftColor = await _colorDetector.analyzeColor(imagePath, leftRect);
-              final rightColor = await _colorDetector.analyzeColor(imagePath, rightRect);
-              
+                  tightBox.left + halfW, tightBox.top, tightBox.right, tightBox.bottom);
+
+               final leftColor = await _colorDetector.analyzeColor(
+                 imagePath, leftRect,
+                 siblingTextRegions: siblingRects.isNotEmpty ? siblingRects : null,
+                 adjacentPieceCenter: adjCenter,
+                 thisPieceCenter: myCenter,
+               );
+               final rightColor = await _colorDetector.analyzeColor(
+                 imagePath, rightRect,
+                 siblingTextRegions: siblingRects.isNotEmpty ? siblingRects : null,
+                 adjacentPieceCenter: adjCenter,
+                 thisPieceCenter: myCenter,
+               );
+
+               if (leftColor.debugImagePath != null) {
+                 _debugPhotos.add(leftColor.debugImagePath!);
+                 _allDebugPhotos.add(leftColor.debugImagePath!);
+                 _debugOverlays.add(_DebugOverlay(
+                   leftColor.debugImagePath!,
+                   '左-${rank.label}',
+                 ));
+               }
+               if (rightColor.debugImagePath != null) {
+                 _debugPhotos.add(rightColor.debugImagePath!);
+                 _allDebugPhotos.add(rightColor.debugImagePath!);
+                 _debugOverlays.add(_DebugOverlay(
+                   rightColor.debugImagePath!,
+                   '右-${rank.label}',
+                 ));
+               }
+
               allPieces.add(_RecognizedPiece(
-                text: block.text,
+                text: text,
                 rank: rank,
                 colorAnalysis: leftColor,
                 imagePath: imagePath,
                 boundingBox: leftRect,
               ));
               allPieces.add(_RecognizedPiece(
-                text: block.text,
+                text: text,
                 rank: rank,
                 colorAnalysis: rightColor,
                 imagePath: imagePath,
                 boundingBox: rightRect,
               ));
-              _log('Piece[$photoIdx](L): ${rank.label} ${leftColor.debugString} '
-                  'box=(${leftRect.left.toInt()},${leftRect.top.toInt()}) ${leftRect.width.toInt()}x${leftRect.height.toInt()}');
-              _log('Piece[$photoIdx](R): ${rank.label} ${rightColor.debugString} '
-                  'box=(${rightRect.left.toInt()},${rightRect.top.toInt()}) ${rightRect.width.toInt()}x${rightRect.height.toInt()}');
-            } else {
-              final colorAnalysis = await _colorDetector.analyzeColor(imagePath, box);
+              _log('Piece[' + photoIdx.toString() + '](L): ' + rank.label + ' ' + leftColor.debugString);
+              _log('Piece[' + photoIdx.toString() + '](R): ' + rank.label + ' ' + rightColor.debugString);
+             } else {
+               // 收集同棋子兄弟 TextLine（用于两字合并后的缝隙采样）
+               final siblingRects = <Rect>[];
+               for (final other in ocrResults) {
+                 if (identical(other, block)) continue;
+                 if (likelySamePiece(block.boundingBox, other.boundingBox)) {
+                   siblingRects.add(other.boundingBox);
+                 }
+               }
+
+               // 找相邻棋子（用于接缝约束）
+               Offset? adjCenter;
+               Offset? myCenter;
+               for (final other in ocrResults) {
+                 if (identical(other, block)) continue;
+                 if (!likelySamePiece(block.boundingBox, other.boundingBox)) {
+                   adjCenter = other.boundingBox.center;
+                   myCenter = block.boundingBox.center;
+                   break;
+                 }
+               }
+
+               final colorAnalysis = await _colorDetector.analyzeColor(
+                 imagePath, tightBox,
+                 cornerPoints: cornerPoints,
+                 siblingTextRegions: siblingRects.isNotEmpty ? siblingRects : null,
+                 adjacentPieceCenter: adjCenter,
+                 thisPieceCenter: myCenter,
+               );
+
+               if (colorAnalysis.debugImagePath != null) {
+                 _debugPhotos.add(colorAnalysis.debugImagePath!);
+                 _allDebugPhotos.add(colorAnalysis.debugImagePath!);
+                 _debugOverlays.add(_DebugOverlay(
+                   colorAnalysis.debugImagePath!,
+                   rank.label,
+                 ));
+               }
               allPieces.add(_RecognizedPiece(
-                text: block.text,
+                text: text,
                 rank: rank,
                 colorAnalysis: colorAnalysis,
                 imagePath: imagePath,
-                boundingBox: box,
+                boundingBox: tightBox,
               ));
-              _log('Piece[$photoIdx]: ${rank.label} ${colorAnalysis.debugString} '
-                  'box=(${box.left.toInt()},${box.top.toInt()}) '
-                  '${box.width.toInt()}x${box.height.toInt()}');
+              _log('Piece[' + photoIdx.toString() + ']: ' + rank.label + ' ' + colorAnalysis.debugString);
             }
           } catch (e) {
-            debugPrint('Color detect error: $e');
+            debugPrint('Color detect error: ' + e.toString());
           }
         }
-        
         if (ocrResults.isNotEmpty) photosWithResults++;
       }
 
@@ -631,8 +987,8 @@ class _HomeScreenState extends State<HomeScreen> {
         _consecutiveFailures = 0;
         
         // 取前两个棋子
-        final rp1 = uniquePieces[0];
-        final rp2 = uniquePieces[1];
+        var rp1 = uniquePieces[0];
+        var rp2 = uniquePieces[1];
         
         // ===== 调试输出：每个棋子的详细信息 =====
         void _debugPieceInfo(String label, _RecognizedPiece p) {
@@ -643,11 +999,19 @@ class _HomeScreenState extends State<HomeScreen> {
           _log('  $label: text="${p.text}" rank=${p.rank.label} '
               'textColor=${p.colorAnalysis.textColor} bgColor=${p.colorAnalysis.bgColor} $boxStr');
         }
-        _log('====== ColorPair DEBUG ======');
-        _debugPieceInfo('rp1', rp1);
-        _debugPieceInfo('rp2', rp2);
-        
-        // 计算两个棋子边界框的间距
+         _log('====== ColorPair DEBUG ======');
+         _debugPieceInfo('rp1', rp1);
+         _debugPieceInfo('rp2', rp2);
+
+         // 收集同棋子兄弟 TextLine（用于两字合并后的缝隙采样）
+         final siblingRects = <Rect>[];
+         for (final p in allPieces) {
+           if (p.boundingBox != null) {
+             siblingRects.add(p.boundingBox!);
+           }
+         }
+
+         // 计算两个棋子边界框的间距
         if (rp1.boundingBox != null && rp2.boundingBox != null) {
           final b1 = rp1.boundingBox!;
           final b2 = rp2.boundingBox!;
@@ -656,6 +1020,65 @@ class _HomeScreenState extends State<HomeScreen> {
           final overlapX = (b1.width / 2 + b2.width / 2) - dx;
           final overlapY = (b1.height / 2 + b2.height / 2) - dy;
           _log('  spacing: dx=$dx dy=$dy overlapX=${overlapX.toStringAsFixed(0)} overlapY=${overlapY.toStringAsFixed(0)}');
+
+        // ===== T5: Same-size validation and correction =====
+        if (rp1.boundingBox != null && rp2.boundingBox != null) {
+          final b1 = rp1.boundingBox!;
+          final b2 = rp2.boundingBox!;
+          final wRatio = b1.width > b2.width ? b1.width / b2.width : b2.width / b1.width;
+          final hRatio = b1.height > b2.height ? b1.height / b2.height : b2.height / b1.height;
+
+          if (wRatio > 1.3 || hRatio > 1.3) {
+            final bool rp2TooWide = wRatio > 1.3 && b2.width > b1.width;
+            final bool rp2TooTall = hRatio > 1.3 && b2.height > b1.height;
+            final bool anomalyIsRp2 = rp2TooWide || rp2TooTall;
+            final anomPiece = anomalyIsRp2 ? rp2 : rp1;
+            final refPiece = anomalyIsRp2 ? rp1 : rp2;
+            final anomBox = anomPiece.boundingBox!;
+            final refBox = refPiece.boundingBox!;
+            _log('[SizeValidation] wRatio=' + wRatio.toStringAsFixed(2) + ' hRatio=' + hRatio.toStringAsFixed(2) + ' anomaly ' + anomBox.width.toString() + 'x' + anomBox.height.toString() + ' adjust to ' + refBox.width.toString() + 'x' + refBox.height.toString());
+
+             final correctedBox = Rect.fromCenter(
+               center: anomBox.center,
+               width: refBox.width,
+               height: refBox.height,
+             );
+
+             final newColor = await _colorDetector.analyzeColor(
+               anomPiece.imagePath, correctedBox,
+               siblingTextRegions: siblingRects.isNotEmpty ? siblingRects : null,
+             );
+              if (newColor.debugImagePath != null) {
+                _debugPhotos.add(newColor.debugImagePath!);
+                _allDebugPhotos.add(newColor.debugImagePath!);
+                _debugOverlays.add(_DebugOverlay(
+                  newColor.debugImagePath!,
+                  '校正-${anomPiece.rank.label}',
+                ));
+              }
+
+            final updatedPiece = _RecognizedPiece(
+              text: anomPiece.text,
+              rank: anomPiece.rank,
+              colorAnalysis: newColor,
+              imagePath: anomPiece.imagePath,
+              boundingBox: correctedBox,
+            );
+
+            if (anomPiece == rp2) {
+              uniquePieces[1] = updatedPiece;
+            } else {
+              uniquePieces[0] = updatedPiece;
+            }
+            rp1 = uniquePieces[0];
+            rp2 = uniquePieces[1];
+
+            _log('[SizeValidation] Done - corrected ' + anomPiece.text + ' box');
+          } else {
+            _log('[SizeValidation] OK: wRatio=' + wRatio.toStringAsFixed(2) + ' hRatio=' + hRatio.toStringAsFixed(2));
+          }
+        }
+
         }
         
         // 判断阵营区分色：检测两个棋子的差异来区分阵营
@@ -686,11 +1109,11 @@ class _HomeScreenState extends State<HomeScreen> {
           colorSource = '文字色';
           _log('ColorPair: 文字色区分 => $text1 vs $text2');
         } else {
-          // 无法区分：给默认值红/蓝
-          sideColor1 = PieceColor.red;
-          sideColor2 = PieceColor.blue;
-          colorSource = '默认';
-          _log('ColorPair: ❌ 无法区分，默认红蓝 => bg=($bg1,$bg2) text=($text1,$text2)');
+          // 无法区分底色和字迹色 → 不兜底，让调用方处理 unknown
+          sideColor1 = PieceColor.unknown;
+          sideColor2 = PieceColor.unknown;
+          colorSource = '无法区分';
+          _log('ColorPair: ❌ 无法区分，设为 unknown => bg=($bg1,$bg2) text=($text1,$text2)');
         }
         
         // 构建Piece对象
@@ -842,7 +1265,9 @@ class _HomeScreenState extends State<HomeScreen> {
     // 关闭闪光灯
     try { await _cameraService.turnOff(); } catch (_) {}
     
-    // 显示对话框
+    // 建立一个 path→label 的快速查找
+    final labelMap = {for (final o in _debugOverlays) o.path: o.label};
+    
     await showDialog(
       context: context,
       barrierDismissible: true,
@@ -859,9 +1284,11 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             itemCount: _debugPhotos.length,
             itemBuilder: (context, index) {
+              final path = _debugPhotos[index];
+              final isDebug = path.endsWith('.png');
+              final label = labelMap[path];
               return GestureDetector(
                 onTap: () {
-                  // 点击放大查看
                   showDialog(
                     context: context,
                     builder: (ctx2) => Dialog(
@@ -869,10 +1296,15 @@ class _HomeScreenState extends State<HomeScreen> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Image.file(
-                            File(_debugPhotos[index]),
+                            File(path),
                             fit: BoxFit.contain,
                           ),
-                          Text('第${index + 1}张 (点击关闭)', 
+                          if (label != null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Text(label, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
+                            ),
+                          Text(isDebug ? '调试图 (点击关闭)' : '第${index + 1}张 (点击关闭)', 
                             style: const TextStyle(fontSize: 14)),
                           TextButton(
                             onPressed: () => Navigator.pop(ctx2),
@@ -886,18 +1318,53 @@ class _HomeScreenState extends State<HomeScreen> {
                 child: Column(
                   children: [
                     Expanded(
-                      child: Image.file(
-                        File(_debugPhotos[index]),
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => const Center(
-                          child: Icon(Icons.broken_image, color: Colors.grey),
-                        ),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(8),
+                            child: Container(
+                              decoration: isDebug
+                                ? BoxDecoration(
+                                    border: Border.all(color: Colors.greenAccent, width: 3),
+                                    borderRadius: BorderRadius.circular(8),
+                                  )
+                                : null,
+                              child: Image.file(
+                                File(path),
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) => const Center(
+                                  child: Icon(Icons.broken_image, color: Colors.grey),
+                                ),
+                              ),
+                            ),
+                          ),
+                          if (isDebug)
+                            Positioned(
+                              top: 4, left: 4,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                                decoration: BoxDecoration(
+                                  color: Colors.greenAccent.withValues(alpha: 0.85),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  label ?? '调试',
+                                  style: const TextStyle(
+                                    color: Colors.black, fontSize: 10, fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                     Text(
-                      // 前3张是OCR照片，后3张是距离测试
-                      index < 3 ? 'OCR照片$index' : '距离${['6cm','8cm','10cm'][index - 3]}',
-                      style: const TextStyle(fontSize: 12, color: Colors.amber),
+                      isDebug ? (label ?? '调试图') : '原图',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: isDebug ? Colors.green : Colors.amber,
+                      ),
                     ),
                   ],
                 ),
@@ -1402,8 +1869,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// 处理加速度计事件
   void _handleAccelerometerEvent(AccelerometerEvent event) {
-    // 仅当游戏活跃且战争未结束时监测
-    if (_warEnded || _state == AppState.welcome || !mounted) return;
+    // 只要相机就绪就监测（不检查 _warEnded，战争结束后仍需感应翻转来「战争继续」）
+    if (_state == AppState.welcome || !mounted) return;
 
     final z = event.z;
 
@@ -1447,23 +1914,24 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// 翻转（手机拿起）触发：弹出提示对话框
   void _onFlipDetected() {
-    if (_warEnded || !mounted) return;
+    if (!mounted) return;
 
     debugPrint('FlipDetector: phone picked up!');
-    try {
-      _ttsService.speak('是否结束战争？');
-    } catch (_) {}
 
     showDialog(
       context: context,
-      barrierDismissible: true,
+      barrierDismissible: false,
       builder: (ctx) => AlertDialog(
-        title: const Text('检测到手机被拿起'),
-        content: const Text('是否已经结束战争？'),
+        title: const Text('手机已拿起'),
+        content: const Text('当前对局是否结束？'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('继续游戏'),
+            onPressed: () {
+              Navigator.pop(ctx);
+              _continuePlaying();
+            },
+            style: TextButton.styleFrom(foregroundColor: Colors.green),
+            child: const Text('战争继续', style: TextStyle(fontSize: 18)),
           ),
           TextButton(
             onPressed: () {
@@ -1471,7 +1939,7 @@ class _HomeScreenState extends State<HomeScreen> {
               _endWar();
             },
             style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('结束战争'),
+            child: const Text('战争结束', style: TextStyle(fontSize: 18)),
           ),
         ],
       ),
@@ -1763,6 +2231,26 @@ Widget _buildWelcome() {
                       ),
                     ),
                     child: const Text('战争开始'),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: 220,
+                  height: 44,
+                  child: OutlinedButton.icon(
+                    onPressed: _pickPhotoFromGallery,
+                    icon: const Icon(Icons.photo_library_outlined, size: 20),
+                    label: const Text(
+                      '从相册选照片',
+                      style: TextStyle(fontSize: 16, letterSpacing: 1),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white70,
+                      side: const BorderSide(color: Colors.white30),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(22),
+                      ),
+                    ),
                   ),
                 ),
                 SizedBox(height: 8 + bottomInset),

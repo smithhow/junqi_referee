@@ -77,7 +77,6 @@ class RankMapping {
       '宸ュ叿': Rank.engineer,
       '宸ュ叵': Rank.engineer,
       '宸ュ?': Rank.engineer,
-      '宸ュ叺': Rank.engineer,
       '宸ラ': Rank.engineer,
       // === 司令 ===
       '鍖呭皵': Rank.commander,
@@ -87,18 +86,11 @@ class RankMapping {
       '鍙告湀': Rank.commander,
       // === 军长 ===
       '鍐抽暱': Rank.general,
-      '鍐涢暱': Rank.general,
-      '鍐涢': Rank.general,
       '鍐涢?': Rank.general,
       // === 师长 ===
       '甯傞暱': Rank.divisionCommander,
-      '甯堥暱': Rank.divisionCommander,
-      '甯堥': Rank.divisionCommander,
       // === 炸弹 ===
       '鏃犵嚎': Rank.bomb,
-      '鐐稿脊': Rank.bomb,
-      '鐐稿': Rank.bomb,
-      '鐐稿脊': Rank.bomb,
       '鐐稿脊': Rank.bomb,
       '涔辩牍': Rank.bomb,
       '镐庝箞': Rank.bomb,
@@ -126,7 +118,6 @@ class RankMapping {
       '澶?': Rank.brigadeCommander,
       '鏃呴暱': Rank.brigadeCommander,
       '鏃呴': Rank.brigadeCommander,
-      '鏃呴暱': Rank.brigadeCommander,
       // === 团长 ===
       '浠佸暱': Rank.regimentCommander,
       '銆岄暱': Rank.regimentCommander,
@@ -148,33 +139,6 @@ class RankMapping {
       }
     }
 
-    // 关键词列表：用于从乱码中提取有效字符
-    // OCR可能返回 "鍥㈠崱" 这样的乱码，需要提取其中的有效字符
-    const rankKeywords = {
-      // 司令
-      '司', '閾', '令',
-      // 师长
-      '师', '甯傞',
-      // 旅长 (旅的乱码: 鍥, 浠)
-      '旅', '鍥', '浠',
-      // 团长 (团的乱码: 闀, 銆, 楼, 銆?)
-      '团', '闀', '銆', '楼',
-      // 营长
-      '营', '甯堥',
-      // 连长
-      '连', '鍐涢',
-      // 排长
-      '排',
-      // 工兵
-      '工', '兵', '宸ユ',
-      // 炸弹
-      '炸', '弹', '鏃犵',
-      // 地雷 (地的乱码: 鍦)
-      '地', '雷', '鍦',
-      // 军旗
-      '旗', '鍐版',
-    };
-    
     const keywordToRank = {
       // 司令
       '司': Rank.commander, '閾': Rank.commander, '令': Rank.commander,

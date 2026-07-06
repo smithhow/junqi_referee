@@ -1,0 +1,44 @@
+﻿{
+  "categories": {
+    "quick": {
+      "description": "Trivial tasks - single file changes",
+      "model": "qwen3.5:4b",
+      "provider": "local-ollama"
+    },
+    "unspecified-low": {
+      "description": "Simple tasks",
+      "model": "qwen3.5:4b",
+      "provider": "local-ollama"
+    },
+    "unspecified-high": {
+      "description": "Complex tasks",
+      "model": "qwen3.5:4b",
+      "provider": "local-ollama"
+    },
+    "deep": {
+      "description": "Complex analysis",
+      "model": "qwen3.5:4b",
+      "provider": "local-ollama"
+    },
+    "visual-engineering": {
+      "description": "UI/Frontend tasks",
+      "model": "qwen3.5:4b",
+      "provider": "local-ollama"
+    },
+    "artistry": {
+      "description": "Creative problem-solving",
+      "model": "glm-4.7-flash",
+      "provider": "glm-ai"
+    },
+    "ultrabrain": {
+      "description": "Hard reasoning",
+      "model": "glm-4.7-flash",
+      "provider": "glm-ai"
+    },
+    "writing": {
+      "description": "Documentation",
+      "model": "glm-4.7-flash",
+      "provider": "glm-ai"
+    }
+  }
+}
