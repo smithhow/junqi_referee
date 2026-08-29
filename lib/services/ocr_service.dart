@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+import 'package:path_provider/path_provider.dart';
 import '../utils/image_processor.dart';
 
 /// Result from OCR recognition
@@ -11,12 +12,14 @@ class RecognizedText {
   final Rect boundingBox;
   final List<Offset>? cornerPoints;
   final double confidence;
+  final List<List<Offset>>? elementCorners;
 
   const RecognizedText({
     required this.text,
     required this.boundingBox,
     this.cornerPoints,
     this.confidence = 0.0,
+    this.elementCorners,
   });
 }
 
@@ -106,6 +109,8 @@ class OcrService {
       }
 
       // 4. 运行 OCR（串行调用同一 TextRecognizer，避免 ML Kit 并发风险）
+      // 注意：竖排文字（短边相接时）ML Kit 置信度普遍偏低，过滤会误伤有效结果，
+      // 因此不做 confidence 过滤。
       final pass1Results = await _extractResults(inputOriginal);
       debugPrint('OcrService: pass1 (original) got ${pass1Results.length} results');
 
@@ -130,9 +135,124 @@ class OcrService {
       merged = _filterCenterRegion(merged, width, height);
 
       debugPrint('OcrService: final ${merged.length} results');
+
+      // 调试：OCR 结果文件日志（logcat 抓不到 print）
+      try {
+        final logDir = await getApplicationDocumentsDirectory();
+        final logFile = File('${logDir.path}/ocr_log.txt');
+        final sb = StringBuffer();
+        sb.writeln('${DateTime.now().toIso8601String()} image=${width}x$height results=${merged.length}');
+        for (final r in merged) {
+          final box = r.boundingBox;
+          sb.writeln('  text="${r.text}" conf=${r.confidence.toStringAsFixed(2)} '
+              'boxW=${box.width.round()} boxH=${box.height.round()} '
+              'cx=${box.center.dx.round()} cy=${box.center.dy.round()}');
+        }
+        await logFile.writeAsString(sb.toString(), mode: FileMode.append);
+      } catch (_) {}
+
       return merged;
     } catch (e, st) {
       debugPrint('OcrService error: $e\n$st');
+      return [];
+    }
+  }
+
+  /// 对图像指定区域 [region] 裁剪后单独 OCR。
+  ///
+  /// 用于颜色块内绑定军衔：短边相接时整图 OCR 的 box 位置不可靠，
+  /// 但颜色连通块（绿底/黄底）位置可靠。对每个颜色块裁剪后 OCR，
+  /// 块内文字就是该棋子的军衔。
+  /// [shrinkRatio] 若 >0，先将区域每侧向内缩该比例（避开混入的相邻棋子边缘）。
+  /// 返回裁剪区域内的文字识别结果；失败返回空列表。
+  Future<List<RecognizedText>> processImageRegion(
+    String imagePath, Rect region, {
+    double shrinkRatio = 0,
+  }) async {
+    try {
+      final file = File(imagePath);
+      if (!await file.exists()) return [];
+
+      if (shrinkRatio > 0) {
+        final dw = region.width * shrinkRatio;
+        final dh = region.height * shrinkRatio;
+        region = Rect.fromLTRB(region.left + dw, region.top + dh,
+            region.right - dw, region.bottom - dh);
+      }
+
+      final rawBytes = await file.readAsBytes();
+      final codec = await instantiateImageCodec(rawBytes);
+      final frame = await codec.getNextFrame();
+      final image = frame.image;
+      final fullWidth = image.width;
+      final fullHeight = image.height;
+
+      final x0 = region.left.round().clamp(0, fullWidth - 1);
+      final y0 = region.top.round().clamp(0, fullHeight - 1);
+      final x1 = region.right.round().clamp(0, fullWidth);
+      final y1 = region.bottom.round().clamp(0, fullHeight);
+      final rw = x1 - x0;
+      final rh = y1 - y0;
+      if (rw < 10 || rh < 10) return [];
+
+      final byteData = await image.toByteData(format: ImageByteFormat.rawRgba);
+      if (byteData == null) return [];
+      final full = byteData.buffer.asUint8List();
+
+      // 裁剪区域像素
+      final cropped = Uint8List(rw * rh * 4);
+      for (int y = 0; y < rh; y++) {
+        for (int x = 0; x < rw; x++) {
+          final src = ((y0 + y) * fullWidth + (x0 + x)) * 4;
+          final dst = (y * rw + x) * 4;
+          cropped[dst] = full[src];
+          cropped[dst + 1] = full[src + 1];
+          cropped[dst + 2] = full[src + 2];
+          cropped[dst + 3] = full[src + 3];
+        }
+      }
+
+      // 多通道识别（同 processImage）：原图 + 红通道 + gamma0.4，
+      // 对"黄字绿底/绿字黄底"棋子提升文字识别率。
+      final input = InputImage.fromBitmap(
+        bitmap: cropped,
+        width: rw,
+        height: rh,
+      );
+      final results = await _extractResults(input);
+
+      Uint8List? processedRed;
+      Uint8List? processedGamma;
+      try {
+        final preprocResults = await Future.wait([
+          Future(() => ImageProcessor.fullPreprocessRed(cropped, rw, rh)),
+          Future(() => ImageProcessor.fullPreprocessGamma(cropped, rw, rh, gamma: 0.4)),
+        ]);
+        processedRed = preprocResults[0];
+        processedGamma = preprocResults[1];
+      } catch (e) {
+        debugPrint('OcrService.processImageRegion preproc failed: $e');
+      }
+
+      if (processedRed != null) {
+        final redResults = await _extractResults(InputImage.fromBitmap(
+          bitmap: processedRed, width: rw, height: rh,
+        ));
+        final merged = _mergeResults(results, redResults);
+        if (processedGamma != null) {
+          final gammaResults = await _extractResults(InputImage.fromBitmap(
+            bitmap: processedGamma, width: rw, height: rh,
+          ));
+          return _mergeResults(merged, gammaResults);
+        }
+        return merged;
+      }
+
+      debugPrint('OcrService.processImageRegion: region=$region '
+          'got ${results.length} results');
+      return results;
+    } catch (e, st) {
+      debugPrint('OcrService.processImageRegion error: $e\n$st');
       return [];
     }
   }
@@ -178,7 +298,7 @@ class OcrService {
   }
 
   /// 从 InputImage 中提取文本结果
-  /// 返回包含 cornerPoints 和 confidence 的 RecognizedText 列表。
+  /// 返回包含 cornerPoints、elementCorners 和 confidence 的 RecognizedText 列表。
   Future<List<RecognizedText>> _extractResults(
     InputImage inputImage, {
     double minConfidence = 0.0,
@@ -196,14 +316,28 @@ class OcrService {
 
         // 将 ML Kit 的 cornerPoints（List<Point<int>>?）转为 List<Offset>
         final cornerPoints = line.cornerPoints
-            ?.map((p) => Offset(p.x.toDouble(), p.y.toDouble()))
+            .map((p) => Offset(p.x.toDouble(), p.y.toDouble()))
             .toList();
+
+        // 提取 element 级角点：每个字（或词）的 4 个角点
+        final elementCorners = line.elements.map((elem) {
+          return elem.cornerPoints
+              .map((p) => Offset(p.x.toDouble(), p.y.toDouble()))
+              .toList();
+        }).toList();
+
+        // 调试：输出每行的置信度和框大小（用 print 确保进入 logcat）
+        // ignore: avoid_print
+        print('OCR_SVC: text="$text" conf=${confidence.toStringAsFixed(2)} '
+            'boxW=${line.boundingBox.width.round()} boxH=${line.boundingBox.height.round()} '
+            'cx=${line.boundingBox.center.dx.round()} cy=${line.boundingBox.center.dy.round()}');
 
         results.add(RecognizedText(
           text: text,
           boundingBox: line.boundingBox,
           cornerPoints: cornerPoints,
           confidence: confidence,
+          elementCorners: elementCorners.isNotEmpty ? elementCorners : null,
         ));
       }
     }
@@ -229,11 +363,17 @@ class OcrService {
         final idx = merged.indexWhere((m) => m.text == r.text);
         if (idx >= 0) {
           final existing = merged[idx];
-          // 优先选择有 cornerPoints 的
-          if (r.cornerPoints != null && existing.cornerPoints == null) {
+          // 优先选择有 elementCorners 的（含更多细节）
+          if (r.elementCorners != null && existing.elementCorners == null) {
+            merged[idx] = r;
+          } else if (r.elementCorners != null && existing.elementCorners != null) {
+            // 都有 elementCorners，选置信度高的
+            if (r.confidence > existing.confidence) {
+              merged[idx] = r;
+            }
+          } else if (r.cornerPoints != null && existing.cornerPoints == null) {
             merged[idx] = r;
           } else if (r.cornerPoints != null && existing.cornerPoints != null) {
-            // 都有 cornerPoints，选置信度高的
             if (r.confidence > existing.confidence) {
               merged[idx] = r;
             }

@@ -31,8 +31,8 @@ dependencies:
   flutter:
     sdk: flutter
   cupertino_icons: ^1.0.8
-  camera: ^0.11.1
-  google_mlkit_text_recognition: ^0.15.1
+  camera: ^0.12.0+2
+  google_mlkit_text_recognition: ^0.16.0
   flutter_tts: ^4.2.2
   sqflite: ^2.4.2
   path_provider: ^2.1.5

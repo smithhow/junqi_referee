@@ -1,0 +1,396 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui';
+import 'package:flutter/material.dart';
+import '../models/app_state.dart';
+import '../models/battle_result.dart';
+import '../models/debug_overlay.dart';
+import '../models/recognized_piece.dart';
+import '../services/camera_service.dart';
+import '../services/center_detector.dart';
+import '../services/color_detector.dart';
+import '../services/detection_controller.dart';
+import '../services/flip_detector.dart';
+import '../services/history_service.dart';
+import '../services/ocr_service.dart';
+import '../services/ocr_processor.dart';
+import '../services/piece_assembler.dart';
+import '../services/referee_service.dart';
+import '../services/tts_service.dart';
+
+/// 裁判流程执行结果，告知调用方下一步动作。
+enum RunnerAction { retry, restartDetection, showResult, abort }
+
+class RefereeRunResult {
+  final RunnerAction action;
+  final BattleResult? result;
+  final Duration? delay;
+  final String? errorMessage;
+
+  RefereeRunResult({
+    required this.action,
+    this.result,
+    this.delay,
+    this.errorMessage,
+  });
+}
+
+/// 裁判流程执行器：封装拍照、OCR、装配、裁决、播报的完整流程。
+///
+/// 通过 callbacks 通知主界面更新状态，[call] 返回后调用方检查
+/// [RefereeRunResult.action] 决定后续（重试、显示结果、重新检测等）。
+///
+/// UI 显示状态通过 public getter 暴露，home_screen 读取后在 build 中渲染。
+class RefereeRunner {
+  RefereeRunner({
+    required this.camera,
+    required this.centerDetector,
+    required this.ocrService,
+    required this.ocrProcessor,
+    required this.colorDetector,
+    required this.refereeService,
+    required this.tts,
+    required this.history,
+    required this.flipDetector,
+    required this.detectionController,
+    required this.debugMode,
+    required void Function(void Function() fn) setState,
+    required void Function(String msg) log,
+    required bool Function() isMounted,
+    required Future<String> Function(BattleResult) checkGameOver,
+    required void Function() continuePlaying,
+    required void Function(List<String>, List<DebugOverlay>) showDebugDialog,
+  })  : _setState = setState,
+        _log = log,
+        _isMounted = isMounted,
+        _checkGameOver = checkGameOver,
+        _continuePlaying = continuePlaying,
+        _showDebugDialog = showDebugDialog;
+
+  final CameraService camera;
+  final CenterDetector centerDetector;
+  final OcrService ocrService;
+  final OcrProcessor ocrProcessor;
+  final ColorDetector colorDetector;
+  final RefereeService refereeService;
+  final TtsService tts;
+  final HistoryService history;
+  final FlipDetector flipDetector;
+  final DetectionController detectionController;
+  final bool debugMode;
+
+  final void Function(void Function() fn) _setState;
+  final void Function(String msg) _log;
+  final bool Function() _isMounted;
+  final Future<String> Function(BattleResult) _checkGameOver;
+  final void Function() _continuePlaying;
+  final void Function(List<String>, List<DebugOverlay>) _showDebugDialog;
+
+  /// 连续识别失败次数（用于抑制频繁 TTS 提示）
+  int consecutiveFailures = 0;
+
+  /// 本次识别拍摄/生成的调试照片路径
+  List<String> debugPhotos = [];
+
+  /// 所有历史照片（跨轮次累积）
+  List<String> allDebugPhotos = [];
+
+  /// 调试标注图层
+  List<DebugOverlay> debugOverlays = [];
+
+  /// 当前处理步骤描述（UI 展示用）
+  String processingStep = '';
+
+  /// 错误信息（UI 展示用）
+  String? errorMessage;
+
+  /// 最近一次裁决结果
+  BattleResult? lastResult;
+
+  /// 战争是否已结束
+  bool warEnded = false;
+
+  /// 当前应用状态
+  AppState state = AppState.welcome;
+
+  /// 执行完整裁判流程。
+  ///
+  /// 返回 [RefereeRunResult] 供调用方决定后续操作。
+  /// 流程中的 UI 状态更新通过 [setState] 回调同步。
+  Future<RefereeRunResult> call() async {
+    if (state != AppState.ready || warEnded) {
+      return RefereeRunResult(action: RunnerAction.abort);
+    }
+    detectionController.stop();
+    _setState(() {
+      state = AppState.capturing;
+      errorMessage = null;
+      processingStep = '';
+    });
+
+    debugPhotos.clear();
+    debugOverlays.clear();
+
+    try {
+      // Step 0: 验证检测
+      _setState(() => processingStep = '0. 验证检测');
+      final verifyPath = await camera.captureFrame();
+      if (verifyPath != null && centerDetector.hasReference) {
+        final verifyResult = await centerDetector.detectFromPath(verifyPath);
+        _log('VerifyDetection: changedRatio=${verifyResult?.changedRatio ?? "null"} '
+            'objectDetected=${verifyResult?.objectDetected}');
+        if (verifyResult != null && !verifyResult.objectDetected) {
+          _log('验证帧与净空照相似，重回检测状态');
+          await tts.speak('请调整到镜头正上方10cm左右哟');
+          if (!warEnded && _isMounted()) {
+            _setState(() {
+              errorMessage = '检测失误';
+              state = AppState.ready;
+              processingStep = '';
+            });
+            Future.delayed(const Duration(seconds: 1), () {
+              if (_isMounted() && state == AppState.ready && !warEnded) {
+                detectionController.start();
+                if (_isMounted()) _setState(() => errorMessage = null);
+              }
+            });
+          }
+          return RefereeRunResult(action: RunnerAction.restartDetection);
+        }
+      }
+
+      // Step 1: 闪光灯
+      _setState(() => processingStep = '1. 打开闪光灯');
+      try {
+        final ok = await camera.turnOn();
+        if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
+        debugPrint('turnOn result: $ok');
+      } catch (e, st) {
+        debugPrint('turnOn exception: $e\n$st');
+        _setState(() => errorMessage = '闪光灯失败: $e');
+        _setState(() => state = AppState.ready);
+        return RefereeRunResult(action: RunnerAction.abort, errorMessage: '闪光灯失败: $e');
+      }
+
+      await Future.delayed(const Duration(milliseconds: 50));
+      if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
+      debugPrint('Torch stabilized, starting OCR photos');
+
+      // Step 2: 拍照
+      _setState(() => processingStep = '2. 拍照中');
+      debugPrint('=== Step 2: Taking OCR picture ===');
+
+      List<RecognizedPiece> allPieces = [];
+      int photosWithResults = 0;
+
+      int imageWidth = 0;
+      int imageHeight = 0;
+
+      if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
+
+      for (int photoIdx = 0; photoIdx < 3; photoIdx++) {
+        if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
+
+        if (photoIdx == 0) {
+          try {
+            await camera.triggerFocus();
+          } catch (_) {}
+        }
+
+        String? imagePath;
+        try {
+          imagePath = await camera.takePicture();
+          debugPrint('takePicture[$photoIdx]: $imagePath');
+        } catch (e) {
+          debugPrint('takePicture error: $e');
+        }
+
+        if (imagePath == null) continue;
+
+        debugPhotos.add(imagePath);
+        allDebugPhotos.add(imagePath);
+
+        if (imageWidth == 0) {
+          try {
+            final file = File(imagePath);
+            final bytes = await file.readAsBytes();
+            final codec = await instantiateImageCodec(bytes);
+            final frame = await codec.getNextFrame();
+            imageWidth = frame.image.width;
+            imageHeight = frame.image.height;
+            debugPrint('Image size: $imageWidth x $imageHeight');
+          } catch (_) {}
+        }
+
+        List<dynamic> ocrResults = [];
+        try {
+          ocrResults = await ocrService.processImage(imagePath);
+          _log('OCR[$photoIdx]: found ${ocrResults.length} blocks');
+        } catch (e) {
+          debugPrint('OCR error: $e');
+        }
+
+        if (ocrResults.isNotEmpty) {
+          final merged = ocrProcessor.mergeSpatial(ocrResults);
+          final photoResult = await ocrProcessor.processPhoto(
+            imagePath: imagePath,
+            photoIdx: photoIdx,
+            ocrResults: merged,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+          );
+          allPieces.addAll(photoResult.pieces);
+          debugOverlays.addAll(photoResult.overlays);
+          for (final p in photoResult.debugPhotoPaths) {
+            debugPhotos.add(p);
+            allDebugPhotos.add(p);
+          }
+          photosWithResults++;
+        }
+      }
+
+      if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
+      _log('Total pieces found: ${allPieces.length} from $photosWithResults photos');
+
+      for (final p in allPieces) {
+        _log('  - ${p.colorAnalysis.bgColor.label}底+${p.colorAnalysis.textColor}字 ${p.rank.label} (${p.text}) ${p.colorAnalysis.debugString}');
+      }
+
+      if (allPieces.isEmpty) {
+        consecutiveFailures++;
+        _log('No pieces found (consecutive=$consecutiveFailures)');
+
+        if (debugPhotos.isNotEmpty && _isMounted() && !flipDetector.isFaceDown) {
+          _showDebugDialog(debugPhotos, debugOverlays);
+        }
+
+        _setState(() => errorMessage = '未能识别，自动重试...');
+        _setState(() => state = AppState.ready);
+
+        if (!warEnded) {
+          return RefereeRunResult(
+            action: RunnerAction.retry,
+            delay: const Duration(seconds: 3),
+          );
+        }
+        return RefereeRunResult(action: RunnerAction.abort);
+      }
+
+      // Step 3-4: 装配
+      final assembly = await PieceAssembler.assemble(
+        allPieces: allPieces,
+        colorDetector: colorDetector,
+        debugMode: debugMode,
+        log: _log,
+      );
+      if (assembly != null) {
+        consecutiveFailures = 0;
+        for (final p in assembly.debugPhotoPaths) {
+          debugPhotos.add(p);
+          allDebugPhotos.add(p);
+        }
+        debugOverlays.addAll(assembly.overlays);
+
+        _log('Announcing: ${assembly.announceText}');
+        try {
+          await tts.speak(assembly.announceText);
+        } catch (_) {}
+        if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
+
+        _log('=== About to turn off flash ===');
+        try {
+          await camera.turnOff();
+          debugPrint('Flash turned off successfully');
+        } catch (e, st) {
+          debugPrint('turnOff EXCEPTION: $e\n$st');
+        }
+
+        _setState(() {
+          state = AppState.processing;
+          processingStep = '4. 分析结果';
+        });
+
+        debugPrint('=== Step 4: Pieces assembled from multiple photos ===');
+
+        _setState(() => processingStep = '5. 裁决胜负');
+        final result = refereeService.judge(assembly.piece1, assembly.piece2);
+
+        _setState(() => processingStep = '8. 保存记录');
+        await history.addRecord(result);
+        if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
+
+        _setState(() => processingStep = '9. 语音播报');
+
+        final resultAnnouncement = await _checkGameOver(result);
+        if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
+
+        try {
+          await tts.speak(resultAnnouncement);
+        } catch (e, st) {
+          debugPrint('TTS error: $e\n$st');
+        }
+        debugPrint('After TTS, showing result...');
+        if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
+
+        if (!_isMounted()) return RefereeRunResult(action: RunnerAction.abort);
+        _setState(() {
+          lastResult = result;
+          processingStep = '';
+          if (result.isFlagCaptured) {
+            state = AppState.gameOver;
+          } else {
+            state = AppState.resultDisplay;
+          }
+        });
+
+        // 结果展示后自动继续下一轮检测（否则当然继续）。
+        // 只有"拿起手机"（第二次翻转感应）才会触发 _onPickUpDetected 询问是否结束战争。
+        if (!result.isFlagCaptured && !warEnded) {
+          Future.delayed(const Duration(seconds: 1), () {
+            if (_isMounted() && state == AppState.resultDisplay && !warEnded) {
+              _continuePlaying();
+            }
+          });
+        }
+
+        return RefereeRunResult(
+          action: RunnerAction.showResult,
+          result: result,
+        );
+      } else {
+        consecutiveFailures++;
+        _log('拼凑失败: assembly returned null from ${allPieces.length} total '
+            '(consecutive=$consecutiveFailures)');
+
+        if (consecutiveFailures >= 3) {
+          try {
+            await tts.speak('请调整到镜头正上方10cm左右哟');
+          } catch (_) {}
+        }
+
+        _setState(() => errorMessage = '未能识别双方，自动重试...');
+        _setState(() => state = AppState.ready);
+
+        if (!warEnded) {
+          return RefereeRunResult(
+            action: RunnerAction.retry,
+            delay: const Duration(seconds: 2),
+          );
+        }
+        return RefereeRunResult(action: RunnerAction.abort);
+      }
+    } catch (e, stack) {
+      debugPrint('_callReferee error: $e\n$stack');
+      if (!_isMounted()) return RefereeRunResult(action: RunnerAction.abort);
+      final failedStep = processingStep.isNotEmpty ? '失败于: $processingStep' : '';
+      _setState(() {
+        errorMessage = '处理出错\n$failedStep\n$e';
+        state = AppState.ready;
+        processingStep = '';
+      });
+      return RefereeRunResult(action: RunnerAction.abort, errorMessage: '$e');
+    } finally {
+      try { await camera.turnOff(); } catch (_) {}
+    }
+  }
+}

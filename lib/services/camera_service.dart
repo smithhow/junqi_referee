@@ -51,17 +51,7 @@ class CameraService {
   /// Capture a frame for detection
   /// Returns the image file path or null on failure
   Future<String?> captureFrame() async {
-    if (_controller == null || !_controller!.value.isInitialized) {
-      debugPrint('CameraService.captureFrame: not initialized');
-      return null;
-    }
-    try {
-      final xFile = await _controller!.takePicture();
-      return xFile.path;
-    } catch (e) {
-      debugPrint('CameraService.captureFrame error: $e');
-      return null;
-    }
+    return _takePictureWithRetry('captureFrame');
   }
 
   /// Check if camera is ready for capture
@@ -99,23 +89,33 @@ class CameraService {
 
   /// Take a picture and return the file path
   Future<String?> takePicture() async {
+    return _takePictureWithRetry('takePicture');
+  }
+
+  /// 内部：带指数退避重试的 takePicture，解决部分设备（Oppo 等）
+  /// 在连续 takePicture 调用时返回 "Previous capture has not returned yet" 的问题。
+  Future<String?> _takePictureWithRetry(String tag) async {
     if (_controller == null) {
-      debugPrint('CameraService.takePicture: controller is null');
+      debugPrint('CameraService.$tag: controller is null');
       return null;
     }
     if (!_controller!.value.isInitialized) {
-      debugPrint('CameraService.takePicture: controller not initialized');
+      debugPrint('CameraService.$tag: controller not initialized');
       return null;
     }
-    try {
-      debugPrint('CameraService.takePicture: starting...');
-      final xFile = await _controller!.takePicture();
-      debugPrint('CameraService.takePicture: got file ${xFile.path}');
-      return xFile.path;
-    } catch (e, stack) {
-      debugPrint('CameraService.takePicture error: $e\n$stack');
-      return null;
+    const delays = [Duration.zero, Duration(milliseconds: 500), Duration(milliseconds: 1500)];
+    for (int i = 0; i < delays.length; i++) {
+      if (i > 0) await Future.delayed(delays[i]);
+      try {
+        debugPrint('CameraService.$tag: attempt ${i + 1}...');
+        final xFile = await _controller!.takePicture();
+        debugPrint('CameraService.$tag: got file ${xFile.path}');
+        return xFile.path;
+      } catch (e) {
+        debugPrint('CameraService.$tag attempt ${i + 1} error: $e');
+      }
     }
+    return null;
   }
 
   /// Set focus mode to auto (if supported by device)

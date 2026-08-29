@@ -1,5 +1,4 @@
-﻿import 'package:flutter/foundation.dart';
-import '../models/rank.dart';
+﻿import '../models/rank.dart';
 
 class CharDeduction {
   CharDeduction._();
@@ -65,12 +64,35 @@ class CharDeduction {
       return [text];
     }
 
+    // 贪心最长匹配：把合并文本拆成若干"有效军衔"，每个子块对应一颗棋子。
+    // 例如 "营长司令" -> ["营长","司令"]，而不是按单字返回
+    // ["营长","营长","司令","司令"]（后者会导致重复子块、elementCorners 错位）。
     final result = <String>[];
-    for (int i = 0; i < text.length; i++) {
-      final c = text[i];
-      final deduced = deduceFromSingleChar(c);
-      if (deduced != null) {
-        result.add(deduced.label);
+    int i = 0;
+    while (i < text.length) {
+      String? best;
+      for (final rank in allRanks) {
+        final label = rank.label;
+        if (i + label.length <= text.length &&
+            text.substring(i, i + label.length) == label) {
+          if (best == null || label.length > best.length) best = label;
+        }
+      }
+      if (best != null) {
+        result.add(best);
+        i += best.length;
+      } else {
+        // 整标签匹配失败：尝试单字推断，补全为完整军衔。
+        // 例如 "司营" -> 司→司令，营→营长。
+        final char = text[i];
+        final rank = _singleCharToRank[char];
+        if (rank != null) {
+          result.add(rank.label);
+          i++;
+        } else {
+          // 遇到无法识别的字符，跳过避免死循环
+          i++;
+        }
       }
     }
 
