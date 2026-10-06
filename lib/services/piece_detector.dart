@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import '../models/piece_color.dart';
+import '../utils/binary_image.dart';
 import 'color_classifier.dart';
 
 class PieceRegion {
@@ -478,59 +479,8 @@ class PieceDetector {
     return [h, s, maxC];
   }
 
-  List<_Component> _connectedComponents(Uint8List mask, int w, int h) {
-    final visited = Uint8List(w * h);
-    final components = <_Component>[];
-
-    for (int y = 0; y < h; y++) {
-      for (int x = 0; x < w; x++) {
-        if (mask[y * w + x] == 1 && visited[y * w + x] == 0) {
-          final comp = _floodFill(mask, visited, w, h, x, y);
-          if (comp.area > 0) components.add(comp);
-        }
-      }
-    }
-    return components;
-  }
-
-  _Component _floodFill(
-      Uint8List mask, Uint8List visited, int w, int h, int sx, int sy) {
-    int minX = sx, maxX = sx, minY = sy, maxY = sy;
-    int area = 0;
-    final queueX = <int>[sx];
-    final queueY = <int>[sy];
-    visited[sy * w + sx] = 1;
-
-    while (queueX.isNotEmpty) {
-      final x = queueX.removeLast();
-      final y = queueY.removeLast();
-      area++;
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
-
-      for (int dy = -2; dy <= 2; dy += 2) {
-        for (int dx = -2; dx <= 2; dx += 2) {
-          if (dx == 0 && dy == 0) continue;
-          final nx = x + dx, ny = y + dy;
-          if (nx >= 0 && nx < w && ny >= 0 && ny < h &&
-              mask[ny * w + nx] == 1 && visited[ny * w + nx] == 0) {
-            visited[ny * w + nx] = 1;
-            queueX.add(nx); queueY.add(ny);
-          }
-        }
-      }
-    }
-    return _Component(
-      x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1, area: area);
-  }
-}
-
-class _Component {
-  final int x, y, w, h, area;
-  const _Component({
-    required this.x, required this.y,
-    required this.w, required this.h, required this.area,
-  });
+  List<Component> _connectedComponents(Uint8List mask, int w, int h) =>
+      // step: 2 —— 本类的掩码是 step:2 稀疏采样的，邻接距离必须与之匹配
+      // （见 binary_image.dart 的说明）。这与原 `_floodFill` 的语义一致。
+      connectedComponents(mask, w, h, step: 2);
 }
