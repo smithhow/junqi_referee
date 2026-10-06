@@ -55,19 +55,6 @@ class OcrService {
   /// 没有任何测试锁定。现已把 180° 显式纳入梯子。
   static const List<double> kRotationLadder = [45.0, 90.0, 135.0, 180.0];
 
-  /// 测试钩子，**默认 false = 生产行为完全不变**。
-  ///
-  /// 背景（2026-10-04 实拍照诊断，51 张已确认真值）：
-  /// 45/51 张 OCR 只读出一颗棋子，漏检率 63%；读出两颗时检出 100% 正确。
-  /// 本批照片棋子一律约 45° 对角摆放（正是上面注释里"MISS 组 57% 离水平
-  /// 30~60°"那一档），但梯子被 `!_containsRankPair` 挡住——只要已认出一个
-  /// 完整军衔就不再往上试，于是第二颗永远读不到。
-  ///
-  /// 门控条件与实际故障是否匹配，需要实测。integration_test/replay_force_rot_test.dart
-  /// 会把它置 true 跑全量回放，与基线 A/B 对比。验证完再决定是否改生产门控。
-  static bool debugForceRotationLadder = false;
-
-
   /// Get or create TextRecognizer
   TextRecognizer get _textRecognizer {
     _recognizer ??= TextRecognizer(
@@ -171,11 +158,9 @@ class OcrService {
       //    实测：竖排照片 IMG20261002105257 三个通道加起来一个块都认不出来（n=0）；
       //    MISS 组里 57% 的棋子文字离水平 30~60°（斜排），90° 的整数倍覆盖不到。
       //    所以按 [kRotationLadder] 逐个试，只在"前 3 遍一个军衔字都没认出来"时追加。
-      if (debugForceRotationLadder || !_containsRankPair(merged)) {
-        debugPrint('OcrService: rotation ladder '
-            'triggered (force=$debugForceRotationLadder, '
-            'containsRankPair=${_containsRankPair(merged)}) '
-            '$width x $height, trying $kRotationLadder');
+      if (!_containsRankPair(merged)) {
+        debugPrint('OcrService: no rank char in $width x $height after 3 passes, '
+            'trying rotations $kRotationLadder');
         for (final angle in kRotationLadder) {
           if (_containsRankPair(merged)) break; // 已经认出成对的字了就不用继续试
           final rotated = await _rotatedPass(image, width, height, angle);
