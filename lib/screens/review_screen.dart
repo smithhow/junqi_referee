@@ -147,8 +147,12 @@ class _ReviewScreenState extends State<ReviewScreen> {
         final dRankName = record['defender_rank'] as String;
         final aColor = _colorFromName(aColorName);
         final dColor = _colorFromName(dColorName);
-        final aLabel = '${_colorLabel(aColorName)}${_rankLabel(aRankName)}';
-        final dLabel = '${_colorLabel(dColorName)}${_rankLabel(dRankName)}';
+        // 阵营色来自文字色时（color_source='text'），补"字"标记，
+        // 与第二行播报文本保持同一口径（2026-09-26 用户反馈）。
+        final colorSource = record['color_source'] as String? ?? 'bg';
+        final marker = colorSource == 'text' ? '字' : '';
+        final aLabel = '${_colorLabel(aColorName)}$marker${_rankLabel(aRankName)}';
+        final dLabel = '${_colorLabel(dColorName)}$marker${_rankLabel(dRankName)}';
         final announcement = record['announcement'] as String;
         final isFlag = record['is_flag_captured'] == 1;
 

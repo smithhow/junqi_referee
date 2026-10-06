@@ -33,6 +33,10 @@ class CharDeduction {
 
   static bool isValidTextForAnyRank(String text) {
     if (text.isEmpty) return false;
+    // 所有军衔标签均为 2 字。长度 >2 只可能是跨子/缺字合并产生的噪声
+    // （如 "长连长"、"营长长"、"长营长"），不得视为合法军衔——
+    // 否则会被 RankMapping 的 contains 子串命中，错误归类（2026-09-27 连长/营长互换）。
+    if (text.length > 2) return false;
     for (final rank in allRanks) {
       final label = rank.label;
       bool allCharsMatch = true;

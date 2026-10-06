@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../models/app_state.dart';
 import '../models/battle_result.dart';
 import '../models/debug_overlay.dart';
+import '../models/piece.dart';
 import '../models/recognized_piece.dart';
 import '../services/camera_service.dart';
 import '../services/center_detector.dart';
@@ -57,7 +58,7 @@ class RefereeRunner {
     required void Function(void Function() fn) setState,
     required void Function(String msg) log,
     required bool Function() isMounted,
-    required Future<String> Function(BattleResult) checkGameOver,
+    required Future<String> Function(BattleResult, {String? announcementBase}) checkGameOver,
     required void Function() continuePlaying,
     required void Function(List<String>, List<DebugOverlay>) showDebugDialog,
   })  : _setState = setState,
@@ -82,7 +83,7 @@ class RefereeRunner {
   final void Function(void Function() fn) _setState;
   final void Function(String msg) _log;
   final bool Function() _isMounted;
-  final Future<String> Function(BattleResult) _checkGameOver;
+  final Future<String> Function(BattleResult, {String? announcementBase}) _checkGameOver;
   final void Function() _continuePlaying;
   final void Function(List<String>, List<DebugOverlay>) _showDebugDialog;
 
@@ -291,12 +292,6 @@ class RefereeRunner {
         }
         debugOverlays.addAll(assembly.overlays);
 
-        _log('Announcing: ${assembly.announceText}');
-        try {
-          await tts.speak(assembly.announceText);
-        } catch (_) {}
-        if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
-
         _log('=== About to turn off flash ===');
         try {
           await camera.turnOff();
@@ -316,12 +311,40 @@ class RefereeRunner {
         final result = refereeService.judge(assembly.piece1, assembly.piece2);
 
         _setState(() => processingStep = '8. 保存记录');
-        await history.addRecord(result);
+        // 生成复盘记录文本（包含阵营和裁决结果）。
+        // 文字色区分阵营时（底色相同/未知、文字色不同），记录与播报统一
+        // 使用"X字Y"口径，保证复盘与语音完全一致（2026-09-07 用户反馈）。
+        final textFallback = result.attacker.bgColor == result.defender.bgColor &&
+            result.attacker.textColor != result.defender.textColor;
+        String pieceLabel(Piece p) => textFallback
+            ? '${p.textColor.label}字${p.rank.label}'
+            : '${p.color.label}${p.rank.label}';
+        String recordText;
+        if (result.isTie) {
+          recordText = '${pieceLabel(result.attacker)}平${pieceLabel(result.defender)}';
+        } else if (result.winner != null && result.loser != null) {
+          recordText = '${pieceLabel(result.winner!)}胜${pieceLabel(result.loser!)}';
+        } else {
+          recordText = '${pieceLabel(result.attacker)}对${pieceLabel(result.defender)}';
+        }
+        await history.addRecord(result,
+            announcementOverride: recordText,
+            colorSource: textFallback ? 'text' : 'bg');
         if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
 
         _setState(() => processingStep = '9. 语音播报');
-
-        final resultAnnouncement = await _checkGameOver(result);
+        
+        // 组装裁决播报：识别颜色 + 裁决结果
+        String announceWithResult;
+        if (result.isTie) {
+          announceWithResult = '${assembly.announceText}，平';
+        } else if (result.winner != null) {
+          announceWithResult = '${assembly.announceText}，${result.winner!.rank.label}胜';
+        } else {
+          announceWithResult = assembly.announceText;
+        }
+        
+        final resultAnnouncement = await _checkGameOver(result, announcementBase: announceWithResult);
         if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
 
         try {
@@ -336,7 +359,9 @@ class RefereeRunner {
         _setState(() {
           lastResult = result;
           processingStep = '';
-          if (result.isFlagCaptured) {
+          // 军旗被拔只有确认二人游戏（warEnded）才进入 gameOver；
+          // 多人/多阵营场景下仅播报"全军覆没"，继续下一轮。
+          if (warEnded) {
             state = AppState.gameOver;
           } else {
             state = AppState.resultDisplay;
@@ -344,8 +369,10 @@ class RefereeRunner {
         });
 
         // 结果展示后自动继续下一轮检测（否则当然继续）。
-        // 只有"拿起手机"（第二次翻转感应）才会触发 _onPickUpDetected 询问是否结束战争。
-        if (!result.isFlagCaptured && !warEnded) {
+        // 军旗被拔不再自动结束战争（只播报"全军覆没"），
+        // 是否结束由用户决定（拿起手机触发 _onPickUpDetected 询问）。
+        // 只有 warEnded（被消灭/手动结束）才停止。
+        if (!warEnded) {
           Future.delayed(const Duration(seconds: 1), () {
             if (_isMounted() && state == AppState.resultDisplay && !warEnded) {
               _continuePlaying();

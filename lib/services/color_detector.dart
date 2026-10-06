@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import '../models/piece_color.dart';
 import '../utils/text_region_utils.dart';
 import 'seam_detector.dart';
+import 'color_classifier.dart';
 
 class PieceColorAnalysis {
   /// 鏂囧瓧棰滆壊锛堢孩瀛?榛戝瓧/钃濆瓧绛夛級
@@ -86,16 +87,19 @@ class _ColorSample {
 ///
 /// 绛栫暐锛氬悓鏃跺垎鏋愭枃瀛楀尯鍩熷拰灞曞紑鍖哄煙锛屽垎鍒彁鍙栨枃瀛楄壊鍜屽簳鑹层€?
 class ColorDetectorConfig {
-  // 橙框收缩灵敏度：背景亮度 std 的倍数（3σ → 2.0 已收紧红框）
-  static const double shrinkSigmaMultiplier = 2.0;
-  static const double shrinkThresholdMin = 15.0;
-  static const double shrinkThresholdMax = 50.0;
+  // 橙框收缩的比例类参数。原先还有 shrinkSigmaMultiplier / shrinkThresholdMin /
+  // shrinkThresholdMax（按"框外亮度中位数 ± Nσ"判文字像素），已随缺陷1 修复删除：
+  // 判据改成框内 RGB 聚类 + 边界一圈定底色，不再需要阈值。见 analyzeColor 方案A。
   // tightQuad 收缩前对橙框 Y 方向扩展比例（避免截断文字，调参阶段启用）
   static const double textExpandYRatio = 0.08;
   // 蓝框：tightQuad 每侧扩展比例
   static const double tightQuadExpandRatio = 0.25;
   // 橙框外侧背景采样偏移（像素）
   static const double outsideSampleOffset = 3.0;
+  // 底色判定：区域边界一圈的宽度（像素）。棋子是圆角方块、字在中间，
+  // 所以边界一圈必然是底色。用它替代"少数簇=字"——后者在粗白字上失效
+  // （实测字占 45~50% 像素，比底色还多，见 _kMeansPixelRgb2 注释）。
+  static const double bgRingDepth = 5.0;
   // 反光定义：高亮度 + 低饱和度 = 镜面反光白点
   static const double glareVHigh = 0.85;
   static const double glareSLow = 0.15;
@@ -195,6 +199,11 @@ class ColorDetector {
       Rect tightBox = effectiveRegion; // 默认回退到收缩后的区域
       List<Offset> textPixelCoords = [];
       List<Offset>? tightQuad;
+      /// 区域边界一圈是否由"彩色度更高"的那一簇占据。
+      /// true = 彩色是底色、白色那团是粗字（蓝底白字）。
+      /// false = 白色那团是底色、彩色是字（白底红字）。
+      /// 用于给色相分离加一条窄门禁，见 `_recoverByHue`。
+      bool coloredOwnsBorder = false;
       Offset? effCenter1 = charCenter1;
       Offset? effCenter2 = charCenter2;
 
@@ -217,16 +226,17 @@ class ColorDetector {
             cornerPoints, uDir, ColorDetectorConfig.textExpandYRatio);
 
         if (bgSamples.length >= 10) {
-          final sorted = List<double>.from(bgSamples)..sort();
-          final bgMedian = sorted[sorted.length ~/ 2];
-          double sumSq = 0;
-          for (final v in sorted) { sumSq += (v - bgMedian) * (v - bgMedian); }
-          final bgStd = sqrt(sumSq / sorted.length);
-          final threshold = (bgStd * ColorDetectorConfig.shrinkSigmaMultiplier)
-              .clamp(ColorDetectorConfig.shrinkThresholdMin,
-                  ColorDetectorConfig.shrinkThresholdMax);
+          // 【缺陷1 修复】这里原来会算 bgMedian/bgStd/threshold，然后用
+          // "|亮度 - bgMedian| > threshold" 判定文字像素。已删除。
+          //
+          // 原因：bgMedian 采自 OCR 框**外侧 3px 一圈**。框一旦偏移（见 D1），
+          // 那一圈采到的就不是本棋子的底色（可能是隔壁棋子或手指），
+          // 于是真正的底色被当成"偏离背景"→ 判成文字，整体反转。
+          // 现在改成在框内按 RGB 聚类、用**边界一圈**判定底色，见下方调用。
+          //
+          // `bgSamples` 仅保留作角点是否可用的合理性检查。
 
-          // 3. 扫描橙框内的所有像素，分文字/背景
+          // 3. 扫描橙框内的所有像素
           double minV = double.infinity, maxV = double.negativeInfinity;
           double minU = double.infinity, maxU = double.negativeInfinity;
           final textPx = <Offset>[];
@@ -239,6 +249,12 @@ class ColorDetector {
             if (p.dx > qx1) qx1 = p.dx; if (p.dy > qy1) qy1 = p.dy;
           }
 
+          // 【缺陷1 修复】原来是"|亮度 - 框外中位数| > 阈值就算文字"。
+          // 那个"框外中位数"来自 OCR 框外侧 3px 一圈，一旦框偏（D1）就会采到
+          // 隔壁棋子或手指，底色参照物整个换人。实测蓝底白字棋子因此有 53%
+          // 被判成"白底蓝字"（18/34）。
+          // 现在改成**框内按 RGB 聚类、多数簇 = 底色**，不再依赖框外采样。
+          final scanPixels = <_CollectedPixel>[];
           for (int py = qy0.round().clamp(0, height - 1);
                py <= qy1.round().clamp(0, height - 1); py += 2) {
             for (int px = qx0.round().clamp(0, width - 1);
@@ -258,17 +274,33 @@ class ColorDetector {
               final hsv = HSVColor.fromRgb(r, g, b);
               textRegionPixelCount++;
               if (_isGlare(hsv)) { glarePixelCount++; continue; }
+              scanPixels.add(_CollectedPixel(
+                  x: px, y: py, brightness: bright, hsv: hsv));
+            }
+          }
 
-              // 偏离背景亮度 = 文字像素
-              if ((bright - bgMedian).abs() > threshold) {
-                textHSV.add(hsv);
-                textPx.add(mp);
-                final pv = mp.dx * vDir.dx + mp.dy * vDir.dy;
-                final pu = mp.dx * uDir.dx + mp.dy * uDir.dy;
+          if (scanPixels.length > 20) {
+            // 底色判定用 effectiveRegion 边界一圈（棋子边缘必然是底色）。
+            final ring = ColorDetectorConfig.bgRingDepth;
+            final ringMask = scanPixels
+                .map((sp) => sp.x - effectiveRegion.left < ring ||
+                    effectiveRegion.right - sp.x < ring ||
+                    sp.y - effectiveRegion.top < ring ||
+                    effectiveRegion.bottom - sp.y < ring)
+                .toList();
+            final kRes = _kMeansPixelRgb2(scanPixels, ringMask: ringMask);
+            coloredOwnsBorder = _coloredOwnsBorder(scanPixels, kRes, ringMask);
+            for (int i = 0; i < scanPixels.length; i++) {
+              final sp = scanPixels[i];
+              if (kRes.isText[i]) {
+                textHSV.add(sp.hsv);
+                textPx.add(Offset(sp.x.toDouble(), sp.y.toDouble()));
+                final pv = sp.x * vDir.dx + sp.y * vDir.dy;
+                final pu = sp.x * uDir.dx + sp.y * uDir.dy;
                 if (pv < minV) minV = pv; if (pv > maxV) maxV = pv;
                 if (pu < minU) minU = pu; if (pu > maxU) maxU = pu;
               } else {
-                bgHSV.add(hsv);
+                bgHSV.add(sp.hsv);
               }
             }
           }
@@ -331,13 +363,26 @@ class ColorDetector {
             buffer, width, height, scanRect, step: 2);
 
         if (allPixels.length > 20) {
-          // ---- k-means(k=2) 按亮度分离文字/背景 ----
-          final brightnessList = allPixels.map((p) => p.brightness).toList();
-          final kResult = _kMeansBrightness1D(brightnessList);
+          // ---- k-means(k=2) 按 RGB 分离文字/背景 ----
+          // 【缺陷1 修复】原为 `_kMeansBrightness1D`（按亮度）。白字与浅蓝底
+          // 亮度接近，亮度轴分不开；且"少数簇=字"在粗白字上失效。
+          // 详见 _kMeansPixelRgb2 注释。
+          // 底色判定用 effectiveRegion 边界一圈（棋子边缘必然是底色）。
+          final ring = ColorDetectorConfig.bgRingDepth;
+          final ringMask = allPixels
+              .map((p) => p.x - effectiveRegion.left < ring ||
+                  effectiveRegion.right - p.x < ring ||
+                  p.y - effectiveRegion.top < ring ||
+                  effectiveRegion.bottom - p.y < ring)
+              .toList();
+          final kResult = _kMeansPixelRgb2(allPixels, ringMask: ringMask);
+          coloredOwnsBorder = _coloredOwnsBorder(allPixels, kResult, ringMask);
+          final ringSplit = _ringSplit(kResult, ringMask, allPixels);
           debugPrint('ColorDetector: k-means fallback text=${kResult.textCount} '
               'bg=${kResult.bgCount} '
               'cText=${kResult.textCentroid.toStringAsFixed(1)} '
-              'cBg=${kResult.bgCentroid.toStringAsFixed(1)}');
+              'cBg=${kResult.bgCentroid.toStringAsFixed(1)} '
+              'ringText=${ringSplit.$1} ringBg=${ringSplit.$2}');
 
           for (int i = 0; i < allPixels.length; i++) {
             final p = allPixels[i];
@@ -529,7 +574,18 @@ class ColorDetector {
           debugPrint('ColorDetector: hueRegion clipped by seam to $hueRegion');
         }
       }
-      final recovered = _recoverByHue(buffer, width, height, hueRegion);
+      // ========== 色相分离 ==========
+      // 亮度分离（方案A/B）依赖"框内哪个簇是文字"，而 OCR 框是紧贴文字的：
+      // 黄底绿字时绿字更暗会被分反，营长这种粗笔画黄字在框内又会占多数。
+      // 色相分离用"面积多数 = 底色"来分，方向不同、失效模式也不同，
+      // 所以它【无条件】接管——这是实测结论，不是保守选择：
+      //   区域级台架（test/color_region_accuracy_test.dart，25 条真实 OCR 框）
+      //     只用亮度分离            底色 60% 字色 76% 全对 56%
+      //     有条件接管(试过，弃用)  底色 72% 字色 76% 全对 72%
+      //     无条件接管(采用)        底色 88% 字色 92% 全对 88%
+      // 曾试过"只在 primary 不自洽时接管"，结果反而更差并让 4 张已认对的图回归。
+      final recovered =
+          _recoverByHue(buffer, width, height, hueRegion, whiteMassIsText: coloredOwnsBorder);
       if (recovered != null) {
         textColor = recovered.textColor;
         bgColor = recovered.bgColor;
@@ -548,6 +604,42 @@ class ColorDetector {
         if (satBg != PieceColor.unknown) {
           bgColor = satBg;
           debugPrint('ColorDetector: bg color=$bgColor (saturation fallback)');
+        }
+      }
+
+      // ========== 冲突消解：文字与底色物理上必然不同色 ==========
+      // 真实棋子的文字和底色是两种可区分的颜色（可读性设计）。
+      // 闪光灯下绿底/黄底色相都漂移到 40-50°（黄绿模糊区 15-80°），
+      // 模糊区像素依赖 G/B 比值分类，阈值附近容易整体误判（如黄底被判绿）。
+      // 依据物理不变量消解冲突：
+      //   1. 文字色相明确为绿（≥80°，不在模糊区）且底色被判绿、底色色相在模糊区
+      //      → 底色若为绿则与文字同色（不可能）→ 底色必为黄。
+      //   2. 底色色相明确为绿（≥80°）且文字被判绿、文字色相在模糊区
+      //      → 文字必为黄。
+      if (textColor == PieceColor.green && bgColor == PieceColor.green) {
+        double textHue = -1, bgHue = -1;
+        if (textHSV.isNotEmpty) {
+          double sh = 0;
+          for (final hsv in textHSV) {
+            sh += hsv.h;
+          }
+          textHue = sh / textHSV.length;
+        }
+        if (bgHSV.isNotEmpty) {
+          double sh = 0;
+          for (final hsv in bgHSV) {
+            sh += hsv.h;
+          }
+          bgHue = sh / bgHSV.length;
+        }
+        if (textHue >= 80 && bgHue >= 15 && bgHue < 80) {
+          bgColor = PieceColor.yellow;
+          debugPrint('ColorDetector: conflict resolve text=green '
+              '(bg hue ${bgHue.toStringAsFixed(0)}) -> bg=yellow');
+        } else if (bgHue >= 80 && textHue >= 15 && textHue < 80) {
+          textColor = PieceColor.yellow;
+          debugPrint('ColorDetector: conflict resolve bg=green '
+              '(text hue ${textHue.toStringAsFixed(0)}) -> text=yellow');
         }
       }
 
@@ -578,16 +670,92 @@ class ColorDetector {
         seamLine: seamLine,
       );
 
+      // 计算HSV和RGB统计
+      String textHsvInfo = '';
+      String bgHsvInfo = '';
+      if (textHSV.length > 0) {
+        double sumH = 0, sumS = 0, sumV = 0;
+        double sumR = 0, sumG = 0, sumB = 0;
+        double minH = 360, maxH = 0;
+        for (final hsv in textHSV) {
+          sumH += hsv.h; sumS += hsv.s; sumV += hsv.v;
+          sumR += hsv.r; sumG += hsv.g; sumB += hsv.b;
+          if (hsv.h < minH) minH = hsv.h;
+          if (hsv.h > maxH) maxH = hsv.h;
+        }
+        final n = textHSV.length;
+        final avgR = sumR/n;
+        final avgG = sumG/n;
+        final avgB = sumB/n;
+        textHsvInfo = ' textH=${(sumH/n).toStringAsFixed(0)}'
+            ' S=${(sumS/n).toStringAsFixed(2)}'
+            ' V=${(sumV/n).toStringAsFixed(2)}'
+            ' RGB=${avgR.round()}/${avgG.round()}/${avgB.round()}'
+            ' range=${minH.toStringAsFixed(0)}~${maxH.toStringAsFixed(0)}';
+      }
+      if (bgHSV.length > 0) {
+        double sumH = 0, sumS = 0, sumV = 0;
+        double sumR = 0, sumG = 0, sumB = 0;
+        double minH = 360, maxH = 0;
+        for (final hsv in bgHSV) {
+          sumH += hsv.h; sumS += hsv.s; sumV += hsv.v;
+          sumR += hsv.r; sumG += hsv.g; sumB += hsv.b;
+          if (hsv.h < minH) minH = hsv.h;
+          if (hsv.h > maxH) maxH = hsv.h;
+        }
+        final n = bgHSV.length;
+        final avgR = sumR/n;
+        final avgG = sumG/n;
+        final avgB = sumB/n;
+        final rOverG = avgG > 0 ? avgR / avgG : 0;
+        final gOverB = avgB > 0 ? avgG / avgB : 0;
+        bgHsvInfo = ' bgH=${(sumH/n).toStringAsFixed(0)}'
+            ' S=${(sumS/n).toStringAsFixed(2)}'
+            ' V=${(sumV/n).toStringAsFixed(2)}'
+            ' RGB=${avgR.round()}/${avgG.round()}/${avgB.round()}'
+            ' R/G=${rOverG.toStringAsFixed(2)}'
+            ' G/B=${gOverB.toStringAsFixed(2)}'
+            ' range=${minH.toStringAsFixed(0)}~${maxH.toStringAsFixed(0)}';
+      }
+      
       debugPrint('ColorDetector: result text=$textColor, bg=$bgColor '
           'glare=${(glareRatio * 100).toStringAsFixed(0)}% '
-          'tightBox=$tightBox');
-      // 调试：写入文件日志（logcat 抓不到 print），记录区域大小和识别结果
+          'tightBox=$tightBox$textHsvInfo$bgHsvInfo');
+      // 调试：写入文件日志（logcat 抓不到 print），记录区域大小、识别结果、反光比例、HSV统计
+      //
+      // 【2026-10-03 新增：把调用现场完整落盘】
+      // 起因：发现 App 走的是 `cornerPoints != null` 的 **quad-shrink 路**，
+      // 而主机台架（含 `color_region_accuracy_test.dart` 和新照片探针）
+      // 全都只传框、走 **k-means 兜底路** —— 两者是不同的代码路径。
+      // 于是台架可以 100% 通过而 App 明显出错（设备日志里 15 个 yellow/blue，
+      // 而该配色根本不存在）。没有真实入参就无法在主机上复现 App 的行为。
+      //
+      // 所以这里把**全部入参 + 走的分支 + 中间区域**一起写到 `ARG|` 行，
+      // 供 `tools/gen_color_regions_from_device.py` 生成忠实台架。
       try {
         final logDir = await getApplicationDocumentsDirectory();
         final logFile = File('${logDir.path}/color_log.txt');
+        final argLine = StringBuffer()
+          ..write('${DateTime.now().toIso8601String()} ')
+          ..write('branch=${cornerPoints != null && cornerPoints.length >= 4 ? "quad" : "kmeans"} ')
+          ..write('path=$imagePath ')
+          ..write('textRegion=$textRegion ')
+          ..write('effRegion=$effectiveRegion ')
+          ..write('tightBox=$tightBox ')
+          ..write('corner=${_fmtPoints(cornerPoints)} ')
+          ..write('siblings=${_fmtRects(siblingTextRegions)} ')
+          ..write('adjCtr=${_fmtPt(adjacentPieceCenter)} ')
+          ..write('thisCtr=${_fmtPt(thisPieceCenter)} ')
+          ..write('c1=${_fmtPt(charCenter1)} ')
+          ..write('c2=${_fmtPt(charCenter2)} ')
+          ..write('splitX=${splitX?.toStringAsFixed(1) ?? "-"} ')
+          ..write('seam=${_fmtSeam(seamLine)} ')
+          ..write('quad=${tightQuad == null ? "-" : _fmtPoints(tightQuad)} ');
+        await logFile.writeAsString('$argLine\n', mode: FileMode.append);
         await logFile.writeAsString(
-          '${DateTime.now().toIso8601String()} regionW=${textRegion.width.round()} '
-          'effW=${effectiveRegion.width.round()} text=$textColor bg=$bgColor\n',
+          'RES|${DateTime.now().toIso8601String()} regionW=${textRegion.width.round()} '
+          'effW=${effectiveRegion.width.round()} text=$textColor bg=$bgColor '
+          'glare=${(glareRatio * 100).toStringAsFixed(0)}%$textHsvInfo$bgHsvInfo\n',
           mode: FileMode.append,
         );
       } catch (_) {}
@@ -867,8 +1035,8 @@ class ColorDetector {
   }) {
     final zones = <Rect>[];
 
-    // 1. 基础扩展区域：文字框外扩 20%（从 40% 降低，因 textRegion 已收缩，避免溢出到相邻棋子）
-    final baseRegion = expandRect(textRegion, 0.2, imageSize: imageSize);
+    // 1. 基础扩展区域：文字框外扩 16%（面积扩大到1.74倍，避免溢出到棋子外部背景）
+    final baseRegion = expandRect(textRegion, 0.16, imageSize: imageSize);
     zones.add(baseRegion);
 
     // 2. 如果有兄弟文字框（同棋子另一字），加入缝隙区域
@@ -972,134 +1140,38 @@ class ColorDetector {
   ///   鍙湁"浣庨ケ鍜屽害 + 浠绘剰浜害"鐨勫儚绱犳墠绠楅粦鑹?鐏拌壊/鐧借壊鍣偣銆?
   /// - 绾?钃濆ⅷ姘村湪甯歌鍏夌収涓?v 杈冮珮锛? 0.5锛夛紝鍘熸湰灏辫蛋閫氫簡鑹茬浉鍒嗘敮锛岃涓轰笉鍙樸€?
   _ColorVoteResult _classifyColors(List<HSVColor> colors) {
-    if (colors.isEmpty) {
-      return _ColorVoteResult(
-        winner: PieceColor.unknown,
-        votes: const {},
-      );
+    final result = ColorClassifier.classify(colors);
+    _logColorVote(colors, result);
+    return _ColorVoteResult(winner: result.winner, votes: result.votes);
+  }
+
+  /// 结构化调试日志：[ColorVote] 记录每个颜色的票数与整体 HSV 统计。
+  void _logColorVote(List<HSVColor> colors, ColorVoteResult result) {
+    var totalVotes = 0;
+    for (final v in result.votes.values) {
+      totalVotes += v;
     }
-
-    int red = 0, blue = 0, green = 0, yellow = 0, black = 0, white = 0;
-
-    for (final hsv in colors) {
-      final h = hsv.h;
-      final s = hsv.s;
-      final v = hsv.v;
-      final r = hsv.r;
-      final g = hsv.g;
-      final b = hsv.b;
-
-      // ===== 鍙嶅厜/杩囨洕鍍忕礌杩囨护 =====
-      // 闂厜鐏湪妫嬪瓙閲夐潰褰㈡垚闀滈潰鍙嶅皠锛屼骇鐢熸瀬楂樹寒搴?鏋佷綆楗卞拰搴︾殑鐧借壊鍏夋枒銆?
-      // 杩欎簺鍍忕礌涓嶅寘鍚湁鏁堥鑹蹭俊鎭紝蹇呴』鎺掗櫎锛屽惁鍒欎細涓ラ噸鎷夊亸鎶曠エ缁撴灉銆?
-      // 鏉′欢锛氫寒搴?> 85% 涓?楗卞拰搴?< 15% 鈫?鐧戒寒鍙嶅厜鐐?
-      if (_isGlare(hsv)) continue;
-      // 鏉′欢锛氫寒搴?> overExposedV 鈫?浠讳綍鎺ヨ繎绾櫧鐨勮繃鏇濆儚绱犻兘璺宠繃
-      if (v > ColorDetectorConfig.overExposedV) continue;
-
-      // ===== 鏋佷綆鏄庡害 + 浣庨ケ鍜屽害 鈫?鐪熸鐨勯粦鑹?=====
-      // 鏆楀ⅷ姘达紙缁?绾?钃濓級閫氬父 v 杈冧綆浣?s 杈冮珮锛屽簲鎸夎壊鐩稿垎绫汇€?
-      // 鍙湁"浣庝寒搴?+ 浣庨ケ鍜屽害"鐨勫儚绱犳墠鏄湡姝ｇ殑榛戣壊/娣辩伆銆?
-      if (v < 0.20 && s < 0.25) {
-        black++;
-        continue;
-      }
-
-      // ===== 鐧借壊锛氶珮鏄庡害 + 浣庨ケ鍜屽害 =====
-      if (v > 0.80 && s < 0.12) {
-        white++;
-        continue;
-      }
-
-      // ===== 浣庨ケ鍜屽害鍣偣/娴呯伆 鈫?璺宠繃 =====
-      // 杩囨护鎺夊弽鍏夈€佸櫔鐐广€佽繃娓″尯鍩熺瓑鏃犺壊褰╀俊鎭殑鍍忕礌
-      if (s < 0.12) continue;
-
-      // ===== 褰╄壊鍒嗙被锛堟寜鑹茬浉锛屼笉鍐嶇敤 v 闃堝€艰烦杩囷級 =====
-      // 鍏抽敭鏀瑰姩锛氱Щ闄?v < 0.55 鈫?璺宠繃"瑙勫垯
-      // 鏆楄壊澧ㄦ按锛坴 鍦?0.2-0.55 涔嬮棿锛夊彧瑕佽壊鐩搁矞鏄庡氨搴旇璇嗗埆
-
-      if (((h >= 340 || h < 15) && r > g * 2.0) || (h >= 320 && s > 0.35)) {
-        // 绾㈣壊锛氭敹绱ц竟鐣屽埌 h<15锛堝師 h<25锛夛紝閬垮厤闂厜鐏笅榛勮壊搴曡壊鑹茬浉
-        // 婕傜Щ琚鍒や负绾㈣壊銆傚疄娴嬮粍鑹插簳鑹插湪闂厜鐏笅閮ㄥ垎鍍忕礌鑹茬浉闄嶈嚦 15-25锛?
-        // 杩欎簺鍍忕礌搴斿綊涓洪粍鑹茶€岄潪绾㈣壊銆?
-        red++;
-      } else if (h >= 190 && h < 270 && b > g * 1.2) {
-        // 钃濊壊
-        blue++;
-} else if (h >= 80 && h < 270) {
-        // 绿色：色相下界从 60 放宽到 55，抓取闪光灯下色相漂移的绿底
-        // 棋子。实测黄色底色色相集中在 42-48，极少达到 55+，安全。
-        // 上界 160->190: 实测军绿真色色相主要在 140-188，高于 190
-        // 的像素均为蓝色系（blue 分支优先），扩充对每日判定无冲突。
-        green++;
-      } else if (h < 80) {
-        // ===== 榛勭豢閲嶅彔鍖猴紙鑹茬浉婕傜Щ娑电洊鑼冨洿 = 15-80锛?=====
-        // 闂厜鐏笅涓ゆ柟闈㈣壊鐩告紓绉伙細
-        //   1. 缁胯壊搴曡壊/鏂囧瓧 鑹茬浉浠?80-160 婕傜Щ鍒?25-80锛堥粍鑹插尯闂达級
-        //   2. 榛勮壊搴曡壊 鑹茬浉婕傜Щ鍒?15-25锛堟殩榛?娴呮鍖洪棿锛?
-        //
-        // 鍖哄垎绛栫暐锛氬湪閲嶅彔鍖哄唴鐢?RGB 閫氶亾姣斿€煎垎绂?鐪熼粍"鍜?闂厜婕傜豢鐨勫亣榛?銆?
-        // 闂厜鐏粰鎵€鏈夐€氶亾绛夐噺鍔犵櫧锛屼絾缁胯壊濉戞枡鐨?G 閫氶亾澶╃劧楂樹簬 R銆?
-        // 闂厜鍚?R 璧朵笂 G锛屼絾 R > G * 1.05 鎵嶈鏄庢槸鐪熼粍锛堢孩鏄捐憲楂樹簬缁匡級锛?
-        // R 鈮?G * 1.05 璇存槑鏄棯鍏夋紓鐧界殑缁匡紙R 铏芥帴杩?G 浣嗘湭鏄捐憲瓒呰秺锛夈€?
-        // G > B 瑕佹眰锛氭棤璁虹湡榛勬紓缁匡紝G 閮藉簲楂樹簬 B銆?
-        if (g > b && r < g * 1.10) {
-          // G 通道占优 or R 未显著超过 G（10% 以内）→ 绿色
-          // 绿色字在闪光灯下 R 会抬升接近 G，但仍小于 G×1.10
-          green++;
-        } else {
-          yellow++;
-        }
-      }
+    if (totalVotes <= 0) return;
+    var sumH = 0.0, sumS = 0.0, sumV = 0.0;
+    var minH = 360.0, maxH = 0.0;
+    for (final c in colors) {
+      sumH += c.h;
+      sumS += c.s;
+      sumV += c.v;
+      if (c.h < minH) minH = c.h;
+      if (c.h > maxH) maxH = c.h;
     }
-
-    final votes = <PieceColor, int>{
-      PieceColor.red: red,
-      PieceColor.blue: blue,
-      PieceColor.green: green,
-      PieceColor.yellow: yellow,
-      PieceColor.black: black,
-      PieceColor.white: white,
-    };
-
-    PieceColor best = PieceColor.unknown;
-    int maxVotes = 0;
-    int totalVotes = 0;
-
-    for (final entry in votes.entries) {
-      totalVotes += entry.value;
-      if (entry.value > maxVotes) {
-        maxVotes = entry.value;
-        best = entry.key;
-      }
-    }
-
-    // ---- 缁撴瀯鍖栬皟璇曟棩蹇楋細[ColorVote] ----
-    if (totalVotes > 0) {
-      double sumH = 0, sumS = 0, sumV = 0;
-      double minH = 360, maxH = 0;
-      for (final c in colors) {
-        // 璺宠繃琚笂闈㈣繃婊よ鍒欒烦杩囩殑鍍忕礌锛堟垜浠粺璁℃墍鏈変紶鍏ョ殑鏍锋湰锛?
-        sumH += c.h; sumS += c.s; sumV += c.v;
-        if (c.h < minH) minH = c.h;
-        if (c.h > maxH) maxH = c.h;
-      }
-      final n = colors.length;
-      debugPrint('[ColorVote] 鏍锋湰=$n '
-          '寰楃エ(绾?$red 钃?$blue 缁?$green 榛?$yellow 榛?$black 鐧?$white) '
-          '鑳滃嚭=${best.label} '
-          'avgH=${(sumH/n).toStringAsFixed(1)} '
-          'avgS=${(sumS/n).toStringAsFixed(3)} '
-          'avgV=${(sumV/n).toStringAsFixed(3)} '
-          '鑹茬浉鑼冨洿=${minH.toStringAsFixed(1)}~${maxH.toStringAsFixed(1)}');
-    }
-
-    // 寰楃エ鐜囪秴杩?0%鎵嶈瀹?
-    if (totalVotes > 0 && maxVotes > totalVotes * 0.3) {
-      return _ColorVoteResult(winner: best, votes: votes);
-    }
-    return _ColorVoteResult(winner: PieceColor.unknown, votes: votes);
+    final n = colors.length;
+    final v = result.votes;
+    debugPrint('[ColorVote] 样本=$n '
+        '得票(红${v[PieceColor.red]} 蓝${v[PieceColor.blue]} '
+        '绿${v[PieceColor.green]} 黄${v[PieceColor.yellow]} '
+        '黑${v[PieceColor.black]} 白${v[PieceColor.white]}) '
+        '胜出=${result.winner.label} '
+        'avgH=${(sumH / n).toStringAsFixed(1)} '
+        'avgS=${(sumS / n).toStringAsFixed(3)} '
+        'avgV=${(sumV / n).toStringAsFixed(3)} '
+        '色相范围=${minH.toStringAsFixed(1)}~${maxH.toStringAsFixed(1)}');
   }
 
   /// 收集矩形区域内的所有像素（含坐标、亮度、HSV）
@@ -1125,57 +1197,236 @@ class ColorDetector {
     return pixels;
   }
 
-  /// 1D k-means (k=2) 按亮度分离文字/背景。
-  /// 像素数少的簇判定为文字（OCR 框通常有额外边距）。
-  /// 两簇大小接近时，选中心亮度离全局均值更远的作为文字。
-  _KMeansResult _kMeansBrightness1D(List<double> values) {
-    if (values.length < 4) {
+  /// 诊断日志格式化：把可空几何入参压成单行短文本。
+  ///
+  /// 配合 `analyzeColor` 末尾写入 `color_log.txt` 的 `ARG|` 行使用——那行记录
+  /// 了**全部**几何入参（cornerPoints / seamLine / adjacentPieceCenter 等），
+  /// 目的是让主机台架能复现 App 真实走的 quad-shrink 分支，而不是只测
+  /// k-means 兜底分支。数值统一保留 1 位小数并去掉多余的 `.0`。
+  static String _n(num v) {
+    final s = v.toStringAsFixed(1);
+    return s.endsWith('.0') ? s.substring(0, s.length - 2) : s;
+  }
+
+  static String _fmtPt(Offset? p) =>
+      p == null ? '-' : '${_n(p.dx)},${_n(p.dy)}';
+
+  static String _fmtPoints(List<Offset>? pts) {
+    if (pts == null || pts.isEmpty) return '-';
+    return pts.map((p) => '${_n(p.dx)},${_n(p.dy)}').join(';');
+  }
+
+  static String _fmtRects(List<Rect>? rs) {
+    if (rs == null || rs.isEmpty) return '-';
+    return rs
+        .map((r) => '${_n(r.left)},${_n(r.top)},${_n(r.right)},${_n(r.bottom)}')
+        .join(';');
+  }
+
+  static String _fmtSeam(SeamLine? s) {
+    if (s == null) return '-';
+    return '${_fmtPt(s.start)}>${_fmtPt(s.end)}'
+        ' h=${s.isHorizontal ? 1 : 0} g=${_n(s.gradientStrength)}';
+  }
+
+  /// 区域边界一圈是否由"彩色度更高"的那一簇占据。
+  ///
+  /// 棋子是圆角方块、文字在中间，所以边界一圈必然是底色。
+  /// - true：彩色簇在边界 → 彩色是底色、白色那团是粗字（**蓝底白字**）
+  /// - false：白色那团在边界 → 白色是底色、彩色是字（**白底红字**）
+  ///
+  /// 两簇各占一半时视为无证据，返回 false（不干预）。
+  static bool _coloredOwnsBorder(List<_CollectedPixel> pixels,
+      _KMeansResult k, List<bool> ringMask) {
+    var ringText = 0, ringBg = 0;
+    double satText = 0, satBg = 0;
+    for (var i = 0; i < pixels.length && i < ringMask.length; i++) {
+      if (k.isText[i]) {
+        satText += pixels[i].hsv.s;
+        if (ringMask[i]) ringText++;
+      } else {
+        satBg += pixels[i].hsv.s;
+        if (ringMask[i]) ringBg++;
+      }
+    }
+    if (ringText == ringBg) return false;
+    final nT = k.textCount == 0 ? 1 : k.textCount;
+    final nB = k.bgCount == 0 ? 1 : k.bgCount;
+    final textMoreChromatic = (satText / nT) > (satBg / nB);
+    return textMoreChromatic ? (ringText > ringBg) : (ringBg > ringText);
+  }
+
+  /// 仅用于日志：统计边界一圈里文字簇 / 底色簇各占多少像素。
+  static (int, int) _ringSplit(_KMeansResult k, List<bool> ringMask,
+      List<_CollectedPixel> pixels) {
+    var rt = 0, rb = 0;
+    for (var i = 0; i < ringMask.length && i < pixels.length; i++) {
+      if (!ringMask[i]) continue;
+      if (k.isText[i]) {
+        rt++;
+      } else {
+        rb++;
+      }
+    }
+    return (rt, rb);
+  }
+
+  /// 2-means，按 **RGB**（而不是亮度）把棋子区域分成"字色簇"和"底色簇"。
+  ///
+  /// 【为什么不能用亮度】2026-10-03 实测：蓝底白字棋子的两簇亮度中心是
+  /// c0≈190 / c1≈230，**都很亮**——白字和浅蓝底在亮度轴上本来就挨着。
+  /// 于是 `_kMeansBrightness1D` 分不开，簇大小实测 ~45/55（p50=44.7%，
+  /// 跨度 2.7%~49.9%），而"少数簇 = 文字"这条规则在两簇接近对半时就是
+  /// 抛硬币。后果：同一枚蓝底白字棋子，16 个报 `blue/white`、
+  /// 18 个报 `white/blue`，**53% 底色和字色互换**，应用自相矛盾。
+  ///
+  /// RGB 空间里这些组合都能干净分开：
+  /// - 蓝底(S≈0.53) vs 白字(S≈0.08) → 饱和度差
+  /// - 黄底 vs 绿字 / 绿底 vs 黄字 → 色相差
+  /// - 白底 vs 红字 → 饱和度差
+  /// - 黄底 vs 黑字 → 亮度差（RGB 同样能分开）
+  ///
+  /// 【哪个簇是底色】优先看**区域边界一圈**（[ringMask] 为 true 的像素）：
+  /// 棋子是圆角方块、文字在中间，边界一圈必然是底色。这与像素计数无关。
+  /// 只有边界一圈无法区分时（某一侧为 0），才退回"少数簇 = 文字"。
+  ///
+  /// 计数规则单独用会翻车：2026-10-03 实测白字又粗又占面积，字像素占 45~50%，
+  /// **比底色还多**，于是"少数簇=字"把浅蓝底判成字、奶白字判成底（18/34 反了）。
+  _KMeansResult _kMeansPixelRgb2(
+      List<_CollectedPixel> pixels, {
+      List<bool>? ringMask,
+    }) {
+    final n = pixels.length;
+    if (n < 4) {
       return _KMeansResult(
-        isText: List.filled(values.length, false),
-        textCentroid: 0, bgCentroid: 0,
-        textCount: 0, bgCount: values.length,
+        isText: List.filled(n, false),
+        textCentroid: 0,
+        bgCentroid: 0,
+        textCount: 0,
+        bgCount: n,
       );
     }
-    double c0 = double.infinity, c1 = double.negativeInfinity;
-    for (final v in values) { if (v < c0) c0 = v; if (v > c1) c1 = v; }
-    if (c1 - c0 < 1) {
+
+    // 初值沿用"最暗/最亮"两个像素的 RGB，保持结果确定性与旧实现一致。
+    var iMin = 0, iMax = 0;
+    for (int i = 1; i < n; i++) {
+      if (pixels[i].brightness < pixels[iMin].brightness) iMin = i;
+      if (pixels[i].brightness > pixels[iMax].brightness) iMax = i;
+    }
+    if (iMin == iMax) {
       return _KMeansResult(
-        isText: List.filled(values.length, false),
-        textCentroid: 0, bgCentroid: c0,
-        textCount: 0, bgCount: values.length,
+        isText: List.filled(n, false),
+        textCentroid: pixels[iMin].brightness,
+        bgCentroid: pixels[iMin].brightness,
+        textCount: 0,
+        bgCount: n,
       );
     }
-    List<bool> asgn = List.filled(values.length, false);
+    double c0r = pixels[iMin].hsv.r.toDouble(),
+        c0g = pixels[iMin].hsv.g.toDouble(),
+        c0b = pixels[iMin].hsv.b.toDouble();
+    double c1r = pixels[iMax].hsv.r.toDouble(),
+        c1g = pixels[iMax].hsv.g.toDouble(),
+        c1b = pixels[iMax].hsv.b.toDouble();
+
+    final asgn = List<bool>.filled(n, true);
     for (int iter = 0; iter < 20; iter++) {
-      bool changed = false;
-      for (int i = 0; i < values.length; i++) {
-        final to0 = (values[i] - c0).abs(), to1 = (values[i] - c1).abs();
-        final a = to0 < to1;
-        if (a != asgn[i]) { asgn[i] = a; changed = true; }
+      var changed = false;
+      for (int i = 0; i < n; i++) {
+        final dr = pixels[i].hsv.r, dg = pixels[i].hsv.g, db = pixels[i].hsv.b;
+        final d0 = (dr - c0r) * (dr - c0r) +
+            (dg - c0g) * (dg - c0g) +
+            (db - c0b) * (db - c0b);
+        final d1 = (dr - c1r) * (dr - c1r) +
+            (dg - c1g) * (dg - c1g) +
+            (db - c1b) * (db - c1b);
+        final a = d0 < d1;
+        if (a != asgn[i]) {
+          asgn[i] = a;
+          changed = true;
+        }
       }
       if (!changed) break;
-      double s0 = 0, s1 = 0; int n0 = 0, n1 = 0;
-      for (int i = 0; i < values.length; i++) {
-        if (asgn[i]) { s0 += values[i]; n0++; } else { s1 += values[i]; n1++; }
+      double s0r = 0, s0g = 0, s0b = 0, s1r = 0, s1g = 0, s1b = 0;
+      int n0 = 0, n1 = 0;
+      for (int i = 0; i < n; i++) {
+        if (asgn[i]) {
+          s0r += pixels[i].hsv.r; s0g += pixels[i].hsv.g; s0b += pixels[i].hsv.b; n0++;
+        } else {
+          s1r += pixels[i].hsv.r; s1g += pixels[i].hsv.g; s1b += pixels[i].hsv.b; n1++;
+        }
       }
-      if (n0 > 0 && n1 > 0) { c0 = s0 / n0; c1 = s1 / n1; } else break;
+      if (n0 > 0 && n1 > 0) {
+        c0r = s0r / n0; c0g = s0g / n0; c0b = s0b / n0;
+        c1r = s1r / n1; c1g = s1g / n1; c1b = s1b / n1;
+      } else {
+        break;
+      }
     }
-    final n0 = asgn.where((a) => a).length, n1 = values.length - n0;
-    final bool c0IsText;
-    if (n0 < n1) { c0IsText = true; }
-    else if (n1 < n0) { c0IsText = false; }
-    else {
-      final mean = values.reduce((a, b) => a + b) / values.length;
-      c0IsText = (c0 - mean).abs() > (c1 - mean).abs();
+
+    final n0 = asgn.where((a) => a).length, n1 = n - n0;
+    // 标注：默认少数簇 = 文字。
+    bool c0IsText;
+    if (n0 < n1) {
+      c0IsText = true;
+    } else if (n1 < n0) {
+      c0IsText = false;
+    } else {
+      var sum = 0.0;
+      for (int i = 0; i < n; i++) {
+        sum += pixels[i].brightness;
+      }
+      final mean = sum / n;
+      double br0 = 0, br1 = 0;
+      for (int i = 0; i < n; i++) {
+        if (asgn[i]) {
+          br0 += pixels[i].brightness;
+        } else {
+          br1 += pixels[i].brightness;
+        }
+      }
+      br0 /= n0 == 0 ? 1 : n0;
+      br1 /= n1 == 0 ? 1 : n1;
+      c0IsText = (br0 - mean).abs() > (br1 - mean).abs();
     }
+
+    // 边界一圈优先：占边界更多的那个簇是底色。
+    if (ringMask != null && ringMask.length == n) {
+      var ring0 = 0, ring1 = 0;
+      for (int i = 0; i < n; i++) {
+        if (!ringMask[i]) continue;
+        if (asgn[i]) {
+          ring0++;
+        } else {
+          ring1++;
+        }
+      }
+      if (ring0 > 0 && ring1 > 0 && ring0 != ring1) {
+        c0IsText = ring0 < ring1;
+      }
+    }
+
+    // textCentroid/bgCentroid 仅用于日志，这里仍填亮度均值以保持日志可读。
+    double br0 = 0, br1 = 0;
+    for (int i = 0; i < n; i++) {
+      if (asgn[i]) {
+        br0 += pixels[i].brightness;
+      } else {
+        br1 += pixels[i].brightness;
+      }
+    }
+    br0 /= n0 == 0 ? 1 : n0;
+    br1 /= n1 == 0 ? 1 : n1;
+
     return _KMeansResult(
       isText: c0IsText ? asgn : asgn.map((a) => !a).toList(),
-      textCentroid: c0IsText ? c0 : c1,
-      bgCentroid: c0IsText ? c1 : c0,
+      textCentroid: c0IsText ? br0 : br1,
+      bgCentroid: c0IsText ? br1 : br0,
       textCount: c0IsText ? n0 : n1,
       bgCount: c0IsText ? n1 : n0,
     );
   }
+
 
   /// 色相 k-means(k=2)，在单位圆上聚类以正确处理环形色相（红 0/360 边界）。
   /// 用于分离"底色"和"文字色"——军棋棋子的底色和文字色通常是两种不同色相，
@@ -1263,46 +1514,89 @@ class ColorDetector {
   /// 返回 (textColor, bgColor)；分离失败返回 null。
   /// 用于处理"底色和文字色亮度接近但色相不同"的棋子（如黄底绿字）。
   ({PieceColor textColor, PieceColor bgColor})? _recoverByHue(
-      Uint8List buffer, int width, int height, Rect region) {
+      Uint8List buffer, int width, int height, Rect region,
+      {bool whiteMassIsText = false}) {
     final allPixels = _collectPixelsInRect(buffer, width, height, region, step: 1);
     if (allPixels.length < 20) return null;
 
-    final validHues = <double>[];
-    final validIdx = <int>[];
+    // 把像素分成两群：
+    //   highlight  = 高亮低饱和（白底本体，或打在彩底上的闪光镜面高光）
+    //   chromatic  = 正常过滤后保留下来的高饱和彩色像素（底色本体 / 文字）
+    // 两群在单像素层面无法区分"白底"与"冲淡的彩底"，但群体结构可以，
+    // 判据见 ColorClassifier.isHighlightFlashWash。
+    final highlight = <HSVColor>[];
+    final chromatic = <HSVColor>[];
     for (int i = 0; i < allPixels.length; i++) {
       final hsv = allPixels[i].hsv;
+      // 白底（高亮低饱和）必须保留：白底红字棋子若排除白底只剩红字 → 误判。
+      // 白底 v~0.85-0.92, s~0.15-0.25，会被 _isGlare/overExposed 误排除。
+      if (hsv.v > 0.70 && hsv.s < 0.25) {
+        highlight.add(hsv);
+        continue;
+      }
       if (_isGlare(hsv)) continue;
       if (hsv.v > ColorDetectorConfig.overExposedV) continue;
-      // 排除低饱和度背景（如黄色桌面，饱和度中位~0.36），
-      // 棋子表面饱和度更高（绿0.77、黄0.93）。避免背景色混入色相分离。
+      // 保留高饱和彩色像素
       if (hsv.s < 0.50) continue;
-      validHues.add(hsv.h);
-      validIdx.add(i);
+      chromatic.add(hsv);
     }
-    if (validHues.length < 4) return null;
+    if (highlight.length + chromatic.length < 4) return null;
 
-    final hueK = _kMeansHue1D(validHues);
-    final newTextHSV = <HSVColor>[];
-    final newBgHSV = <HSVColor>[];
-    for (int j = 0; j < validIdx.length; j++) {
-      if (hueK.isText[j]) {
-        newTextHSV.add(allPixels[validIdx[j]].hsv);
+    final allSamples = <HSVColor>[...highlight, ...chromatic];
+    // 低饱和群若是闪光打在彩底上（而不是白底本体），底色必须取本体色。
+    final flashDiag = ColorClassifier.flashWashDiagnostics(
+        chromatic: chromatic, highlight: highlight);
+    final flashWashBody = flashDiag.bodyColor;
+    final bgColor = flashWashBody ?? _classifyColors(allSamples).winner;
+    if (bgColor == PieceColor.unknown) return null;
+
+    // 【缺陷1 窄门禁】下面 `bgColor == white` 那条分支隐含一个假设：
+    // "高亮低饱和的那团 = 白底本体，彩色 = 文字"。这在**白底红字**上成立，
+    // 但在**蓝底白字**上正好反过来——那团白的是粗字，彩色簇才是底色，
+    // 于是会把正确结果整体反转（2026-10-03 实测 53% 被判反）。
+    //
+    // 结构性证据可以区分二者：棋子是圆角方块、文字在中间，
+    // **边界一圈必然是底色**。若边界一圈是彩色簇，则白色那团是字。
+    // 只在"色相分离自己认定底色是白色"时才用这条证据，
+    // 以免影响黄底绿字等 bgColor != white 的既有路径（台架 88%）。
+    if (bgColor == PieceColor.white && whiteMassIsText) {
+      debugPrint('ColorDetector: hue-recovery suppressed — '
+          '边界一圈是彩色簇，说明白团是粗字、彩色才是底色');
+      return null;
+    }
+
+    // 排除底色像素（色相近底色的），剩余像素分类得文字色
+    final textSamples = <HSVColor>[];
+    for (final hsv in allSamples) {
+      final bool isHighlight = hsv.v > 0.70 && hsv.s < 0.25;
+      if (flashWashBody != null) {
+        // 闪光高光既不是底色本体也不是文字（文字是另一种颜料）→ 排除。
+        if (isHighlight) continue;
+        if (_isCloseToTextColor(hsv, bgColor)) continue;
+      } else if (bgColor == PieceColor.white) {
+        // 白底：排除高亮低饱和像素（白底），保留彩色（文字）
+        if (isHighlight) continue;
       } else {
-        newBgHSV.add(allPixels[validIdx[j]].hsv);
+        if (_isCloseToTextColor(hsv, bgColor)) continue;
       }
+      textSamples.add(hsv);
     }
-    if (newTextHSV.length < 10 || newBgHSV.length < 10) return null;
-
-    final newText = _classifyColors(newTextHSV).winner;
-    final newBg = _classifyColors(newBgHSV).winner;
-    if (newText == PieceColor.unknown || newBg == PieceColor.unknown) return null;
-    if (newText == newBg) return null;
+    if (textSamples.length < 10) return null;
+    final textColor = _classifyColors(textSamples).winner;
+    if (textColor == PieceColor.unknown || textColor == bgColor) return null;
 
     debugPrint('ColorDetector: hue-separation recovered '
-        'text=$newText bg=$newBg '
-        '(cText=${hueK.textCentroid.toStringAsFixed(0)} '
-        'cBg=${hueK.bgCentroid.toStringAsFixed(0)})');
-    return (textColor: newText, bgColor: newBg);
+        'text=$textColor bg=$bgColor '
+        '(all=${allSamples.length}px flashWashBody=$flashWashBody '
+        'highlight=${highlight.length}px chromatic=${chromatic.length}px '
+        'bg-excluded=${textSamples.length}px)');
+    debugPrint('ColorDetector: [FlashWash] hlWarm=${flashDiag.hlWarm.toStringAsFixed(3)} '
+        'chWarm=${flashDiag.chWarm.toStringAsFixed(3)} '
+        'yellowEv=${flashDiag.yellowEv.toStringAsFixed(3)} '
+        'greenEv=${flashDiag.greenEv.toStringAsFixed(3)} '
+        'redEv=${flashDiag.redEv.toStringAsFixed(3)} '
+        'blueEv=${flashDiag.blueEv.toStringAsFixed(3)} -> $flashWashBody');
+    return (textColor: textColor, bgColor: bgColor);
   }
 
   /// 从 OCR 四边形角点计算文字基线方向。
@@ -1543,31 +1837,44 @@ class ColorDetector {
     return side <= 1.0;
   }
 
-  /// 将矩形裁剪到接缝线的己侧。
+  /// 将矩形裁剪到接缝线的己侧（支持任意角度缝线）。
+  /// 斜向缝线时，取缝线在矩形中心主轴坐标处的截距作为切割位置——
+  /// 切割线跟随缝线坡度，优于水平/垂直近似。
   /// 返回裁剪后的矩形，如果矩形被完全裁掉则返回 null。
   Rect? _clipRectToSeamOwnSide(Rect rect, SeamLine? seamLine) {
     if (seamLine == null) return rect;
+    final dir = seamLine.direction;
 
     if (seamLine.isHorizontal) {
-      // 水平分割线：y = seamLine.start.dy
-      final splitY = seamLine.start.dy;
+      // 缝线大致水平：取缝线在矩形中心 x 处的 y 作为切割线
+      double splitY;
+      if (dir.dx.abs() < 0.2) {
+        splitY = seamLine.start.dy; // 近垂直退化，防除零
+      } else {
+        final t = (rect.center.dx - seamLine.start.dx) / dir.dx;
+        splitY = seamLine.start.dy + t * dir.dy;
+      }
+      splitY = splitY.clamp(rect.top, rect.bottom);
       final centerY = rect.center.dy;
       if (centerY < splitY) {
-        // 上方棋子：裁剪底部到分割线
         return Rect.fromLTRB(rect.left, rect.top, rect.right, splitY);
       } else {
-        // 下方棋子：裁剪顶部到分割线
         return Rect.fromLTRB(rect.left, splitY, rect.right, rect.bottom);
       }
     } else {
-      // 垂直分割线：x = seamLine.start.dx
-      final splitX = seamLine.start.dx;
+      // 缝线垂直/斜向（纵向占优）：取缝线在矩形中心 y 处的 x 作为切割线
+      double splitX;
+      if (dir.dy.abs() < 0.2) {
+        splitX = seamLine.start.dx; // 近水平退化，防除零
+      } else {
+        final t = (rect.center.dy - seamLine.start.dy) / dir.dy;
+        splitX = seamLine.start.dx + t * dir.dx;
+      }
+      splitX = splitX.clamp(rect.left, rect.right);
       final centerX = rect.center.dx;
       if (centerX < splitX) {
-        // 左侧棋子：裁剪右边界到分割线
         return Rect.fromLTRB(rect.left, rect.top, splitX, rect.bottom);
       } else {
-        // 右侧棋子：裁剪左边界到分割线
         return Rect.fromLTRB(splitX, rect.top, rect.right, rect.bottom);
       }
     }
@@ -1841,21 +2148,21 @@ class ColorDetector {
       }
     }
 
-    // 1.7 接缝线：物理检测到的两颗棋子之间的真实边界（白色虚线）。
+    // 1.7 接缝线：物理检测到的两颗棋子之间的真实边界（白色粗线，任意角度）。
     // 比 splitX 更可靠，因为它基于像素梯度突变而非 OCR 几何估算。
     if (seamLine != null) {
-      final sx = seamLine.start.dx.round().clamp(0, width - 1);
-      final sy = seamLine.start.dy.round().clamp(0, height - 1);
-      final ex = seamLine.end.dx.round().clamp(0, width - 1);
-      final ey = seamLine.end.dy.round().clamp(0, height - 1);
-      // 用白色粗线绘制（5px 宽），与 splitX 的黑色线对比
-      for (int d = -2; d <= 2; d++) {
-        if (seamLine.isHorizontal) {
-          final y = (sy + d).clamp(0, height - 1);
-          _drawLine(buf, width, height, sx, y, ex, y, 255, 255, 255);
-        } else {
-          final x = (sx + d).clamp(0, width - 1);
-          _drawLine(buf, width, height, x, sy, x, ey, 255, 255, 255);
+      final dir = seamLine.direction;
+      final segLen = (seamLine.end - seamLine.start).distance;
+      final steps = (segLen / 2).ceil().clamp(1, 4000);
+      // 沿缝线线段逐点绘制，法向 ±2px 加粗（5px 宽）
+      for (int i = 0; i <= steps; i++) {
+        final t = i / steps;
+        final px = seamLine.start.dx + (seamLine.end.dx - seamLine.start.dx) * t;
+        final py = seamLine.start.dy + (seamLine.end.dy - seamLine.start.dy) * t;
+        for (int d = -2; d <= 2; d++) {
+          final nx = (px + dir.dy * d).round().clamp(0, width - 1);
+          final ny = (py - dir.dx * d).round().clamp(0, height - 1);
+          _setPixel(buf, width, height, nx, ny, 255, 255, 255);
         }
       }
     }
@@ -1893,58 +2200,6 @@ class ColorDetector {
 }
 
 
-/// Simple HSV color representation with original RGB values retained.
-///
-/// 淇濈暀鍘熷 RGB 鏄负浜嗗湪 HSV 鑹茬浉婕傜Щ鏃讹紙濡傞棯鍏夌伅涓嬬豢鑹测啋榛勮壊锛夛紝
-/// 鑳界敤 RGB 閫氶亾姣斿€煎仛浜屾鍒ゅ埆銆?
-class HSVColor {
-  final double h; // 0-360
-  final double s; // 0-1
-  final double v; // 0-1
-  final int r; // 鍘熷 R 0-255
-  final int g; // 鍘熷 G 0-255
-  final int b; // 鍘熷 B 0-255
-
-  HSVColor._({
-    required this.h,
-    required this.s,
-    required this.v,
-    required this.r,
-    required this.g,
-    required this.b,
-  });
-
-  factory HSVColor.fromRgb(int r, int g, int b) {
-    final double rd = r / 255.0;
-    final double gd = g / 255.0;
-    final double bd = b / 255.0;
-
-    final double max = [rd, gd, bd].reduce((a, b) => a > b ? a : b);
-    final double min = [rd, gd, bd].reduce((a, b) => a < b ? a : b);
-    final double delta = max - min;
-
-    // Hue
-    double h = 0;
-    if (delta > 0) {
-      if (max == rd) {
-        h = 60 * (((gd - bd) / delta) % 6);
-      } else if (max == gd) {
-        h = 60 * (((bd - rd) / delta) + 2);
-      } else {
-        h = 60 * ((rd - gd) / delta + 4);
-      }
-    }
-    if (h < 0) h += 360;
-
-    // Saturation
-    final double s = max == 0 ? 0 : delta / max;
-
-    // Value
-    final double v = max;
-
-    return HSVColor._(h: h, s: s, v: v, r: r, g: g, b: b);
-  }
-}
 
 /// 收集的像素数据（含坐标和亮度）
 class _CollectedPixel {

@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../models/app_state.dart';
 import '../models/battle_result.dart';
+import '../models/piece_color.dart';
 import '../models/rank.dart';
 import '../services/camera_service.dart';
 import '../services/center_detector.dart';
@@ -17,6 +18,7 @@ import '../services/history_service.dart';
 import '../services/ocr_service.dart';
 import '../services/rectangle_detector.dart';
 import '../services/referee_service.dart';
+export '../services/referee_service.dart' show LandmineRule;
 import '../services/tts_service.dart';
 import '../services/detection_controller.dart';
 import '../utils/constants.dart';
@@ -29,6 +31,7 @@ import '../widgets/camera_viewfinder.dart';
 import '../widgets/photo_gallery.dart';
 import '../widgets/result_overlay.dart';
 import 'package:image_picker/image_picker.dart';
+import 'review_screen.dart';
 
 
 
@@ -54,6 +57,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _cameraReady = false;
   bool _warEnded = false;
   bool _debugMode = true;
+  LandmineRule _landmineRule = LandmineRule.landmineWins;
 
   late final RefereeRunner _refereeRunner = RefereeRunner(
     camera: _cameraService,
@@ -124,6 +128,44 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _startGame() async {
     // 立即停止任何正在播放的语音（欢迎词等）
     await _ttsService.stop();
+    
+    // 询问地雷规则
+    if (!mounted) return;
+    final ruleChoice = await showDialog<LandmineRule>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('规则确认'),
+        content: const Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('当前规则：非工兵碰到地雷，地雷胜'),
+            SizedBox(height: 12),
+            Text('是否改为：非工兵碰到地雷，同归于尽？'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, LandmineRule.landmineWins),
+            child: const Text('保持当前规则', style: TextStyle(fontSize: 16)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, LandmineRule.landmineAsBomb),
+            style: TextButton.styleFrom(foregroundColor: Colors.blue),
+            child: const Text('改为同归于尽', style: TextStyle(fontSize: 16)),
+          ),
+        ],
+      ),
+    );
+    
+    if (!mounted) return;
+    if (ruleChoice != null) {
+      setState(() {
+        _landmineRule = ruleChoice;
+        _refereeService.landmineRule = ruleChoice;
+      });
+    }
     
     // 启用屏幕常亮，防止手机休眠
     await WakelockPlus.enable();
@@ -528,79 +570,96 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted) return;
     
     // 显示选项对话框
-    final choice = await showDialog<String>(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        title: const Text('战争结束', style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
-        content: const Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text('请选择：', style: TextStyle(fontSize: 16)),
-            SizedBox(height: 20),
+    String? choice;
+    while (choice != 'continue' && choice != 'exit' && mounted) {
+      choice = await showDialog<String>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('战争结束', style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
+          content: const Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('请选择：', style: TextStyle(fontSize: 16)),
+              SizedBox(height: 20),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'review'),
+              style: TextButton.styleFrom(backgroundColor: Colors.blue.shade100),
+              child: const Text('复盘查询', style: TextStyle(fontSize: 18)),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'photos'),
+              style: TextButton.styleFrom(backgroundColor: Colors.amber.shade100),
+              child: const Text('查看照片', style: TextStyle(fontSize: 18)),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'continue'),
+              style: TextButton.styleFrom(backgroundColor: Colors.green.shade100),
+              child: const Text('继续游戏', style: TextStyle(fontSize: 18)),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'exit'),
+              style: TextButton.styleFrom(backgroundColor: Colors.red.shade100),
+              child: const Text('退出游戏', style: TextStyle(fontSize: 18)),
+            ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, 'review'),
-            style: TextButton.styleFrom(backgroundColor: Colors.blue.shade100),
-            child: const Text('复盘查询', style: TextStyle(fontSize: 18)),
-          ),
-          TextButton(
-            onPressed: () {
-              // 查看照片后返回此对话框
-              Navigator.pop(ctx, 'photos');
-            },
-            style: TextButton.styleFrom(backgroundColor: Colors.amber.shade100),
-            child: const Text('查看照片', style: TextStyle(fontSize: 18)),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, 'continue'),
-            style: TextButton.styleFrom(backgroundColor: Colors.green.shade100),
-            child: const Text('继续游戏', style: TextStyle(fontSize: 18)),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, 'exit'),
-            style: TextButton.styleFrom(backgroundColor: Colors.red.shade100),
-            child: const Text('退出游戏', style: TextStyle(fontSize: 18)),
-          ),
-        ],
-      ),
-    );
-    
-    if (!mounted) return;
-    
-    switch (choice) {
-      case 'review':
-        _goToReview();
-        break;
-      case 'photos':
-        // 查看本次战争所有拍摄的照片，供调试用
-        await PhotoGallery.showWarPhotos(context, _refereeRunner.allDebugPhotos, _detectionController, _galleryPageNotifier);
-        break;
-      case 'continue':
-        // 继续游戏，重新开启屏幕常亮和检测
-        await WakelockPlus.enable();
-        _continuePlaying();
-        break;
-      case 'exit':
-        _showExitScreen();
-        break;
+      );
+      
+      if (!mounted) return;
+      
+      switch (choice) {
+        case 'review':
+          // 导航到复盘页面（全屏覆盖）
+          await Navigator.push(
+            context,
+            MaterialPageRoute(
+              fullscreenDialog: true,
+              builder: (context) => const ReviewScreen(),
+            ),
+          );
+          // 返回后继续显示对话框
+          break;
+        case 'photos':
+          // 查看本次战争所有拍摄的照片（全屏覆盖）
+          await Navigator.push(
+            context,
+            MaterialPageRoute(
+              fullscreenDialog: true,
+              builder: (context) => _WarPhotosScreen(photos: _refereeRunner.allDebugPhotos),
+            ),
+          );
+          // 返回后继续显示对话框
+          break;
+        case 'continue':
+          // 继续游戏，重新开启屏幕常亮和检测
+          await WakelockPlus.enable();
+          _continuePlaying();
+          break;
+        case 'exit':
+          _showExitScreen();
+          break;
+      }
     }
   }
 
   /// 检查游戏是否结束（军棋被拔或失败次数）
-  Future<String> _checkGameOver(BattleResult result) async {
-    String announcement = result.announcement;
+  /// [announcementBase] 若提供，使用此文本作为基础播报（识别的颜色）
+  Future<String> _checkGameOver(BattleResult result, {String? announcementBase}) async {
+    String announcement = announcementBase ?? result.announcement;
     bool warEnded = false;
     String endMessage = '';
     
     try {
-      // 1. 检查当前结果是否军旗被拔
+      // 1. 军旗被拔：只播报"XX方全军覆没"，不结束战争。
+      //    是否结束由用户决定（拿起手机等操作触发）。
       if (result.isFlagCaptured && result.loser != null) {
-        warEnded = true;
-        endMessage = '${result.loser!.color.label}方军旗被拔，战争结束';
-        announcement = '${result.loser!.color.label}方军旗被拔，战争结束';
+        endMessage = '${result.loser!.color.label}方全军覆没';
+        announcement = '${result.loser!.color.label}方全军覆没';
+        // 注意：不设置 warEnded，游戏继续，由用户决定结束
       }
       
       // 2. 检查历史记录中的失败次数
@@ -619,20 +678,25 @@ class _HomeScreenState extends State<HomeScreen> {
           // 失败>=25次视为被消灭
           if (redLost >= 25) {
             warEnded = true;
+            _refereeRunner.warEnded = true;
             endMessage = '红方全军覆灭，战争结束';
             announcement += '，战争结束';
           } else if (blueLost >= 25) {
             warEnded = true;
+            _refereeRunner.warEnded = true;
             endMessage = '蓝方全军覆灭，战争结束';
             announcement += '，战争结束';
           }
         }
       }
       
-      // 播报战争结束
+      // 播报
+      // 军旗被拔、失败次数达标等由 referee_runner 统一播报返回的 announcement。
+      // 这里只在 warEnded（被消灭）时补播结束语，避免与 referee_runner 重复。
       if (warEnded) {
         await _ttsService.speak(endMessage);
       }
+      // 军旗被拔：不在此播报（referee_runner 会播报返回的 announcement"XX方全军覆没"）
     } catch (e) {
       debugPrint('_checkGameOver error: $e');
     }
@@ -643,7 +707,7 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 退出游戏 - 显示最终界面和语音
   Future<void> _showExitScreen() async {
     // 语音和界面提示
-    await _ttsService.speak('很高兴为你们服务，希望还有这样的机会！');
+    await _ttsService.speak('很高兴为你们服务，祝您们百战百胜事事顺心！');
     
     if (!mounted) return;
     
@@ -654,7 +718,12 @@ class _HomeScreenState extends State<HomeScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('很高兴为你们服务\n希望还有这样的机会！', 
           textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 22)),
+          style: TextStyle(fontSize: 20)),
+        content: const Text(
+          '祝您们在真实世界运筹帷幄所向披靡，\n百战百胜事事顺心！',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 16, color: Colors.black87),
+        ),
         actions: [
           TextButton(
             onPressed: () {
@@ -757,6 +826,29 @@ Widget _buildWelcome() {
                       height: 1.7,
                     ),
                   ),
+                ),
+                const SizedBox(height: 16),
+                // 示范图片
+                Container(
+                  width: double.infinity,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.05),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Colors.white.withValues(alpha: 0.2)),
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: Image.asset(
+                      'images/demo_capture.jpg',
+                      fit: BoxFit.contain,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  '👆 叫杀示范：手指捏住两颗棋子倒扣于镜头上方',
+                  style: TextStyle(fontSize: 12, color: Colors.white60),
+                  textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 24),
                 SizedBox(
@@ -1252,6 +1344,139 @@ Widget _buildWelcome() {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// 战争照片全屏查看页面
+class _WarPhotosScreen extends StatelessWidget {
+  final List<String> photos;
+  
+  const _WarPhotosScreen({required this.photos});
+  
+  @override
+  Widget build(BuildContext context) {
+    if (photos.isEmpty) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('战争照片')),
+        body: const Center(child: Text('暂无照片')),
+      );
+    }
+    
+    return Scaffold(
+      appBar: AppBar(title: Text('战争照片 (${photos.length}张)')),
+      body: GridView.builder(
+        padding: const EdgeInsets.all(8),
+        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: 3,
+          crossAxisSpacing: 4,
+          mainAxisSpacing: 4,
+        ),
+        itemCount: photos.length,
+        itemBuilder: (context, index) {
+          return GestureDetector(
+            onTap: () => _showFullScreen(context, index),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: Image.file(
+                    File(photos[index]),
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => Container(
+                      color: Colors.grey[200],
+                      child: const Center(child: Icon(Icons.broken_image)),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: 4, bottom: 4,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.6),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      '${index + 1}',
+                      style: const TextStyle(color: Colors.white, fontSize: 11),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+  
+  void _showFullScreen(BuildContext context, int initialIndex) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => _PhotoSwipeView(photos: photos, initialIndex: initialIndex),
+      ),
+    );
+  }
+}
+
+/// 照片滑动查看页面
+class _PhotoSwipeView extends StatefulWidget {
+  final List<String> photos;
+  final int initialIndex;
+  
+  const _PhotoSwipeView({required this.photos, required this.initialIndex});
+  
+  @override
+  State<_PhotoSwipeView> createState() => _PhotoSwipeViewState();
+}
+
+class _PhotoSwipeViewState extends State<_PhotoSwipeView> {
+  late PageController _controller;
+  late int _currentIndex;
+  
+  @override
+  void initState() {
+    super.initState();
+    _currentIndex = widget.initialIndex;
+    _controller = PageController(initialPage: widget.initialIndex);
+  }
+  
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+  
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        title: Text('${_currentIndex + 1}/${widget.photos.length}'),
+      ),
+      body: PageView.builder(
+        controller: _controller,
+        itemCount: widget.photos.length,
+        onPageChanged: (index) => setState(() => _currentIndex = index),
+        itemBuilder: (context, index) {
+          return InteractiveViewer(
+            child: Center(
+              child: Image.file(
+                File(widget.photos[index]),
+                fit: BoxFit.contain,
+                errorBuilder: (_, __, ___) => const Center(
+                  child: Icon(Icons.broken_image, color: Colors.white, size: 48),
+                ),
+              ),
+            ),
+          );
+        },
       ),
     );
   }

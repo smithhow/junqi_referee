@@ -50,3 +50,14 @@ app.*.map.json
 # Debug/test output
 log_dump.txt
 å­—ä½“å’ŒèƒŒæ™¯é¢œè‰²*.txt
+.superpowers/
+# --- Êı¾İ/ÁÙÊ±Ä¿Â¼£¨Ìå»ı´ó£¬²»Èë¿â£»ÎÄ¼şÈÔÁôÔÚ´ÅÅÌÉÏ£©---
+junqi_refereeimages/
+camera_backup/
+images/
+debug_ocr/
+test_images/
+backups/
+android/build/
+*.part
+android/.kotlin/sessions/

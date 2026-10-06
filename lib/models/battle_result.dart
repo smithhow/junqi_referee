@@ -48,9 +48,9 @@ class BattleResult {
   /// - "蓝方军旗被拔"
   /// 未识别的棋子保留原始文字供调试
   String get announcement {
-    // 军棋被拔
+    // 军棋被拔：一方全军覆没（二人游戏=战争结束）
     if (isFlagCaptured && loser != null) {
-      return '${loser!.color.label}方军旗被拔';
+      return '${loser!.color.label}方全军覆没';
     }
 
     if (isTie) {

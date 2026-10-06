@@ -27,9 +27,9 @@ class HistoryList extends StatelessWidget {
     final id = record['id'] as int;
     final timestamp = record['timestamp'] as String;
     final aColor = record['attacker_color'] as String;
-    final aRank = record['attacker_rank'] as String;
+    final aRank = record['attacker_char'] as String;
     final dColor = record['defender_color'] as String;
-    final dRank = record['defender_rank'] as String;
+    final dRank = record['defender_char'] as String;
     final announcement = record['announcement'] as String;
     final isFlag = record['is_flag_captured'] == 1;
 

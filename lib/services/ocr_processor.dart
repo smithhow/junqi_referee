@@ -37,6 +37,28 @@ class PhotoProcessingResult {
 ///
 /// 不涉及 UI 状态管理，纯数据处理。
 class OcrProcessor {
+  /// 是否允许用"最近的物理颜色块"的底色覆盖 [ColorDetector] 自己的判定。
+  ///
+  /// 【D2b】这个覆盖原本是**无条件**的，但它的设计意图（见调用处注释）是
+  /// "同军衔相邻/斜排时 OCR 框常跨子采样（夜间案例：**黄底被旁边白底污染成
+  /// white**）" —— 也就是只用来修"底色被判成白"这一种污染。
+  ///
+  /// 2026-10-02 实测（`Screenshot_2026-06-28-18-45-05-40`）：`analyzeColor`
+  /// 正确给出 `bg=yellow`，却被最近物理区的 `dominantColor` 覆盖成 `blue`，
+  /// 一颗黄底营长就这么变成了蓝底。因为跨子采样同样会把"黄底"污染成"绿底"
+  /// 或"蓝底"，无条件覆盖会把正确结果一起毁掉。
+  ///
+  /// 因此限定：**只有主判定是 white / unknown（也就是被污染了）时才覆盖。**
+  static bool shouldOverrideBgWithRegion({
+    required PieceColor primaryBg,
+    required PieceColor candidateBg,
+  }) {
+    if (candidateBg == PieceColor.unknown) return false;
+    if (candidateBg == primaryBg) return false;
+    // 主判定已经是一个明确的彩色/黑/白？只有 white 算"被污染"
+    return primaryBg == PieceColor.white || primaryBg == PieceColor.unknown;
+  }
+
   OcrProcessor({
     required ColorDetector colorDetector,
     required OcrService ocrService,
@@ -52,6 +74,11 @@ class OcrProcessor {
   /// 当前照片的颜色块→军衔分析结果映射（在 processPhoto 开头构建）。
   /// 仅当识别到多颗棋子时填充；单棋子时保持 null。
   Map<Rank, PieceColorAnalysis>? _blockColorAnalysisByRank;
+
+  /// 当前照片的物理棋子区域（PieceDetector 连通块结果）。
+  /// 用于同军衔相邻/斜排场景：按"块中心落在哪个物理区域"就近修正底色，
+  /// 不依赖军衔键（同军衔对无法用 rank-keyed map 区分）。
+  List<PieceRegion> _pieceRegionsForPhoto = [];
 
   /// 写颜色块调试日志到文件（logcat 抓不到 print）
   Future<void> _writeColorBlockLog(String msg) async {
@@ -104,6 +131,82 @@ class OcrProcessor {
       await _writeColorBlockLog('MATCH-NOMAP: ${rank.label} (no color block map)');
     }
     return analysis;
+  }
+
+  /// 提取一个 OCR 块的字符中心列表（elementCorners 各元素四角均值）。
+  List<Offset> _charCentersOf(dynamic block) {
+    final list = block?.elementCorners as List<List<Offset>>?;
+    if (list == null || list.isEmpty) return const [];
+    final centers = <Offset>[];
+    for (final quad in list) {
+      if (quad.isEmpty) continue;
+      double x = 0, y = 0;
+      for (final c in quad) {
+        x += c.dx;
+        y += c.dy;
+      }
+      centers.add(Offset(x / quad.length, y / quad.length));
+    }
+    return centers;
+  }
+
+  /// 选取"跨缝同头"字符锚点：两块各自的字符中心中，跨块距离最近的一对。
+  /// 两子长边相接时，这一对字跨缝位置对称，连线中点即接缝锚点——
+  /// 即使一侧只认出一个字（缺字），几何关系依然成立。
+  /// 任一块无 elementCorners 时退回 (null, null)，由 detect 回退框中心。
+  (Offset?, Offset?) _sameHeadAnchors(dynamic blockA, dynamic blockB) {
+    final ca = _charCentersOf(blockA);
+    final cb = _charCentersOf(blockB);
+    if (ca.isEmpty || cb.isEmpty) return (null, null);
+    Offset? best1;
+    Offset? best2;
+    double bestD = double.infinity;
+    for (final c1 in ca) {
+      for (final c2 in cb) {
+        final d = (c1 - c2).distance;
+        if (d < bestD) {
+          bestD = d;
+          best1 = c1;
+          best2 = c2;
+        }
+      }
+    }
+    // 同块内两字间距通常 > 跨缝同头对距离，最近对即同头对；
+    // 但若两块框几乎完全重叠（ML Kit 重复块），最近对可能来自同侧，
+    // 此时退回框中心更安全。
+    final boxA = blockA?.boundingBox as Rect?;
+    final boxB = blockB?.boundingBox as Rect?;
+    if (boxA != null && boxB != null) {
+      final minSide = boxA.longestSide < boxB.longestSide
+          ? boxA.longestSide
+          : boxB.longestSide;
+      final overlapRatio = boxA.intersect(boxB).longestSide / minSide;
+      if (overlapRatio > 0.9) return (null, null);
+    }
+    return (best1, best2);
+  }
+
+  /// 几何兜底接缝：两中心连线的垂直平分线，按主导轴生成轴对齐 SeamLine。
+  /// 仅用于轴对齐堆叠（明显左右/上下）场景，保证裁剪链路始终生效。
+  SeamLine? _geometricSeam(Offset c1, Offset c2) {
+    final dx = (c2.dx - c1.dx).abs();
+    final dy = (c2.dy - c1.dy).abs();
+    if (dx < 1 && dy < 1) return null;
+    final mid = Offset((c1.dx + c2.dx) / 2, (c1.dy + c2.dy) / 2);
+    if (dy >= dx) {
+      // 上下排列：水平缝
+      return SeamLine(
+        start: Offset(mid.dx - 3000, mid.dy),
+        end: Offset(mid.dx + 3000, mid.dy),
+        isHorizontal: true,
+      );
+    }
+    // 左右排列：垂直缝
+    return SeamLine(
+      start: Offset(mid.dx, mid.dy - 3000),
+      end: Offset(mid.dx, mid.dy + 3000),
+      isHorizontal: false,
+    );
   }
 
   /// 空间邻近合并：将 ML Kit 拆分的两字棋子合并回一个 TextLine
@@ -191,11 +294,30 @@ class OcrProcessor {
 
     // ===== 颜色块 → 军衔 映射 =====
     // 短边相接时，ML Kit 返回的 OCR box 位置/尺寸不可靠（一个块可能覆盖两子），
-    // 且营长等棋子常被 OCR 读错（"量长"/"費長"等被过滤），导致 OCR 只识别出
-    // 部分棋子。但颜色连通块（绿底=营长、黄底=司令）的位置是物理真实的。
-    // 因此只要检测到 ≥2 个颜色块就触发：对每个颜色块裁剪后单独 OCR 得到军衔，
-    // 并对颜色块区域直接分析颜色（底色=块 dominantColor，文字色=块内排除底色）。
-    // 不依赖整图 OCR 是否识别出全部棋子。
+    // 且部分棋子常被 OCR 读错（"量长"/"費長"等被过滤），导致 OCR 只识别出部分棋子。
+    // 颜色块方案只在"明确短边相接"时触发：
+    //   - OCR 存在合并文字（CrossPiece，两子文字被 ML Kit 合成一个块）
+    //   - 或存在异常大的 OCR box（覆盖两子）
+    // 长边相接（ML Kit 返回两个独立正常 box）不触发，走纯 Normal processing，
+    // 保护长边的高成功率（文字框内取色 + 色相分离，已验证可靠）。
+    bool hasShortEdgeFeature = false;
+    for (final b in ocrResults) {
+      final cleaned = CharDeduction.filterToKnownChars(b.text as String);
+      if (cleaned.isNotEmpty && !CharDeduction.isValidTextForAnyRank(cleaned)) {
+        hasShortEdgeFeature = true; // CrossPiece 合并文字
+        break;
+      }
+      final bb = b.boundingBox as Rect;
+      // 异常大的 box（覆盖两子）：宽度或高度超过图像尺寸的 35%
+      if (bb.width > imageWidth * 0.35 || bb.height > imageHeight * 0.35) {
+        hasShortEdgeFeature = true;
+        break;
+      }
+    }
+    if (!hasShortEdgeFeature) {
+      _blockColorAnalysisByRank = null;
+      await _writeColorBlockLog('== photo=$photoIdx no short-edge feature, use Normal only');
+    }
     final blockRanks = <Rank>{};
     for (final b in ocrResults) {
       final cleaned = CharDeduction.filterToKnownChars(b.text as String);
@@ -207,15 +329,36 @@ class OcrProcessor {
     await _writeColorBlockLog(
         '== photo=$photoIdx OCR ranks=${blockRanks.map((r) => r.label).join(",")}');
     try {
-      // 搜索区域：整图中央区域（棋子总在画面中央，整图搜索避免 OCR box 漏棋）。
-      final detector = PieceDetector(log: _log);
-      final searchRegion = Rect.fromLTWH(
-          imageWidth * 0.1, imageHeight * 0.1,
-          imageWidth * 0.8, imageHeight * 0.8);
-      final regions = await detector.detectPieceRegions(imagePath, searchRegion);
-      await _writeColorBlockLog('PieceDetector: found ${regions.length} regions '
-          '(${regions.map((r) => "${r.dominantColor.label}@${r.boundingBox}").join(",")})');
-      if (regions.length >= 2) {
+    // 搜索区域：整图中央区域（棋子总在画面中央，整图搜索避免 OCR box 漏棋）。
+    // 触发条件：短边特征（跨子文字/异常大框），或两个块紧贴/重叠
+    // （斜排、同军衔相邻时 OCR 框常跨子采样，同样需要物理区域修正）。
+    bool hasAdjacentBlocks = false;
+    for (int i = 0; i < ocrResults.length && !hasAdjacentBlocks; i++) {
+      for (int j = i + 1; j < ocrResults.length; j++) {
+        final a = ocrResults[i].boundingBox as Rect;
+        final b = ocrResults[j].boundingBox as Rect;
+        final gap = (a.center - b.center).distance - (a.width + b.width) / 2;
+        if (gap < imageWidth * 0.05) {
+          hasAdjacentBlocks = true;
+          break;
+        }
+      }
+    }
+    _pieceRegionsForPhoto = [];
+    if (hasShortEdgeFeature || hasAdjacentBlocks) {
+        final detector = PieceDetector(log: _log);
+        final searchRegion = Rect.fromLTWH(
+            imageWidth * 0.1, imageHeight * 0.1,
+            imageWidth * 0.8, imageHeight * 0.8);
+        final regions = await detector.detectPieceRegions(imagePath, searchRegion);
+        await _writeColorBlockLog('PieceDetector: found ${regions.length} regions '
+            '(${regions.map((r) => "${r.dominantColor.label}@${r.boundingBox}").join(",")})');
+        // 无论区域数量多少都保存，供 Normal 处理按就近区域修正底色
+        _pieceRegionsForPhoto = regions;
+        // 军衔绑定（每区域 3裁剪×3通道=9 次 OCR，非常昂贵）仅在
+        // OCR 识别出 ≥2 个不同军衔时才有意义。同军衔对（排长 vs 排长）
+        // 无法用 rank-keyed map 区分，直接跳过绑定，只保留区域就近修正。
+        if (regions.length >= 2 && blockRanks.toSet().length >= 2) {
         final map = <Rank, PieceColorAnalysis>{};
         // 第一步：用块内 OCR 绑定军衔
         for (final r in regions) {
@@ -223,7 +366,6 @@ class OcrProcessor {
           // 每种裁剪都做多通道OCR，收集所有候选军衔，投票聚合。
           // 绿块识别营长常不稳定（有时只读出"营"/"长"单字或"司长"误读），
           // 投票聚合能选出多数一致的结果，避免被最长文本误导。
-          final blockCenter = r.boundingBox.center;
           final shrinkResults = <String>[];
           final rankVotes = <Rank, int>{};
           final rankScore = <Rank, int>{};
@@ -342,35 +484,36 @@ class OcrProcessor {
                 '${nearestRank.label}');
           }
         }
-        if (map.length >= 2) {
+        // 军衔键映射仅在 OCR 识别出 ≥2 个不同军衔时建立。
+        // 同军衔对（如 排长 vs 排长）不能用 rank-keyed map——
+        // 两个物理区域颜色不同，按军衔合并会把两颗判成同色。
+        if (map.length >= 2 && blockRanks.toSet().length >= 2) {
           colorAnalysisByRank = map;
           _log('ColorBlock: established rank->color map (${map.length} blocks)');
           await _writeColorBlockLog('ESTABLISHED map: '
               '${map.entries.map((e) => "${e.key.label}(text=${e.value.textColor} bg=${e.value.bgColor})").join(",")}');
         }
-      }
+        } // end if (regions.length >= 2)
+      } // end if (hasShortEdgeFeature)
     } catch (e) {
       _log('ColorBlock build error: $e');
       await _writeColorBlockLog('ERROR: $e');
     }
     _blockColorAnalysisByRank = colorAnalysisByRank;
 
-    // 如果颜色块映射识别出的军衔，OCR 主循环没有识别到，
-    // 直接为这些棋子产出 RecognizedPiece（否则营长被 OCR 读错时彻底丢失）。
-    final ocrRecognizedRanks = <Rank>{};
-    for (final b in ocrResults) {
-      final cleaned = CharDeduction.filterToKnownChars(b.text as String);
-      if (cleaned.isNotEmpty && CharDeduction.isValidTextForAnyRank(cleaned)) {
-        ocrRecognizedRanks.add(RankMapping.fromText(cleaned));
-      }
-    }
+    // 颜色块映射（map）是对每个物理颜色块单独 analyzeColor + 块内 OCR
+    // 得到的权威结果。map 建立后，主循环对 map 内的军衔会 SKIP-NORMAL
+    // （见下方 blockMap 判断），因此这些军衔必须由这里产出棋子。
+    // 旧逻辑只补"OCR 没识别到"的军衔，导致 OCR 识别到但读错的军衔
+    // （Normal 被 SKIP + 此处又跳过）两颗路都不产出——正确结果被丢弃，
+    // 只能退回其它照片误读的 Normal 棋子（2026-09-27 连长/营长互换根因）。
     final map = _blockColorAnalysisByRank;
     if (map != null) {
       for (final entry in map.entries) {
         final rk = entry.key;
-        if (rk == Rank.unknown || ocrRecognizedRanks.contains(rk)) continue;
+        if (rk == Rank.unknown) continue;
         final color = entry.value;
-        _log('ColorBlock: OCR missed ${rk.label}, adding from color block '
+        _log('ColorBlock: adding ${rk.label} from color block '
             'text=${color.textColor} bg=${color.bgColor}');
         await _writeColorBlockLog('ADD-PIECE from color block: ${rk.label} '
             'text=${color.textColor} bg=${color.bgColor}');
@@ -389,11 +532,12 @@ class OcrProcessor {
         var text = block.text as String;
         final box = block.boundingBox as Rect;
         final cornerPoints = (block.cornerPoints as List<Offset>?);
+        final confidence = (block.confidence as double?) ?? 0.0;
 
         // Clean text: remove OCR noise (non-17-set chars)
         final rawText = text;
         text = CharDeduction.filterToKnownChars(text);
-        // 调试：写入文件日志，记录每个 block 的处理流程
+        // 调试：写入文件日志，记录每个 block 的处理流程（含置信度）
         try {
           final logDir = await getApplicationDocumentsDirectory();
           final logFile = File('${logDir.path}/ocrproc_log.txt');
@@ -402,7 +546,8 @@ class OcrProcessor {
           await logFile.writeAsString(
             '${DateTime.now().toIso8601String()} raw="$rawText" cleaned="$text" '
             'boxW=${box.width.round()} boxH=${box.height.round()} '
-            'cx=${box.center.dx.round()} cy=${box.center.dy.round()} $validRank\n',
+            'cx=${box.center.dx.round()} cy=${box.center.dy.round()} '
+            'conf=${confidence.toStringAsFixed(2)} $validRank\n',
             mode: FileMode.append,
           );
         } catch (_) {}
@@ -636,6 +781,7 @@ class OcrProcessor {
         Offset? adjCenter;
         Offset? myCenter;
         Rect? adjBox;
+        dynamic adjBlock;
         for (final other in ocrResults) {
           if (identical(other, block)) continue;
           // 判断是否为"同一颗棋子的两个字"（如"司"+"令"→"司令"）。
@@ -661,30 +807,52 @@ class OcrProcessor {
               if (adjCenter == null) {
                 adjCenter = other.boundingBox.center;
                 adjBox = other.boundingBox;
+                adjBlock = other;
                 myCenter = block.boundingBox.center;
               }
             }
           }
         }
-        // 两颗相邻棋子相接处的竖直接缝线（splitX），用于调试图绘制黑色竖线
+        // 两颗相邻棋子相接处的接缝线（splitX），用于调试图绘制对比线
         double? adjSplitX;
         SeamLine? adjSeamLine;
-        if (adjBox != null && myCenter != null && adjCenter != null) {
+        if (adjBox != null && myCenter != null && adjCenter != null && adjBlock != null) {
           final left = myCenter.dx <= adjCenter.dx ? block.boundingBox : adjBox;
           final right = myCenter.dx <= adjCenter.dx ? adjBox : block.boundingBox;
           adjSplitX = (left.right + right.left) / 2;
 
-          // 用物理接缝检测优化 splitX
+          // "跨缝同头"字符锚点：两块各自的 elementCorners 字符中心中，
+          // 取跨块距离最近的一对——它们跨缝位置对称，连线中点即接缝锚点。
+          // 单字缺字场景（一侧只认出一个字）由此自然修正。
+          // 扫描沿 ±V 对称进行，锚点先后顺序不影响结果。
+          final (a1, a2) = _sameHeadAnchors(block, adjBlock);
+
+          // 用物理接缝检测优化 splitX（任意角度扫描）
           final seamDetector = SeamDetector();
           adjSeamLine = await seamDetector.detect(
             imagePath: imagePath,
-            box1: left,
-            box2: right,
+            box1: block.boundingBox,
+            box2: adjBox,
             fullScanArea: block.boundingBox.expandToInclude(adjBox),
+            anchor1: a1,
+            anchor2: a2,
           );
           if (adjSeamLine != null) {
             adjSplitX = adjSeamLine.splitValue;
             _log('Normal: physical seam found at $adjSeamLine');
+          } else {
+            // 物理接缝失败：轴对齐堆叠（明显左右或上下）时用几何兜底接缝，
+            // 强制裁剪生效，堵住"静默不裁"漏洞。
+            // 斜排时轴对齐切割可能误伤本子文字，交由物理区域就近修正兜底。
+            final dx = (adjCenter.dx - myCenter.dx).abs();
+            final dy = (adjCenter.dy - myCenter.dy).abs();
+            if (dx >= dy * 2 || dy >= dx * 2) {
+              adjSeamLine = _geometricSeam(myCenter, adjCenter);
+              if (adjSeamLine != null) {
+                adjSplitX = adjSeamLine.splitValue;
+                _log('Normal: geometric fallback seam at $adjSeamLine');
+              }
+            }
           }
         }
 
@@ -712,18 +880,28 @@ class OcrProcessor {
 
         if (isWideBlock) {
           _log('WideBlock[$photoIdx]: ${tightBox.width.toInt()}px > ${(imageWidth * 0.35).toInt()}px');
-          final halfW = tightBox.width / 2;
-
-          final leftRect = Rect.fromLTRB(
-              tightBox.left, tightBox.top, tightBox.left + halfW, tightBox.bottom);
-          final rightRect = Rect.fromLTRB(
-              tightBox.left + halfW, tightBox.top, tightBox.right, tightBox.bottom);
+          
+          Rect leftRect, rightRect;
+          
+          // 通用分割：基于两字中心的中垂线（支持任意角度：左右、上下、斜向）
+          if (charCenter1 != null && charCenter2 != null) {
+            final midPoint = Offset((charCenter1.dx + charCenter2.dx) / 2, (charCenter1.dy + charCenter2.dy) / 2);
+            
+            // 使用 clipToOwnSide 进行自适应裁剪
+            leftRect = clipToOwnSide(tightBox, charCenter1, midPoint, imageSize: Size(imageWidth.toDouble(), imageHeight.toDouble()));
+            rightRect = clipToOwnSide(tightBox, charCenter2, midPoint, imageSize: Size(imageWidth.toDouble(), imageHeight.toDouble()));
+          } else {
+            // 兜底：只有一个中心或无中心信息，退化为宽度二等分
+            final halfW = tightBox.width / 2;
+            leftRect = Rect.fromLTRB(tightBox.left, tightBox.top, tightBox.left + halfW, tightBox.bottom);
+            rightRect = Rect.fromLTRB(tightBox.left + halfW, tightBox.top, tightBox.right, tightBox.bottom);
+          }
 
           final leftColor0 = await _colorDetector.analyzeColor(
             imagePath, leftRect,
             siblingTextRegions: siblingRects.isNotEmpty ? siblingRects : null,
             adjacentPieceCenter: adjCenter,
-            thisPieceCenter: myCenter,
+            thisPieceCenter: charCenter1 ?? tightBox.center,
             charCenter1: charCenter1,
             charCenter2: charCenter2,
             splitX: adjSplitX,
@@ -733,7 +911,7 @@ class OcrProcessor {
             imagePath, rightRect,
             siblingTextRegions: siblingRects.isNotEmpty ? siblingRects : null,
             adjacentPieceCenter: adjCenter,
-            thisPieceCenter: myCenter,
+            thisPieceCenter: charCenter2 ?? tightBox.center,
             charCenter1: charCenter1,
             charCenter2: charCenter2,
             splitX: adjSplitX,
@@ -803,15 +981,49 @@ class OcrProcessor {
             hasAdjacent: adjCenter != null,
           );
 
-          if (finalColor.debugImagePath != null) {
-            debugPhotoPaths.add(finalColor.debugImagePath!);
-            overlays.add(DebugOverlay(finalColor.debugImagePath!, rank.label));
+          // 物理颜色块就近修正底色：同军衔相邻/斜排时 OCR 框常跨子采样
+          // （夜间案例：黄底被旁边白底污染成 white）。
+          // 块文字中心落在哪个物理区域内，就采信该区域的 dominantColor。
+          PieceColorAnalysis regionColor = finalColor;
+          if (_pieceRegionsForPhoto.length >= 2) {
+            PieceRegion? nearest;
+            double bestD = double.infinity;
+            for (final r in _pieceRegionsForPhoto) {
+              final d = (myCenter - r.boundingBox.center).distance;
+              if (d < bestD) {
+                bestD = d;
+                nearest = r;
+              }
+            }
+            final inside = nearest != null &&
+                nearest.boundingBox
+                    .inflate(nearest.boundingBox.longestSide * 0.35)
+                    .contains(myCenter);
+            if (inside && shouldOverrideBgWithRegion(
+                primaryBg: finalColor.bgColor,
+                candidateBg: nearest.dominantColor)) {
+              regionColor = PieceColorAnalysis(
+                textColor: finalColor.textColor,
+                bgColor: nearest.dominantColor,
+                bgVotes: finalColor.bgVotes,
+                glareRatio: finalColor.glareRatio,
+                debugImagePath: finalColor.debugImagePath,
+              );
+              _log('RegionFix[$photoIdx]: ${rank.label} bg '
+                  '${finalColor.bgColor} -> ${nearest.dominantColor} '
+                  '(nearest physical region)');
+            }
+          }
+
+          if (regionColor.debugImagePath != null) {
+            debugPhotoPaths.add(regionColor.debugImagePath!);
+            overlays.add(DebugOverlay(regionColor.debugImagePath!, rank.label));
           }
           pieces.add(RecognizedPiece(
-            text: text, rank: rank, colorAnalysis: finalColor,
+            text: text, rank: rank, colorAnalysis: regionColor,
             imagePath: imagePath, boundingBox: tightBox,
           ));
-          _log('Piece[$photoIdx]: ${rank.label} ${finalColor.debugString}');
+          _log('Piece[$photoIdx]: ${rank.label} ${regionColor.debugString}');
         }
       } catch (e) {
         _log('Color detect error: $e');

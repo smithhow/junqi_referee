@@ -71,13 +71,71 @@ class PieceAssembler {
       grouped.putIfAbsent(p.rank, () => []).add(p);
     }
 
-    // 2. 组内选最优代表
+    // 1.5 同军衔两颗棋子（如"排长 vs 排长"）：cluster 内棋子 box 中心若明显
+    // 分成两个位置簇（左右/上下分开），说明是两颗同军衔棋子，需保留两个代表。
+    // 正常情况下同 rank 多棋子是同一颗棋子的多次识别（box 中心接近），应合并。
+    // 注意：拆分后必须按"簇"保留——每个簇各选一个代表，
+    // 不能合并回同一个列表（否则第2步每组只选1个，同军衔对永远无法装配）。
+    final clustersByRank = <Rank, List<List<RecognizedPiece>>>{};
+    for (final entry in grouped.entries) {
+      final cluster = entry.value;
+      if (cluster.length < 2) {
+        clustersByRank[entry.key] = [cluster];
+        continue;
+      }
+      // 有 box 的棋子按中心位置聚类（k-means k=2），无 box 的（颜色块方案）单独处理
+      final withBox = cluster.where((p) => p.boundingBox != null).toList();
+      final noBox = cluster.where((p) => p.boundingBox == null).toList();
+      if (withBox.length < 2) {
+        clustersByRank[entry.key] = [cluster];
+        continue;
+      }
+      // 计算所有 box 中心，判断是否分成两组（两簇距离远）
+      final centers = withBox.map((p) => p.boundingBox!.center).toList();
+      final c0 = centers[0];
+      double maxD = -1;
+      int i1 = 0;
+      for (int i = 1; i < centers.length; i++) {
+        final d = (centers[i].dx - c0.dx).abs() + (centers[i].dy - c0.dy).abs();
+        if (d > maxD) { maxD = d; i1 = i; }
+      }
+      final c1 = centers[i1];
+      // 两簇中心的曼哈顿距离（像素）
+      final dist = (c0.dx - c1.dx).abs() + (c0.dy - c1.dy).abs();
+      // 若相距足够远（>200px），认为是两颗同军衔棋子，分成两组
+      if (dist > 200) {
+        final g0 = <RecognizedPiece>[];
+        final g1 = <RecognizedPiece>[];
+        for (int i = 0; i < withBox.length; i++) {
+          final p = withBox[i];
+          final c = centers[i];
+          final d0 = (c.dx - c0.dx).abs() + (c.dy - c0.dy).abs();
+          final d1 = (c.dx - c1.dx).abs() + (c.dy - c1.dy).abs();
+          (d0 <= d1 ? g0 : g1).add(p);
+        }
+        // 无 box 的颜色块棋子按数量补充分配
+        for (int i = 0; i < noBox.length; i++) {
+          (i % 2 == 0 ? g0 : g1).add(noBox[i]);
+        }
+        // 两个位置簇各保留为一个独立组（各自产出一个代表）
+        final clusters = <List<RecognizedPiece>>[];
+        if (g0.isNotEmpty) clusters.add(g0);
+        if (g1.isNotEmpty) clusters.add(g1);
+        clustersByRank[entry.key] = clusters.isNotEmpty
+            ? clusters
+            : [cluster];
+      } else {
+        clustersByRank[entry.key] = [cluster];
+      }
+    }
+
+    // 2. 每个簇内选最优代表（同军衔拆分出的两个簇会各自产出一个代表）
     // 用投票决定底色/文字色：一次碰吃拍多张照片，同一 rank 可能有多个识别，
     // 个别识别可能错误（如营长被误识别为 green/yellow）。投票取多数，
     // 避免选到错误的代表导致阵营判定反了。
     final uniquePieces = <RecognizedPiece>[];
-    for (final entry in grouped.entries) {
-      final cluster = entry.value;
+    for (final entry in clustersByRank.entries) {
+      for (final cluster in entry.value) {
       if (cluster.length <= 1) {
         uniquePieces.add(cluster.first);
         continue;
@@ -130,6 +188,7 @@ class PieceAssembler {
         if (pScore > bScore) best = p;
       }
       uniquePieces.add(best ?? cluster.first);
+      }
     }
 
     // 3. 位置排序
@@ -238,6 +297,9 @@ class PieceAssembler {
     final text1 = rp1.colorAnalysis.textColor;
     final text2 = rp2.colorAnalysis.textColor;
 
+    log('阵营判定: rp1=${rp1.text} bg1=$bg1 text1=$text1');
+    log('阵营判定: rp2=${rp2.text} bg2=$bg2 text2=$text2');
+
     PieceColor sideColor1, sideColor2;
     String colorSource;
 
@@ -252,38 +314,50 @@ class PieceAssembler {
       colorSource = '文字色';
       log('ColorPair: 文字色区分 => $text1 vs $text2');
     } else {
-      sideColor1 = PieceColor.unknown;
-      sideColor2 = PieceColor.unknown;
-      colorSource = '无法区分';
-      log('ColorPair: ❌ 无法区分，设为 unknown => bg=($bg1,$bg2) text=($text1,$text2)');
+      // 无法区分阵营时，优先用底色，其次文字色
+      sideColor1 = bg1 != PieceColor.unknown ? bg1 : text1;
+      sideColor2 = bg2 != PieceColor.unknown ? bg2 : text2;
+      colorSource = '颜色相同';
+      log('ColorPair: ⚠️ 颜色相同，使用检测到的颜色 => $sideColor1 vs $sideColor2');
     }
 
     final piece1 = Piece(
       chineseChar: rp1.text,
       rank: rp1.rank,
       color: sideColor1,
+      textColor: text1,
+      bgColor: bg1,
     );
     final piece2 = Piece(
       chineseChar: rp2.text,
       rank: rp2.rank,
       color: sideColor2,
+      textColor: text2,
+      bgColor: bg2,
     );
 
     log('Pieces: ${piece1.color.label}${piece1.rank.label} vs ${piece2.color.label}${piece2.rank.label} （$colorSource）');
 
-    // 9. 播报文本
+    // 9. 播报文本（如实记录识别的颜色，调试用）
     final bool isTextFallback = colorSource == '文字色';
     String announceText;
     if (rp1.rank != Rank.unknown && rp2.rank != Rank.unknown) {
-      announceText = isTextFallback
-          ? '${piece1.color.label}字体${piece1.rank.label} 对 ${piece2.color.label}字体${piece2.rank.label}'
-          : '${piece1.color.label}${piece1.rank.label} 对 ${piece2.color.label}${piece2.rank.label}';
+      if (isTextFallback) {
+        // 文字色区分：记录"X字Y"
+        announceText = '${text1.label}字${rp1.rank.label} 对 ${text2.label}字${rp2.rank.label}';
+      } else if (bg1 != bg2) {
+        // 底色区分：记录"X底Y"
+        announceText = '${bg1.label}${rp1.rank.label} 对 ${bg2.label}${rp2.rank.label}';
+      } else {
+        // 颜色相同/无法区分：播报与复盘记录统一使用阵营色（sideColor），
+        // 避免"听到红字、记录却是白底"的不一致（2026-09-06 夜间案例：
+        // 双白底红字排长，播报以文字色"红色字"开头，记录按阵营色记"白色"）。
+        announceText = '${sideColor1.label}${rp1.rank.label} 对 ${sideColor2.label}${rp2.rank.label}';
+      }
     } else if (debugMode) {
       announceText = '识别 ${rp1.text} 对 ${rp2.text}';
     } else {
-      announceText = isTextFallback
-          ? '${piece1.color.label}字体${piece1.rank.label} 对 ${piece2.color.label}字体${piece2.rank.label}'
-          : '${piece1.color.label}${piece1.rank.label} 对 ${piece2.color.label}${piece2.rank.label}';
+      announceText = '识别结果：${rp1.text} 对 ${rp2.text}';
     }
 
     return PieceAssemblyResult(

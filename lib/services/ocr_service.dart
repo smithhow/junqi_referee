@@ -1,10 +1,14 @@
-﻿import 'dart:async';
+import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:path_provider/path_provider.dart';
+import '../utils/char_knowledge.dart';
 import '../utils/image_processor.dart';
+import 'ocr_rotation.dart';
 
 /// Result from OCR recognition
 class RecognizedText {
@@ -34,6 +38,35 @@ class RecognizedText {
 ///    - gamma 校正用于闪光灯下低对比度场景
 class OcrService {
   TextRecognizer? _recognizer;
+
+  /// 旋转遍的角度阶梯（度，顺时针）。
+  ///
+  /// 为什么要 45° 和 135°：棋子可以任意角度入镜，实测 MISS 组里
+  /// **57% 的棋子文字离水平 30~60°**（斜排），而 90° 的整数倍完全覆盖不到
+  /// 这个区间。只加 90° 只能救"正好横平竖直"的那些。
+  /// 45° + 90° + 135° 以 45° 为步长覆盖了 0°~180° 的主要方向。
+  ///
+  /// 惰性触发：只有前 3 遍（原图/红通道/gamma0.4）一个军衔字都没认出来时才走，
+  /// 正常路径零开销；一旦某一遍认出了字就立即停止往上试。
+  ///
+  /// 【补 180°】棋子进入镜头的角度**无法约束**——用户明确要求支持任意角度，
+  /// `camera_backup` 那批真值图全部是 180° 倒置的，正是必测场景。
+  /// 原来这里只到 135°，180° 靠注释里一句"相信 ML Kit 能容忍"的假设兜着，
+  /// 没有任何测试锁定。现已把 180° 显式纳入梯子。
+  static const List<double> kRotationLadder = [45.0, 90.0, 135.0, 180.0];
+
+  /// 测试钩子，**默认 false = 生产行为完全不变**。
+  ///
+  /// 背景（2026-10-04 实拍照诊断，51 张已确认真值）：
+  /// 45/51 张 OCR 只读出一颗棋子，漏检率 63%；读出两颗时检出 100% 正确。
+  /// 本批照片棋子一律约 45° 对角摆放（正是上面注释里"MISS 组 57% 离水平
+  /// 30~60°"那一档），但梯子被 `!_containsRankPair` 挡住——只要已认出一个
+  /// 完整军衔就不再往上试，于是第二颗永远读不到。
+  ///
+  /// 门控条件与实际故障是否匹配，需要实测。integration_test/replay_force_rot_test.dart
+  /// 会把它置 true 跑全量回放，与基线 A/B 对比。验证完再决定是否改生产门控。
+  static bool debugForceRotationLadder = false;
+
 
   /// Get or create TextRecognizer
   TextRecognizer get _textRecognizer {
@@ -134,6 +167,27 @@ class OcrService {
       // 6. 区域过滤
       merged = _filterCenterRegion(merged, width, height);
 
+      // 7. 旋转遍（惰性）：棋子可以**任意角度**入镜，ML Kit 对大角度倾斜召回很差。
+      //    实测：竖排照片 IMG20261002105257 三个通道加起来一个块都认不出来（n=0）；
+      //    MISS 组里 57% 的棋子文字离水平 30~60°（斜排），90° 的整数倍覆盖不到。
+      //    所以按 [kRotationLadder] 逐个试，只在"前 3 遍一个军衔字都没认出来"时追加。
+      if (debugForceRotationLadder || !_containsRankPair(merged)) {
+        debugPrint('OcrService: rotation ladder '
+            'triggered (force=$debugForceRotationLadder, '
+            'containsRankPair=${_containsRankPair(merged)}) '
+            '$width x $height, trying $kRotationLadder');
+        for (final angle in kRotationLadder) {
+          if (_containsRankPair(merged)) break; // 已经认出成对的字了就不用继续试
+          final rotated = await _rotatedPass(image, width, height, angle);
+          if (rotated.isNotEmpty) {
+            debugPrint('OcrService: rotated-$angle pass added '
+                '${rotated.length} blocks');
+            merged = _mergeResults(merged, rotated);
+            merged = _filterCenterRegion(merged, width, height);
+          }
+        }
+      }
+
       debugPrint('OcrService: final ${merged.length} results');
 
       // 调试：OCR 结果文件日志（logcat 抓不到 print）
@@ -156,6 +210,99 @@ class OcrService {
       debugPrint('OcrService error: $e\n$st');
       return [];
     }
+  }
+
+  /// 结果里是否出现过**一对**军棋用字（构成一个可用的军衔）。
+  ///
+  /// 触发旋转遍的条件不能是"有没有军棋用字"，必须是"有没有**成对**的用字"：
+  /// 实测 `IMG20261002105257`（竖排）红通道遍只认出**单个**字，
+  /// `RankMapping: no match found for: |`，结果 n=0 —— 而当时
+  /// `_containsRankChar` 因为看见那一个字就返回 true，把旋转梯子关掉了。
+  static bool _containsRankPair(List<RecognizedText> results) {
+    for (final r in results) {
+      var count = 0;
+      for (final ch in r.text.split('')) {
+        if (CharDeduction.allCharacters.contains(ch)) {
+          count++;
+          if (count >= 2) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// 把图**中心正方形**顺时针旋转 [angleDeg] 度后再 OCR 一遍，
+  /// 并把所有框映射回**原图**坐标。
+  ///
+  /// 旋转中心正方形而不是整图，两个原因：
+  ///  1. 便宜：1240x2772 整图转 45° 会变成 2838² ≈ 2.3 倍像素；
+  ///     而边长 min(W,H)=1240 的正方形转 45° 只有 1754²。
+  ///  2. 顺带把状态栏 / 相册标题 / 页码 / 底部按钮这些 UI 裁掉了
+  ///     （这些 UI 文字会占掉 ML Kit 的识别预算，实测它们总是被认出来、
+  ///      而棋子上的字认不出来）。
+  ///
+  /// 坐标换算见 [RotationFrame]：先 dest->正方形源坐标，再加上裁剪偏移回到原图。
+  Future<List<RecognizedText>> _rotatedPass(
+      ui.Image image, int width, int height, double angleDeg) async {
+    try {
+      final crop = centerSquareCrop(width.toDouble(), height.toDouble());
+      final frame = RotationFrame.rotated(
+          angleDeg: angleDeg, srcW: crop.width, srcH: crop.height);
+      final rotatedRgba = await _rotateRgba(
+          image, width, height, crop, angleDeg, frame);
+      if (rotatedRgba == null) return [];
+      final input = InputImage.fromBitmap(
+        bitmap: rotatedRgba,
+        width: frame.destWidthPx,
+        height: frame.destHeightPx,
+      );
+      final rotatedResults = await _extractResults(input);
+      return rotatedResults.map((r) {
+        Offset toOriginal(Offset p) =>
+            frame.destToSrc(p) + Offset(crop.left, crop.top);
+
+        List<Offset>? mapOffsets(List<Offset>? src) {
+          if (src == null) return null;
+          return src.map(toOriginal).toList();
+        }
+
+        final mapped = frame.destRectToSrc(r.boundingBox)
+            .shift(Offset(crop.left, crop.top));
+        return RecognizedText(
+          text: r.text,
+          boundingBox: mapped,
+          cornerPoints: mapOffsets(r.cornerPoints),
+          confidence: r.confidence,
+          elementCorners: r.elementCorners
+              ?.map((e) => mapOffsets(e))
+              .whereType<List<Offset>>()
+              .toList(),
+        );
+      }).toList();
+    } catch (e) {
+      debugPrint('OcrService: rotated-$angleDeg pass failed: $e');
+      return [];
+    }
+  }
+
+  /// 把 [crop] 区域顺时针旋转 [angleDeg] 度，返回 RGBA 字节。
+  Future<Uint8List?> _rotateRgba(ui.Image image, int width, int height,
+      Rect crop, double angleDeg, RotationFrame frame) async {
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    // 目标画布中心对齐：先平移到目标中心，旋转，再把裁剪区中心画到原点
+    canvas.translate(frame.destW / 2.0, frame.destH / 2.0);
+    canvas.rotate(angleDeg * math.pi / 180.0);
+    canvas.drawImageRect(
+      image,
+      Rect.fromLTWH(crop.left, crop.top, crop.width, crop.height),
+      Rect.fromLTWH(-frame.srcW / 2.0, -frame.srcH / 2.0, frame.srcW, frame.srcH),
+      Paint(),
+    );
+    final rotated =
+        await recorder.endRecording().toImage(frame.destWidthPx, frame.destHeightPx);
+    final data = await rotated.toByteData(format: ui.ImageByteFormat.rawRgba);
+    return data?.buffer.asUint8List();
   }
 
   /// 对图像指定区域 [region] 裁剪后单独 OCR。

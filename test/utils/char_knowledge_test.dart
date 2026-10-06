@@ -36,6 +36,22 @@ void main() {
       expect(CharDeduction.isValidTextForAnyRank('工兵'), isTrue);
     });
 
+    test('isValidTextForAnyRank: 长连长（跨子合并噪声）→ false', () {
+      expect(CharDeduction.isValidTextForAnyRank('长连长'), isFalse);
+    });
+
+    test('isValidTextForAnyRank: 营长长（缺字/重复噪声）→ false', () {
+      expect(CharDeduction.isValidTextForAnyRank('营长长'), isFalse);
+    });
+
+    test('isValidTextForAnyRank: 长营长 → false', () {
+      expect(CharDeduction.isValidTextForAnyRank('长营长'), isFalse);
+    });
+
+    test('isValidTextForAnyRank: 排长长 → false', () {
+      expect(CharDeduction.isValidTextForAnyRank('排长长'), isFalse);
+    });
+
     test('splitMergedText: 司营 → [司令, 营长]', () {
       expect(CharDeduction.splitMergedText('司营'), equals(['司令', '营长']));
     });
