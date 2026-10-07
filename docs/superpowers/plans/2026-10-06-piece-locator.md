@@ -149,22 +149,39 @@ move integration_test\probe_resolution_test.dart integration_test\experiments\
             'trying rotations $kRotationLadder');
 ```
 
-- [ ] **Step 4: 确认生产行为回到改动前**
+- [ ] **Step 4: 确认开关已彻底移除**
+
+**注意**：本步**不能**用 `git show HEAD~2:...` 比对——那个开关正是被 Task 0
+一起提交进基线的，git 里不存在"加开关之前"的版本。改用内容判据：
 
 ```bash
 cd /d D:\junqi_referee
-git diff lib/services/ocr_service.dart
+git grep -n debugForceRotationLadder -- lib/ ; echo "exit=$?"
+grep -n "_containsRankPair(merged)" lib/services/ocr_service.dart
 ```
 
-预期：与 `git show HEAD~2:lib/services/ocr_service.dart` 相比**无差异**（即完全回到 Task 0 提交的状态）。
+预期：
+- 第一条**零命中**（`exit=1`）——文件里再无该开关
+- 第二条显示的门控是 `if (!_containsRankPair(merged)) {`，
+  且其下第一条语句是 `debugPrint('OcrService: no rank char in ...trying rotations $kRotationLadder');`
 
-```bash
-git diff --stat HEAD~2 -- lib/services/ocr_service.dart
+- [ ] **Step 5: 让归档目录不参与静态分析**
+
+归档的实验文件**有意不可编译**（`replay_force_rot_test.dart` 引用了本任务删掉的
+`debugForceRotationLadder`），若参与分析会让 `flutter analyze integration_test` 失败。
+归档品不是活跃测试，**不应**被分析——把整个目录排除。
+
+在 `analysis_options.yaml` 的 `analyzer:` 下加（若已有 `exclude:` 列表则追加该项）：
+
+```yaml
+analyzer:
+  exclude:
+    - integration_test/experiments/**
 ```
 
-预期：无输出（无差异）。
+> 用排除而不是 `// ignore_for_file`：语义上"这不是活跃代码"比"逐条抑制告警"准确。
 
-- [ ] **Step 5: 跑全量测试与静态检查**
+- [ ] **Step 6: 跑全量测试与静态检查**
 
 ```bash
 cd /d D:\junqi_referee
@@ -172,12 +189,12 @@ flutter test
 flutter analyze lib integration_test
 ```
 
-预期：`flutter test` 全 PASS；`flutter analyze` 无 error。
+预期：`flutter test` 全 PASS（基线 94 个）；`flutter analyze` 无 error。
 
-- [ ] **Step 6: 提交**
+- [ ] **Step 7: 提交**
 
 ```bash
-git -C "D:\junqi_referee" add integration_test lib/services/ocr_service.dart
+git -C "D:\junqi_referee" add integration_test lib/services/ocr_service.dart analysis_options.yaml
 git -C "D:\junqi_referee" commit -m "chore: 归档已证伪路线台架，移除生产代码上的测试开关"
 ```
 
@@ -195,7 +212,16 @@ git -C "D:\junqi_referee" commit -m "chore: 归档已证伪路线台架，移除
 **Interfaces:**
 - Produces:
   - `class Component { final int x, y, w, h, area; const Component({required this.x, required this.y, required this.w, required this.h, required this.area}); }`
-  - `List<Component> connectedComponents(Uint8List mask, int w, int h)` —— 4 邻域，`mask[i]==1` 视为前景。
+    —— `x,y` 为外接矩形左上角，`w,h` 为范围（`max-min+1`），`area` 为前景像素计数。
+  - `List<Component> connectedComponents(Uint8List mask, int w, int h, {int step = 1})`
+    —— **8 邻域，邻接距离 = `step`**；`mask[i] == 1` 视为前景。
+
+> **为什么 `step` 必须参数化（不是可选优化）**：
+> `PieceDetector` 收集掩码时用 `step: 2` 采样（前景点只落在偶数坐标上），
+> 所以它原本的 `_floodFill` 用 `dx,dy ∈ {-2,0,2}` 的 8 邻域——**这是与稀疏掩码配套的，
+> 不是 bug**。若统一按步长 1 的 4 邻域，稀疏掩码会被判成一堆孤立点，行为直接回归。
+> 因此：掩码的采样步长决定邻接距离，`PieceDetector` 调用时传 `step: 2`，
+> 新定位器用稠密掩码时用默认 `step: 1`。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -207,8 +233,12 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:junqi_referee/utils/binary_image.dart';
 
-/// 连通域工具从 PieceDetector 的私有实现抽出，行为必须逐位一致
-/// （PieceDetector 的既有测试是行为基线）。
+/// 连通域工具从 PieceDetector 的私有实现抽出。
+///
+/// **行为基线**：PieceDetector 原 `_floodFill` 用 `dx,dy ∈ {-2,0,2}` 的 8 邻域，
+/// 因为它自己的掩码是 `step: 2` 稀疏采样的。故本工具的邻接距离必须可参数化：
+///   - `step: 1`（默认，稠密掩码）：8 邻域，对角相邻**算**连通
+///   - `step: 2`：与 PieceDetector 原行为一致，用于它的稀疏掩码
 void main() {
   Uint8List mask(int w, int h, List<List<int>> rows) {
     final m = Uint8List(w * h);
@@ -220,7 +250,7 @@ void main() {
     return m;
   }
 
-  group('connectedComponents', () {
+  group('connectedComponents step=1（稠密掩码，8 邻域）', () {
     test('空掩码返回空', () {
       expect(connectedComponents(Uint8List(12), 4, 3), isEmpty);
     });
@@ -241,16 +271,20 @@ void main() {
       expect(c.first.area, 4);
     });
 
-    test('对角相邻不算连通（4 邻域）', () {
+    test('对角相邻算连通（8 邻域）', () {
       final m = mask(3, 3, [
         [1, 0, 0],
         [0, 1, 0],
         [0, 0, 1],
       ]);
-      expect(connectedComponents(m, 3, 3).length, 3);
+      final c = connectedComponents(m, 3, 3);
+      expect(c.length, 1, reason: '8 邻域下三格对角应连成一条');
+      expect(c.first.area, 3);
+      expect(c.first.w, 3);
+      expect(c.first.h, 3);
     });
 
-    test('两块分离各成一个分量', () {
+    test('被一个空格隔开的两块 -> 两个分量', () {
       final m = mask(6, 1, [
         [1, 1, 0, 0, 1, 1],
       ]);
@@ -268,6 +302,54 @@ void main() {
       final c = connectedComponents(m, 3, 3);
       expect(c.length, 1);
       expect(c.first.area, 5);
+      expect(c.first.w, 3);
+      expect(c.first.h, 3);
+    });
+  });
+
+  group('connectedComponents step=2（稀疏掩码，复刻 PieceDetector 原行为）', () {
+    test('相距 2 的对角点算连通', () {
+      final m = mask(4, 4, [
+        [1, 0, 0, 0],
+        [0, 0, 0, 0],
+        [0, 0, 1, 0],
+        [0, 0, 0, 0],
+      ]);
+      expect(connectedComponents(m, 4, 4, step: 2).length, 1);
+    });
+
+    test('相距 1 的相邻点**不**连通（步长 2 的语义）', () {
+      final m = mask(2, 1, [
+        [1, 1],
+      ]);
+      final c = connectedComponents(m, 2, 1, step: 2);
+      expect(c.length, 2, reason: '步长 2 下相邻(差1)的点互不相邻');
+      expect(c.map((e) => e.area).toList(), [1, 1]);
+    });
+
+    test('2x2 稠密方块在步长 2 下裂成 4 个孤立点', () {
+      final m = mask(4, 4, [
+        [0, 0, 0, 0],
+        [0, 1, 1, 0],
+        [0, 1, 1, 0],
+        [0, 0, 0, 0],
+      ]);
+      final c = connectedComponents(m, 4, 4, step: 2);
+      expect(c.length, 4, reason: '这正是 PieceDetector 原实现对稠密块的行为');
+      expect(c.map((e) => e.area).toList(), [1, 1, 1, 1]);
+    });
+
+    test('沿步长 2 连成的 L 形仍是一个分量', () {
+      final m = mask(5, 5, [
+        [1, 0, 1, 0, 0],
+        [0, 0, 0, 0, 0],
+        [1, 0, 1, 0, 0],
+        [0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0],
+      ]);
+      final c = connectedComponents(m, 5, 5, step: 2);
+      expect(c.length, 1, reason: '四个点在步长 2 下两两相邻（含对角）');
+      expect(c.first.area, 4);
       expect(c.first.w, 3);
       expect(c.first.h, 3);
     });
@@ -291,7 +373,10 @@ flutter test test/utils/binary_image_test.dart
 ```dart
 import 'dart:typed_data';
 
-/// 二值图上的一个连通分量（4 邻域）及其外接矩形。
+/// 二值图上的一个连通分量及其外接矩形。
+///
+/// 字段语义：`x,y` 为外接矩形左上角；`w,h` 为范围（`max-min+1`）；
+/// `area` 为前景像素计数。
 class Component {
   final int x, y, w, h, area;
   const Component({
@@ -303,18 +388,27 @@ class Component {
   });
 }
 
-/// 找出 [mask] 中所有 4 邻域连通分量。`mask[i] == 1` 视为前景。
+/// 找出 [mask] 中所有连通分量。`mask[i] == 1` 视为前景。
 ///
-/// 从 `PieceDetector` 的私有实现抽出——那份实现已被既有测试锁定行为，
-/// 这里保持逐位一致，并让新定位器与 PieceDetector 共用一份。
-List<Component> connectedComponents(Uint8List mask, int w, int h) {
+/// **邻接语义**：8 邻域，邻接距离 = [step]。这**不是**可选的性能开关，
+/// 而是与掩码采样步长配套的语义：
+///
+///   * `step: 1`（默认）—— 稠密掩码。对角相邻算连通。
+///   * `step: 2` —— 稀疏掩码（每隔 2 像素取一个点，如 `PieceDetector` 的
+///     `_collectPixels` 用 `step: 2` 采样）。此时只有相距 2 的点才可能相邻。
+///
+/// `PieceDetector` 原 `_floodFill` 用的正是 `dx,dy ∈ {-2,0,2}` 的 8 邻域，
+/// 与它的稀疏掩码配套；把它统一成步长 1 会让稀疏掩码碎成一堆孤立点，造成回归。
+/// 本工具把它参数化后，`PieceDetector` 传 `step: 2` 即可逐位保持原行为。
+List<Component> connectedComponents(Uint8List mask, int w, int h,
+    {int step = 1}) {
   final visited = Uint8List(w * h);
   final out = <Component>[];
   for (var y = 0; y < h; y++) {
     for (var x = 0; x < w; x++) {
       final i = y * w + x;
       if (mask[i] == 1 && visited[i] == 0) {
-        final c = _floodFill(mask, visited, w, h, x, y);
+        final c = _floodFill(mask, visited, w, h, x, y, step);
         if (c.area > 0) out.add(c);
       }
     }
@@ -323,7 +417,7 @@ List<Component> connectedComponents(Uint8List mask, int w, int h) {
 }
 
 Component _floodFill(
-    Uint8List mask, Uint8List visited, int w, int h, int sx, int sy) {
+    Uint8List mask, Uint8List visited, int w, int h, int sx, int sy, int step) {
   var minX = sx, maxX = sx, minY = sy, maxY = sy, area = 0;
   final qx = <int>[sx];
   final qy = <int>[sy];
@@ -336,17 +430,18 @@ Component _floodFill(
     if (x > maxX) maxX = x;
     if (y < minY) minY = y;
     if (y > maxY) maxY = y;
-    const dx = [1, -1, 0, 0];
-    const dy = [0, 0, 1, -1];
-    for (var k = 0; k < 4; k++) {
-      final nx = x + dx[k];
-      final ny = y + dy[k];
-      if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-      final ni = ny * w + nx;
-      if (mask[ni] == 1 && visited[ni] == 0) {
-        visited[ni] = 1;
-        qx.add(nx);
-        qy.add(ny);
+    // 8 邻域，距离 = step（与掩码采样步长一致）
+    for (var dy = -step; dy <= step; dy += step) {
+      for (var dx = -step; dx <= step; dx += step) {
+        if (dx == 0 && dy == 0) continue;
+        final nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+        final ni = ny * w + nx;
+        if (mask[ni] == 1 && visited[ni] == 0) {
+          visited[ni] = 1;
+          qx.add(nx);
+          qy.add(ny);
+        }
       }
     }
   }
@@ -361,7 +456,7 @@ cd D:\junqi_referee
 flutter test test/utils/binary_image_test.dart
 ```
 
-预期：5 个测试全 PASS。
+预期：9 个测试全 PASS（step=1 组 5 个 + step=2 组 4 个）。
 
 - [ ] **Step 5: 让 PieceDetector 改用共享实现**
 
@@ -371,22 +466,24 @@ flutter test test/utils/binary_image_test.dart
 import '../utils/binary_image.dart';
 ```
 
-把类内私有的 `_connectedComponents` 与 `_floodFill` 的**方法体**替换为转发（保留方法名以免改动调用点）：
+把类内私有的 `_connectedComponents` 替换为**转发到共享实现，并传 `step: 2`**：
 
 ```dart
   List<Component> _connectedComponents(Uint8List mask, int w, int h) =>
-      connectedComponents(mask, w, h);
+      // step: 2 —— 本类的掩码是 step:2 稀疏采样的，邻接距离必须与之匹配
+      // （见 binary_image.dart 的说明）。这与原 `_floodFill` 的语义一致。
+      connectedComponents(mask, w, h, step: 2);
 ```
 
-并**删除**私有的 `_Component` 类（`piece_detector.dart` 末尾处），把调用点从 `_Component` 改为 `Component`。用编辑器全局替换 `_Component` → `Component` 即可（该类只在 `piece_detector.dart` 内使用）。
+并**删除**私有的 `_floodFill` 方法与 `_Component` 类（都在 `piece_detector.dart` 末尾），
+把对 `_Component` 的引用改为 `Component`（用编辑器把 `_Component` 全局替换为 `Component`；
+该类只在本文件内使用）。
 
-> 若 `_floodFill` 在别处被单独调用，保留一个转发版本：
-> ```dart
->   Component _floodFill(Uint8List mask, Uint8List visited, int w, int h, int sx, int sy) {
->     throw UnimplementedError('改用 connectedComponents');
->   }
-> ```
-> 但**优先**是删掉它并改调用点——`throw` 版只是防漏的网。
+> 注意：原私有 `_floodFill` 是 6 参数、无 `step`；共享实现的内部 flood fill 是 7 参数，
+> 且是私有函数。**不要把私有的 `_floodFill` 留成"转发到私有函数"**——
+> 直接删掉它，调用链统一走 `_connectedComponents` → `connectedComponents(step: 2)`。
+> 若发现 `_floodFill` 在别处被直接调用（brief 预计没有），**停下并报告**，
+> 不要自行决定如何适配。
 
 - [ ] **Step 6: 跑既有测试，确认行为未变（§关键回归门）**
 
@@ -587,18 +684,39 @@ git -C "D:\junqi_referee" commit -m "feat: 灰度化与 Sobel 梯度方向（定
 
 ### Task 4: 方向分桶 + 投影直方图取峰 → 直线段
 
-把梯度场变成一组直线。每条线用 **Hesse 法式** `(angleDeg, rho)` 表示：
-`rho = x·cosθ + y·sinθ`，θ 取 `[0,180)`。同一方向上的两条平行线就是两个不同的 rho。
+把梯度场变成一组直线。每条线用 **Hesse 法式** `(normalDeg, rho)` 表示：
+
+```
+{ (x,y) : x·cos(normalDeg) + y·sin(normalDeg) = rho }
+```
+
+**`normalDeg` 是法线方向，不是线段自身方向。** 同一方向上（法线角相同）的两条平行线，
+就是两个不同的 `rho`。
 
 **Files:**
 - Modify: `lib/services/line_detector.dart`
 - Test: `test/line_detector_peaks_test.dart`（新建）
 
 **Interfaces:**
-- Consumes: `Gradients`（Task 3）
+- Consumes: `Gradients`（Task 3；注意 `Gradients.lineAngleDeg` 是**线段自身方向**）
 - Produces:
-  - `class LineSegment { final double angleDeg; final double rho; final int support; const LineSegment(...); }`
+  - `class LineSegment { final double normalDeg; final double rho; final int support; const LineSegment(...); }`
   - `List<LineSegment> detectLines(Gradients g, int w, int h, {int orientBins = 36, double magThreshold = 64, int rhoBinPx = 3, int minSupport = 24})`
+
+> **为什么字段叫 `normalDeg` 而不是 `angleDeg`（这是个必须讲清的坑）**：
+> Hesse 法式 `x·cosφ + y·sinφ = ρ` 里的 φ 是**法线**方向。而 `Gradients.lineAngleDeg`
+> 给的是**线段自身**方向（= 梯度方向 + 90°）。若直接拿线段方向去算 `rho`，
+> 竖直线段（`lineAngleDeg≈90°`）会得到 `rho ≈ y`——整条边沿**自身**方向摊开，
+> 每个 rho 桶都凑不满 `minSupport`，**线永远检不出来**。
+> 正确做法：法线角 = 线段方向 + 90°，即 `normalDeg = (lineAngleDeg + 90) % 180`，
+> 再用标准 `rho = x·cos(normalDeg) + y·sin(normalDeg)`。
+> 这样下游 `_intersect`（Task 5）也能直接用教科书公式，不必再换算。
+>
+> **还有一个更隐蔽的坑：投影角与存储角必须是同一个值。**
+> `φ` 与 `φ+180` 是**同一条线**，但 `ρ` 差一个负号（`cos(φ+π) = -cos φ`）。
+> 若投影时用未取模的 `φ=182.5°`（得 `ρ≈-x`），而存储的 `normalDeg` 取模成 `2.5°`，
+> 则 `(normalDeg=2.5°, rho=-22.9)` 这一对自相矛盾——法式要求 `rho≈+22.9`。
+> **所以 `cos`/`sin` 与 `normalDeg` 必须都基于同一个（已取模到 `[0,180)` 的）角。**
 
 > **参数为何是这三个值（不是拍脑袋）**：
 > 角度粒度 5°（`orientBins=36`）——若用 10°，一条 40px 长的边在 rho 上会摊开
@@ -615,7 +733,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:junqi_referee/services/line_detector.dart';
 
-/// 构造一张只有一条竖直白线的图，验证能取到一条 angle≈90 的线。
+/// 构造一张只有一条竖直白线的图。
 Gradients verticalBar(int w, int h, int barX) {
   final gray = Float32List(w * h);
   for (var y = 0; y < h; y++) {
@@ -626,19 +744,32 @@ Gradients verticalBar(int w, int h, int barX) {
   return sobelGradients(gray, w, h);
 }
 
+/// 法线角是否落在以 0 度（等价 180 度）为中心的 ±tol 内。
+bool isVerticalFamily(double normalDeg, double tol) =>
+    normalDeg < tol || normalDeg > 180 - tol;
+
 void main() {
   group('detectLines', () {
-    test('一条竖直条 -> 至少一条 angle≈90 的线', () {
+    test('一条竖直条 -> 检出法线角≈0（或≈180）的线，且 rho 反映该条的 x 位置', () {
       final g = verticalBar(40, 40, 20);
       final lines = detectLines(g, 40, 40);
-      expect(lines, isNotEmpty);
-      final v = lines.where((l) => (l.angleDeg - 90).abs() < 12);
-      expect(v, isNotEmpty, reason: '应检出竖直方向的线');
-      // rho 应靠近 x=20（rho = x·cos90 + y·sin90 = y，但竖直线的法线是 x 方向，
-      // 故 rho 体现的是 x 位置）
+      expect(lines, isNotEmpty, reason: '应检出线');
+
+      final v = lines.where((l) => isVerticalFamily(l.normalDeg, 12)).toList();
+      expect(v, isNotEmpty,
+          reason: '竖直线段的法线是水平方向（normalDeg≈0），'
+              '实际 ${lines.map((e) => e.normalDeg.toStringAsFixed(1)).toList()}');
+
+      // 竖直线段的法线沿 x 轴，故 rho 直接体现 x 位置（条在 x=20/21，边缘约 20 与 22）
+      final rhoMin = v.map((e) => e.rho).reduce((a, b) => a < b ? a : b);
+      final rhoMax = v.map((e) => e.rho).reduce((a, b) => a > b ? a : b);
+      expect(rhoMin, greaterThan(14),
+          reason: 'rho 应落在条的 x 附近而不是 y 附近，实际 [$rhoMin,$rhoMax]');
+      expect(rhoMax, lessThan(30),
+          reason: 'rho 应落在条的 x 附近而不是 y 附近，实际 [$rhoMin,$rhoMax]');
     });
 
-    test('平行双线 -> 同一方向上有两个不同的 rho 峰', () {
+    test('平行双线 -> 同一法线角族上有两个不同的 rho 峰', () {
       final gray = Float32List(60 * 60);
       for (var y = 0; y < 60; y++) {
         for (var x = 0; x < 60; x++) {
@@ -648,10 +779,13 @@ void main() {
       }
       final g = sobelGradients(gray, 60, 60);
       final lines = detectLines(g, 60, 60);
-      final v = lines.where((l) => (l.angleDeg - 90).abs() < 12).toList()
+      final v = lines.where((l) => isVerticalFamily(l.normalDeg, 12)).toList()
         ..sort((a, b) => a.rho.compareTo(b.rho));
       expect(v.length, greaterThanOrEqualTo(2),
           reason: '两条竖线应产生至少两个 rho 峰，实际 ${v.map((e) => e.rho).toList()}');
+      // 两组 rho 应分别靠近两条竖线的 x（约 10~12 与 40~42）
+      expect(v.last.rho - v.first.rho, greaterThan(15),
+          reason: '两个峰应明显分离，实际 ${v.map((e) => e.rho).toList()}');
     });
 
     test('全黑图 -> 无线', () {
@@ -662,8 +796,12 @@ void main() {
     test('support 随线长增长（长线 support 更大）', () {
       final short = detectLines(verticalBar(40, 40, 20), 40, 40);
       final long = detectLines(verticalBar(40, 120, 20), 40, 120);
-      final sMax = short.isEmpty ? 0 : short.map((e) => e.support).reduce((a, b) => a > b ? a : b);
-      final lMax = long.isEmpty ? 0 : long.map((e) => e.support).reduce((a, b) => a > b ? a : b);
+      final sMax = short.isEmpty
+          ? 0
+          : short.map((e) => e.support).reduce((a, b) => a > b ? a : b);
+      final lMax = long.isEmpty
+          ? 0
+          : long.map((e) => e.support).reduce((a, b) => a > b ? a : b);
       expect(lMax, greaterThan(sMax));
     });
   });
@@ -684,29 +822,38 @@ flutter test test/line_detector_peaks_test.dart
 在 `lib/services/line_detector.dart` 追加：
 
 ```dart
-/// 一条直线（Hesse 法式）：`rho = x·cos(angleDeg) + y·sin(angleDeg)`。
+/// 一条直线（Hesse 法式）：`x·cos(normalDeg) + y·sin(normalDeg) = rho`。
 ///
-/// 之所以用法式而非"两点式"：**平行性**在这里是"角度相同、rho 不同"，
+/// `normalDeg` 是**法线**方向（`[0,180)`），不是线段自身方向。
+/// 之所以存法线角：法式里 φ 就是法线角，存它下游才能直接用标准公式
+/// （求交、求两线夹角），不必到处做 +90° 换算。
+///
+/// 之所以用法式而非"两点式"：**平行性**在这里是"法线角相同、rho 不同"，
 /// 判断与分组都极简，正好对应"两条平行线"这个判据。
 class LineSegment {
-  final double angleDeg;
+  final double normalDeg;
   final double rho;
   final int support;
-  const LineSegment({required this.angleDeg, required this.rho, required this.support});
+  const LineSegment({required this.normalDeg, required this.rho, required this.support});
 
   @override
   String toString() =>
-      'Line(θ=${angleDeg.toStringAsFixed(0)}°, ρ=${rho.toStringAsFixed(0)}, n=$support)';
+      'Line(法线=${normalDeg.toStringAsFixed(0)}°, ρ=${rho.toStringAsFixed(0)}, n=$support)';
 }
 
 /// 从梯度场提取直线段。
 ///
-/// 算法：把梯度像素按**线段方向**分到 [orientBins] 个角度桶；
-/// 每个桶内以法线方向做 rho 投影直方图（桶宽 [rhoBinPx]）；
-/// 直方图中高于 [minSupport] 的局部极大值即一条线。
+/// 算法：
+/// 1. 把梯度像素按**线段自身方向**（`g.lineAngleDeg`）分到 [orientBins] 个角度桶
+/// 2. 每个桶取其**法线**方向 `φ = 桶中心线角 + 90°`，沿法线做 rho 投影直方图
+///    （桶宽 [rhoBinPx]），`rho = x·cos φ + y·sin φ`
+/// 3. 直方图中高于 [minSupport] 的局部极大值即一条线
 ///
-/// 说明：这是"按方向分桶的 Hough"，比通用 Hough 简单得多，且天然给出
-/// 平行线分组（同桶 = 同方向）。
+/// 关键：**投影必须沿法线，不是沿线段自身方向**。若用线段方向，
+/// 竖直线段会得到 `rho ≈ y`，整条边沿自身摊开，永远凑不满 [minSupport]。
+///
+/// 这是"按方向分桶的 Hough"，比通用 Hough 简单得多，且天然给出平行线分组
+/// （同桶 = 同法线角 = 平行）。
 List<LineSegment> detectLines(
   Gradients g,
   int w,
@@ -717,27 +864,36 @@ List<LineSegment> detectLines(
   int minSupport = 24,
 }) {
   final binDeg = 180.0 / orientBins;
-  // 每桶：rho -> 计数。rho 范围 [-(w+h), w+h]
+  // rho 范围 [-(w+h), w+h]
   final rhoOffset = w + h;
   final rhoBins = 2 * (w + h) ~/ rhoBinPx + 2;
   final hist = List<Int32List>.generate(
       orientBins, (_) => Int32List(rhoBins), growable: false);
 
-  final cosT = List<double>.generate(orientBins, (b) {
-    final t = (b + 0.5) * binDeg * math.pi / 180.0;
-    return math.cos(t);
+  // 每个桶的**法线角**：桶中心线角 + 90°，再取模到 [0,180)。
+  //
+  // 取模不可省：若保留 φ=182.5° 而只把存储的 normalDeg 取模成 2.5°，
+  // 则 rho 由 cos(182.5)=-cos(2.5) 算出（≈ -x），与 normalDeg=2.5° 不自洽
+  // （法式要求 rho≈+x）。**投影角与存储角必须是同一个值。**
+  final normalDegOfBin = List<double>.generate(
+      orientBins, (b) => ((b + 0.5) * binDeg + 90.0) % 180.0);
+  final cosN = List<double>.generate(orientBins, (b) {
+    final phi = normalDegOfBin[b] * math.pi / 180.0;
+    return math.cos(phi);
   });
-  final sinT = List<double>.generate(orientBins, (b) {
-    final t = (b + 0.5) * binDeg * math.pi / 180.0;
-    return math.sin(t);
+  final sinN = List<double>.generate(orientBins, (b) {
+    final phi = normalDegOfBin[b] * math.pi / 180.0;
+    return math.sin(phi);
   });
 
   for (var y = 0; y < h; y++) {
     for (var x = 0; x < w; x++) {
       final i = y * w + x;
       if (g.mag[i] < magThreshold) continue;
+      // 按线段自身方向分桶
       final b = (g.lineAngleDeg[i] / binDeg).floor().clamp(0, orientBins - 1);
-      final rho = x * cosT[b] + y * sinT[b];
+      // 但沿**法线**投影
+      final rho = x * cosN[b] + y * sinN[b];
       final ri = (rho + rhoOffset) ~/ rhoBinPx;
       if (ri < 0 || ri >= rhoBins) continue;
       hist[b][ri] += 1;
@@ -747,10 +903,12 @@ List<LineSegment> detectLines(
   final out = <LineSegment>[];
   for (var b = 0; b < orientBins; b++) {
     final hb = hist[b];
+    // 与投影用的法线角**同一个值**（已取模在 [0,180)）
+    final normalDeg = normalDegOfBin[b];
     for (var r = 1; r < hb.length - 1; r++) {
       final c = hb[r];
       if (c < minSupport) continue;
-      // 局部极大（允许平台：只在严格大于右邻居时取，避免同峰多点）
+      // 局部极大（允许左平台：只在严格大于右邻居时取，避免同峰多点）
       if (c >= hb[r - 1] && c > hb[r + 1]) {
         // 抛物线插值求亚像素峰位
         final y0 = hb[r - 1].toDouble();
@@ -760,7 +918,7 @@ List<LineSegment> detectLines(
         final delta = denom.abs() < 1e-9 ? 0.0 : 0.5 * (y0 - y2) / denom;
         final rho = (r + delta) * rhoBinPx - rhoOffset;
         out.add(LineSegment(
-          angleDeg: (b + 0.5) * binDeg,
+          normalDeg: normalDeg,
           rho: rho,
           support: c,
         ));
@@ -814,7 +972,7 @@ git -C "D:\junqi_referee" commit -m "feat: 方向分桶+投影取峰提取直线
   - `List<RectCandidate> candidateRects(List<LineSegment> lines, {double angleTolDeg = 12, double minSidePx = 40, double maxSidePx = 1e9})` —— 只用几何，构造矩形角点
   - `List<LineSegment> selectLinesForRects(List<LineSegment> lines, {int maxLines = 40})` —— 按 support 限制线数，控制 `candidateRects` 的 O(n⁴) 代价（非排除法）
   - `RectCandidate` 含 `List<(double,double)> corners()`、`double get area`、`RectCandidate copyWith({double? score, double? edgeSupport})`
-  - `double edgeSupport(RectCandidate r, Gradients g, int w, int h, {double magThreshold = 48, double angleTolDeg = 20})` —— 四边落在强边缘且方向一致的采样比例
+  - `double edgeSupport(RectCandidate r, Gradients g, int w, int h, {double magThreshold = 48, double angleTolDeg = 20, int searchRadius = 3})` —— 四边落在强边缘且方向一致的采样比例（**在采样点 ±searchRadius 邻域内搜索**，以容忍上游量化误差；见实现处说明）
   - `RectCandidate scoreRect(RectCandidate r, Gradients g, int w, int h)` —— 返回带 `score` 的副本（`score = edgeSupport`）
 
 - [ ] **Step 1: 写失败测试**
@@ -874,15 +1032,15 @@ void main() {
   group('selectLinesForRects', () {
     test('线数不超上限时原样返回', () {
       final ls = [
-        const LineSegment(angleDeg: 0, rho: 0, support: 5),
-        const LineSegment(angleDeg: 90, rho: 0, support: 5),
+        const LineSegment(normalDeg: 0, rho: 0, support: 5),
+        const LineSegment(normalDeg: 90, rho: 0, support: 5),
       ];
       expect(selectLinesForRects(ls, maxLines: 10).length, 2);
     });
 
     test('超上限时保留 support 最高的那批', () {
       final ls = List<LineSegment>.generate(
-          10, (i) => LineSegment(angleDeg: 0, rho: i.toDouble(), support: i));
+          10, (i) => LineSegment(normalDeg: 0, rho: i.toDouble(), support: i));
       final picked = selectLinesForRects(ls, maxLines: 3);
       expect(picked.length, 3);
       expect(picked.map((e) => e.support).toList()..sort(), [7, 8, 9]);
@@ -931,9 +1089,16 @@ import 'line_detector.dart';
 ///
 /// 表示成"中心 + 两条边长 + 朝向"，而不是四个角点——因为构造它的两条
 /// 平行线本身就是轴，边长/朝向更贴近来源，打分时也更好算。
+///
+/// **朝向与边长的关系（易错点）**：
+/// 设 a 组是两条平行线（法线角 `n`，rho 分别为 ρ₁、ρ₂），b 组与其垂直。
+/// 则 `sideA = |ρ₁ - ρ₂|` —— 这是**沿法线方向**量出来的距离，
+/// 所以 `sideA` 的延展方向 = 法线方向 `n`。
+/// 本类的 `angleDeg` 因此**等于 a 组的法线角**（= `LineSegment.normalDeg`），
+/// 表示 `sideA` 沿哪个方向延展；`sideB` 沿其法向（即 a 组线段自身的方向）。
 class RectCandidate {
   final double cx, cy;
-  final double sideA, sideB; // 分别沿 angleDeg 方向与其法向
+  final double sideA, sideB; // sideA 沿 angleDeg；sideB 沿 angleDeg 的法向
   final double angleDeg;
   final double score;
   final double edgeSupport;
@@ -1001,16 +1166,16 @@ List<RectCandidate> candidateRects(
   for (var i = 0; i < lines.length; i++) {
     for (var j = i + 1; j < lines.length; j++) {
       final a1 = lines[i], a2 = lines[j];
-      if (_angDiff(a1.angleDeg, a2.angleDeg) > angleTolDeg) continue; // 需平行
+      if (_angDiff(a1.normalDeg, a2.normalDeg) > angleTolDeg) continue; // 需平行
       final sideA = (a1.rho - a2.rho).abs();
       if (sideA < minSidePx || sideA > maxSidePx) continue;
 
       for (var k = 0; k < lines.length; k++) {
         for (var l = k + 1; l < lines.length; l++) {
           final b1 = lines[k], b2 = lines[l];
-          if (_angDiff(b1.angleDeg, b2.angleDeg) > angleTolDeg) continue;
+          if (_angDiff(b1.normalDeg, b2.normalDeg) > angleTolDeg) continue;
           // b 组须与 a 组垂直
-          if ((_angDiff(b1.angleDeg, a1.angleDeg) - 90).abs() > angleTolDeg) {
+          if ((_angDiff(b1.normalDeg, a1.normalDeg) - 90).abs() > angleTolDeg) {
             continue;
           }
           final sideB = (b1.rho - b2.rho).abs();
@@ -1023,7 +1188,7 @@ List<RectCandidate> candidateRects(
             cy: c.$2,
             sideA: sideA,
             sideB: sideB,
-            angleDeg: a1.angleDeg,
+            angleDeg: a1.normalDeg,
             score: 0,
             edgeSupport: 0,
           ));
@@ -1069,10 +1234,10 @@ List<LineSegment> selectLinesForRects(List<LineSegment> lines, {int maxLines = 4
   return (sx / n, sy / n);
 }
 
-/// 两条法式直线的交点：`x·cosθ + y·sinθ = ρ`。
+/// 两条法式直线的交点：`x·cos(normalDeg) + y·sin(normalDeg) = rho`。
 (double, double)? _intersect(LineSegment l1, LineSegment l2) {
-  final t1 = l1.angleDeg * math.pi / 180.0;
-  final t2 = l2.angleDeg * math.pi / 180.0;
+  final t1 = l1.normalDeg * math.pi / 180.0;
+  final t2 = l2.normalDeg * math.pi / 180.0;
   final det = math.cos(t1) * math.sin(t2) - math.sin(t1) * math.cos(t2);
   if (det.abs() < 1e-6) return null; // 平行
   final x = (l1.rho * math.sin(t2) - l2.rho * math.sin(t1)) / det;
@@ -1082,9 +1247,17 @@ List<LineSegment> selectLinesForRects(List<LineSegment> lines, {int maxLines = 4
 
 /// 四条边落在**强边缘且方向一致**的采样比例 —— 即用户说的"强边界"。
 ///
-/// 沿每条边等距采样，在每个采样点取最近的梯度像素，若
-/// `mag >= magThreshold` 且该像素的线段方向与这条边的方向差在
-/// [angleTolDeg] 内，记为命中。返回四边命中的总比例。
+/// 沿每条边等距采样；在每个采样点的 **±[searchRadius] 邻域**内取最强梯度像素，
+/// 若其 `mag >= magThreshold` 且线段方向与这条边的方向差在 [angleTolDeg] 内，记为命中。
+/// 返回四边命中的总比例。
+///
+/// **为什么必须做邻域搜索（不是可选优化）**：
+/// 上游直线检测有量化误差——法线角桶宽 5°（±2.5°）、rho 桶 3px。
+/// 对一条长 L 的边，法线角误差会让检出的线相对真实边缘偏移最多
+/// `L·sin(2.5°) ≈ L/23`（L=60 时约 2.6px）。若采样点只按 `round()` 取单像素，
+/// 大量采样点会落进棋子**面内**（此处无梯度）而不是落在 1~3px 宽的真实边缘上，
+/// 导致真方块的支持率被严重低估（实测仅 0.275）。
+/// 邻域搜索正是"这条边附近有没有强边缘"的忠实实现。
 double edgeSupport(
   RectCandidate r,
   Gradients g,
@@ -1092,6 +1265,7 @@ double edgeSupport(
   int h, {
   double magThreshold = 48,
   double angleTolDeg = 20,
+  int searchRadius = 3,
 }) {
   final cs = r.corners();
   var hit = 0, total = 0;
@@ -1107,12 +1281,24 @@ double edgeSupport(
     if (edgeAng < 0) edgeAng += 180.0;
     for (var s = 0; s < steps; s++) {
       final t = s / (steps - 1);
-      final x = (p0.$1 + dx * t).round().clamp(0, w - 1);
-      final y = (p0.$2 + dy * t).round().clamp(0, h - 1);
-      final i = y * w + x;
+      final x0 = (p0.$1 + dx * t).round();
+      final y0 = (p0.$2 + dy * t).round();
       total++;
-      if (g.mag[i] < magThreshold) continue;
-      if (_angDiff(g.lineAngleDeg[i], edgeAng) <= angleTolDeg) hit++;
+      // 在 ±searchRadius 邻域内找最强且方向一致者
+      var ok = false;
+      for (var oy = -searchRadius; oy <= searchRadius && !ok; oy++) {
+        for (var ox = -searchRadius; ox <= searchRadius; ox++) {
+          final x = x0 + ox, y = y0 + oy;
+          if (x < 0 || y < 0 || x >= w || y >= h) continue;
+          final i = y * w + x;
+          if (g.mag[i] < magThreshold) continue;
+          if (_angDiff(g.lineAngleDeg[i], edgeAng) <= angleTolDeg) {
+            ok = true;
+            break;
+          }
+        }
+      }
+      if (ok) hit++;
     }
   }
   return total == 0 ? 0 : hit / total;
@@ -1384,9 +1570,18 @@ void main() {
       expect(PieceLocator.hasValidRank('口'), isFalse);
     });
 
-    test('二义单字 -> 无效（不猜）', () {
+    test('解析不出的单字 -> 无效', () {
       expect(PieceLocator.hasValidRank('长'), isFalse);
-      expect(PieceLocator.hasValidRank('军'), isFalse);
+    });
+
+    test('与生产同口径：单字关键词按既有映射解析（军 -> 军长）', () {
+      // 依据 Global Constraint「与生产同口径」：本函数直接用 RankMapping.fromText，
+      // 而它把单字关键词 '军' 映射为 Rank.general（军长）、'司'/'令' 映射为司令、'排' 映射为排长等。
+      // 这是生产既有的「从含噪文本里救回军衔」机制（见 rank_mapping.dart 的 keywordToRank），
+      // 本函数**不额外加严**——定位器的职责是"找到棋子"，过严的军衔解析会降低召回。
+      expect(PieceLocator.hasValidRank('军'), isTrue);
+      expect(PieceLocator.hasValidRank('司'), isTrue);
+      expect(PieceLocator.hasValidRank('排'), isTrue);
     });
   });
 }
@@ -1578,7 +1773,7 @@ RectCandidate _rectScaled(RectCandidate r, double k) => RectCandidate(
 > **注意**：原实现里那个 `framePathFor` 是错的（把工作分辨率的框喂给原图会错位），
 > 已删除。现在统一为——**检测在工作分辨率，坐标换算回原图，OCR 与颜色分析都在原图坐标系**。
 
-- [ ] **Step 4: 写设备端探针（决定上面的做法）**
+- [ ] **Step 4: 写设备端探针**
 
 创建 `integration_test/experiments/probe_locator_test.dart`：
 
@@ -1643,7 +1838,18 @@ powershell -ExecutionPolicy Bypass -File tools\replay_run.ps1 -Label loc -Test i
 > 说明定位器还不可用，**回到 Task 4/5 调参**，不要继续 Task 8。
 > 这是本计划的第一个硬门槛。
 
-- [ ] **Step 6: 提交**
+- [ ] **Step 6: 回归全量测试与静态检查**
+
+```bash
+cd /d D:\junqi_referee
+flutter test
+flutter analyze lib integration_test
+```
+
+预期：`flutter test` 全 PASS（基线 **126**，本任务加 **5** 个 `hasValidRank` 测试后应为 **131**）；
+`flutter analyze` 无 error。
+
+- [ ] **Step 7: 提交**
 
 ```bash
 git -C "D:\junqi_referee" add lib/services/piece_locator.dart test/piece_locator_ocr_test.dart integration_test/experiments/probe_locator_test.dart
