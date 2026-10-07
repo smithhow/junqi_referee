@@ -2053,6 +2053,116 @@ git -C "D:\junqi_referee" commit -m "feat: 定位器 A/B 回放台架"
 
 ---
 
+### Task 8b: 真·替代 A/B 台架（消除 processPhoto 二次取块）+ 重新判定硬门槛
+
+> **背景（为什么必须做，2026-10-07 新增）**：Task 8 的 A/B 把定位器产出的两块当作 OCR 结果
+> 喂进 `processPhoto`，但 `processPhoto` 内部**还会自己取块**：
+> - 整图 `PieceDetector.detectPieceRegions`（`ocr_processor.dart:349-357`）→ 颜色块映射路径
+>   （`:510-528`，**每个区域产一颗**），其 rank 与已喂入的两块无关；
+> - WideBlock 分支（`:879-957`，**一个框拆成两颗**）——定位框是"可旋转矩形"的**轴对齐外接框**，
+>   旋转 45° 时宽度膨胀约 1.41 倍，容易被误判成"覆盖两子"。
+>
+> 两者叠加 → 外部喂 2 块、输出 3~10 颗（过检 35），并污染颜色统计。**Task 8 的数字因此没有解释力。**
+> 用户已批复集成方式 = **"替代"**（定位器替换整图 OCR 取块）。本任务把台架改为"真替代"后重判门槛。
+
+**Files:**
+- Modify: `lib/services/ocr_processor.dart`
+- Modify: `integration_test/experiments/replay_locator_test.dart`
+
+**Interfaces:**
+- Produces: `OcrProcessor.debugUsePieceLocator`（`static bool`，默认 `false`）
+
+- [ ] **Step 1: 声明开关**
+
+在 `lib/services/ocr_processor.dart` 的 `OcrProcessor` 类内声明：
+
+```dart
+  /// 用结构化定位器（直线→矩形）替换"整图 OCR → 分割"的取块步骤。
+  ///
+  /// 默认 false = 生产行为完全不变。**仅用于定位器 A/B 台架**
+  /// （integration_test/experiments/replay_locator_test.dart）。
+  /// 取值依据见 docs/superpowers/specs/2026-10-06-piece-recognition-diagnosis-and-direction.md §6.5。
+  /// **不得在没有新实测的情况下改动。**
+  static bool debugUsePieceLocator = false;
+```
+
+- [ ] **Step 2: 让 `processPhoto` 在定位器模式下只做"颜色 + 军衔"**
+
+加一个局部布尔：`final locatorMode = debugUsePieceLocator;`，然后：
+
+- **(a) 区域路径整段跳过**：把 `if (hasShortEdgeFeature || hasAdjacentBlocks) {`（约 `:348`）
+  改为 `if (!locatorMode && (hasShortEdgeFeature || hasAdjacentBlocks)) {`；
+  并在定位器模式下**显式** `_blockColorAnalysisByRank = null;`。
+  → `_pieceRegionsForPhoto` 保持 `[]`、`_blockColorAnalysisByRank` 保持 `null`，
+  于是 Path A（颜色块映射）与区域就近修正都不触发。
+- **(b) WideBlock 拆分跳过**：找到用 `isWideBlock` 进入"拆两颗"的分支（约 `:879`），
+  在定位器模式下**强制不拆分**，让该块落到单块 Normal 路径（`:958-1027`）——一块产一颗。
+- **(c) 颜色采样别用"旋转矩形的外接框"**（会把背景算进去）：台架会把定位矩形的 4 角点放进
+  `RecognizedText.cornerPoints`。先确认 `ColorDetector.analyzeColor` 是否用 `cornerPoints`
+  收缩采样区：
+  - 若用 → 无需额外处理（角点已传入）。
+  - 若不用 → 在定位器模式下改用一个**内切于该旋转矩形的轴对齐子区域**（例如以 4 角点的
+    轴对齐内切框）交给 `analyzeColor`，避免纳入背景。
+  在实现处注明你选了哪种、为什么。
+
+- [ ] **Step 3: 台架置开关 + 传角点**
+
+在 `replay_locator_test.dart`：循环前 `OcrProcessor.debugUsePieceLocator = true;`；
+构造块时补角点：
+
+```dart
+        final blocks = located.map((p) {
+          final cs = p.rect.corners();
+          return RecognizedText(
+            text: p.rawText,
+            boundingBox: _bbox(p.rect),
+            cornerPoints: cs.map((c) => ui.Offset(c.$1, c.$2)).toList(),
+            confidence: 1.0,
+          );
+        }).toList();
+```
+
+（`RecognizedText` 的命名参数见 `ocr_processor.dart:254-260`；`RectCandidate.corners()` 见
+`piece_locator.dart`。）
+
+- [ ] **Step 4: 回归**
+
+```bash
+cd /d D:\junqi_referee
+flutter test
+flutter analyze lib integration_test/experiments/replay_locator_test.dart
+```
+
+预期：`flutter test` **132/132 全绿**（默认关闭时行为不变）；无 error。
+
+- [ ] **Step 5: 跑 A/B 并统计**
+
+```bash
+cd /d D:\junqi_referee
+powershell -ExecutionPolicy Bypass -File tools\replay_run.ps1 -Label locator2b -Test integration_test/experiments/replay_locator_test.dart
+powershell -ExecutionPolicy Bypass -File tools\replay_verify.ps1 -Replay "C:\Users\Administrator\junqi_phone_pull_20260904\replay\replay_locator2b.txt" -Label locator2b -Truth "D:\junqi_referee\junqi_refereeimages\replay_truth_real.csv"
+```
+
+报告六项（PASS / 少子 / 过检 / 仅颜色错 / 军衔错 / 上限）+ `n` 分布。
+
+- [ ] **Step 6: 判定硬门槛**
+
+判据：**PASS ↑ 且 少子 ↓ 且 过检不显著上升**（对照单档基线 PASS 5 / 少子 32 / 过检 5）。
+- 通过 → 继续 Task 9。
+- 未通过 → 如实报告，**不上位**；若 `n≥3` 仍存在，说明还有别的叠加来源，需追查后再定。
+
+- [ ] **Step 7: 提交**
+
+```bash
+git -C "D:\junqi_referee" add lib/services/ocr_processor.dart integration_test/experiments/replay_locator_test.dart
+git -C "D:\junqi_referee" commit -m "feat: 真替代 A/B 台架（定位器模式禁二次取块）"
+```
+
+> **Global Constraints 提醒**：默认关闭时生产行为逐字节不变；不得用颜色/尺寸/军衔先验；
+> 提交信息用中文；不碰 glare 相关逻辑与无关乱码。
+
+---
+
 ### Task 9: 工作分辨率标定
 
 Task 7 里 `workingLongSide: 720` 是占位。依据 spec §4.3，分辨率对 ML Kit 是**非单调**的，
@@ -2224,26 +2334,18 @@ powershell -ExecutionPolicy Bypass -File tools\verify_locator_holdout.ps1 -Repla
 结论：<上位 / 不上位，及原因>
 ```
 
-- [ ] **Step 4: 若达标则声明开关并上位**
+- [ ] **Step 4: 若达标则上位**
 
-前提：Task 8 Step 3 与 Task 10 Step 2 的判据**都**通过。未达标则**本节整节跳过**
-（不要留下无人使用的开关）。
+前提：Task 8b Step 6 与 Task 10 Step 2 的判据**都**通过。未达标则**本节整节跳过**
+（开关保持 `false`，绝不上位）。
 
-先在 `lib/services/ocr_processor.dart` 的 `OcrProcessor` 类内**声明**开关
-（默认 `false` = 生产行为不变）：
+> **开关 `debugUsePieceLocator` 已在 Task 8b Step 1 声明**（默认 `false`），此处**不要重复声明**。
+> Task 8b 已把 `processPhoto` 在定位器模式下的行为改成"只做颜色 + 军衔、不再自己取块"。
 
-```dart
-  /// 用结构化定位器（直线→矩形）替换"整图 OCR → 分割"的取块步骤。
-  ///
-  /// 默认 false = 生产行为完全不变。取值依据见
-  /// docs/superpowers/specs/2026-10-06-piece-recognition-diagnosis-and-direction.md §6.5
-  /// （51 张实拍 A/B 实测）。**不得在没有新实测的情况下改动。**
-  static bool debugUsePieceLocator = false;
-```
-
-在该开关控制的分支里接入 `PieceLocator`：把 `processPhoto` 前的取块步骤
-（现在是 `ocrService.processImage` + `mergeSpatial`）改为定位器输出。
-**默认分支必须保持原路径原样**，开关打开时才走定位器。
+在**生产默认路径**（`referee_runner.dart` 调用 `processPhoto` 处，约 `:236`）接入定位器：
+当开关打开时，把 `processPhoto` 前的取块步骤（现在是 `ocrService.processImage` + `mergeSpatial`）
+改为 `PieceLocator` 的输出，并保持 `debugUsePieceLocator = true` 以让 `processPhoto` 走定位器模式。
+**默认分支必须保持原路径原样**，开关关闭时生产行为不变。
 
 然后在 A/B 判据通过的前提下，把默认值改为 `true`：
 
