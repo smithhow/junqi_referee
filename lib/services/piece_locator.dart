@@ -1,6 +1,12 @@
+import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui';
 
+import '../models/rank.dart';
+import '../utils/char_knowledge.dart';
+import '../utils/rank_mapping.dart';
 import 'line_detector.dart';
+import 'ocr_service.dart';
 
 /// 一个矩形候选。
 ///
@@ -303,3 +309,161 @@ List<RectCandidate> suppressOverlaps(
   }
   return best;
 }
+
+/// 一颗被定位并确认了军衔的棋子。
+class LocatedPiece {
+  final RectCandidate rect;
+  final String rawText;
+  final Rank rank;
+  const LocatedPiece({required this.rect, required this.rawText, required this.rank});
+}
+
+/// 工作分辨率长边（像素）。所有几何阈值相对它，故与棋子绝对尺寸无关。
+///
+/// **初值 640 是占位**，必须由 Task 9 用
+/// `integration_test/experiments/probe_locator_test.dart` 在 51 张实拍上
+/// 遍历多档实测后替换。**不得凭直觉改这个值。**
+const int kWorkingLongSide = 640;
+
+class PieceLocator {
+  PieceLocator({required OcrService ocr, required void Function(String) log})
+      : _ocr = ocr,
+        _log = log;
+
+  final OcrService _ocr;
+  final void Function(String) _log;
+
+  /// 军衔判定：与生产同口径，覆盖全部合法军衔，不做任何特殊化。
+  static bool hasValidRank(String raw) {
+    final cleaned = CharDeduction.filterToKnownChars(raw);
+    if (cleaned.isEmpty) return false;
+    return RankMapping.fromText(cleaned) != Rank.unknown;
+  }
+
+  /// 定位两颗棋子。
+  ///
+  /// **坐标空间（关键）**：线段/矩形检测在**缩放后**的工作分辨率下进行（快），
+  /// 但**返回值统一换算回原图像素坐标**。这样下游的 `processImageRegion`
+  /// 与 `processPhoto(imagePath: 原图)` 始终在同一个坐标系里，不会错位。
+  ///
+  /// [workingLongSide]：所有几何阈值都相对它，故与棋子绝对尺寸无关。
+  /// 传 `<= 0` 表示"用原图长边"（不缩放）。
+  Future<List<LocatedPiece>> locate(
+    String imagePath, {
+    int workingLongSide = kWorkingLongSide,
+  }) async {
+    final file = File(imagePath);
+    if (!await file.exists()) return [];
+    final bytes = await file.readAsBytes();
+    final codec = await instantiateImageCodec(bytes);
+    final frame0 = await codec.getNextFrame();
+    final origW = frame0.image.width, origH = frame0.image.height;
+    final origLong = origW > origH ? origW : origH;
+
+    // 工作分辨率
+    final target = workingLongSide <= 0 ? origLong : workingLongSide;
+    var w = origW, h = origH;
+    var frame = frame0;
+    if (origLong != target) {
+      final k = target / origLong;
+      w = (origW * k).round();
+      h = (origH * k).round();
+      frame = await (await instantiateImageCodec(bytes,
+              targetWidth: w, targetHeight: h))
+          .getNextFrame();
+    }
+    // 工作坐标 -> 原图坐标的倍率（用于把结果换算回去）
+    final back = origW / w;
+
+    final bd = await frame.image.toByteData(format: ImageByteFormat.rawRgba);
+    if (bd == null) return [];
+    final rgba = bd.buffer.asUint8List();
+
+    final gray = toGray(rgba, w, h);
+    final grad = sobelGradients(gray, w, h);
+
+    final lines = detectLines(grad, w, h);
+    _log('PieceLocator: ${lines.length} lines @${w}x$h');
+
+    // 限制线数，控制组矩形的 O(n⁴) 代价（不是排除法，只是限计算量）
+    final picked = selectLinesForRects(lines);
+
+    // 边长阈值相对工作分辨率：0.04 ~ 0.6 长边（覆盖大范围尺寸，不锁死）
+    final minSide = w * 0.04;
+    final maxSide = w * 0.60;
+
+    var rects = candidateRects(picked, minSidePx: minSide, maxSidePx: maxSide);
+    rects = rects.map((r) => scoreRect(r, grad, w, h)).toList();
+    // 去掉"强边界"不成立的（支持率阈值与分辨率无关，是比例）
+    rects = rects.where((r) => r.score >= 0.35).toList();
+    rects = suppressOverlaps(rects);
+    _log('PieceLocator: ${rects.length} rects after score+suppress');
+
+    // 按分数取前若干（限制 OCR 次数：每次 OCR 都要 IO + ML Kit）
+    rects.sort((a, b) => b.score.compareTo(a.score));
+    final top = rects.take(12).toList();
+
+    // OCR 确认：**在原图坐标下**裁剪 + 识别
+    final confirmed = <LocatedPiece>[];
+    for (final r in top) {
+      final box = _bboxScaled(r, back);
+      if (box.width < 8 || box.height < 8) continue;
+      // 外扩 12%（相对自身边长），把棋子完整边缘纳入
+      final pad = 0.12 * math.max(r.sideA, r.sideB) * back;
+      final scan = Rect.fromLTRB(
+        (box.left - pad).clamp(0, origW.toDouble()),
+        (box.top - pad).clamp(0, origH.toDouble()),
+        (box.right + pad).clamp(0, origW.toDouble()),
+        (box.bottom + pad).clamp(0, origH.toDouble()),
+      );
+      List<RecognizedText> out;
+      try {
+        out = await _ocr.processImageRegion(imagePath, scan);
+      } catch (_) {
+        continue;
+      }
+      for (final o in out) {
+        final cleaned = CharDeduction.filterToKnownChars(o.text);
+        if (cleaned.isEmpty) continue;
+        final rk = RankMapping.fromText(cleaned);
+        if (rk == Rank.unknown) continue;
+        // 返回的 rect 也换算回原图坐标，与原图同系
+        confirmed.add(LocatedPiece(
+            rect: _rectScaled(r, back), rawText: o.text, rank: rk));
+        break;
+      }
+    }
+    _log('PieceLocator: ${confirmed.length} confirmed pieces');
+
+    final cand = confirmed.map((e) => e.rect).toList();
+    final pair = bestPair(cand);
+    if (pair == null) return confirmed;
+    return confirmed
+        .where((e) => identical(e.rect, pair.$1) || identical(e.rect, pair.$2))
+        .toList();
+  }
+}
+
+/// 把候选的包围盒按 [k] 缩放到目标坐标空间。
+Rect _bboxScaled(RectCandidate r, double k) {
+  final cs = r.corners();
+  var x0 = cs[0].$1, x1 = cs[0].$1, y0 = cs[0].$2, y1 = cs[0].$2;
+  for (final c in cs) {
+    if (c.$1 < x0) x0 = c.$1;
+    if (c.$1 > x1) x1 = c.$1;
+    if (c.$2 < y0) y0 = c.$2;
+    if (c.$2 > y1) y1 = c.$2;
+  }
+  return Rect.fromLTRB(x0 * k, y0 * k, x1 * k, y1 * k);
+}
+
+/// 把候选（中心/边长/朝向）按 [k] 缩放到目标坐标空间。
+RectCandidate _rectScaled(RectCandidate r, double k) => RectCandidate(
+      cx: r.cx * k,
+      cy: r.cy * k,
+      sideA: r.sideA * k,
+      sideB: r.sideB * k,
+      angleDeg: r.angleDeg,
+      score: r.score,
+      edgeSupport: r.edgeSupport,
+    );
