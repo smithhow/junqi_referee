@@ -1533,7 +1533,7 @@ git -C "D:\junqi_referee" commit -m "feat: 候选去重与尺度无关的配对"
 - Consumes: `sobelGradients`、`detectLines`、`candidateRects`、`scoreRect`、`suppressOverlaps`、`bestPair`、`OcrService.processImageRegion`
 - Produces:
   - `class LocatedPiece { final RectCandidate rect; final String rawText; final Rank rank; }`
-  - `static bool hasValidRank(String raw)` —— 用 `CharDeduction.filterToKnownChars` + `RankMapping.fromText`，与生产同口径
+  - `static bool hasValidRank(String raw)` —— `CharDeduction.filterToKnownChars` + `CharDeduction.isValidTextForAnyRank` + `RankMapping.fromText`，与生产 `ocr_processor.dart:323-325` 的**三重门**逐一对齐
   - `Future<List<LocatedPiece>> locate(String imagePath, {required int workingLongSide})`
 
 - [ ] **Step 1: 写纯函数测试**
@@ -1572,6 +1572,14 @@ void main() {
 
     test('解析不出的单字 -> 无效', () {
       expect(PieceLocator.hasValidRank('长'), isFalse);
+    });
+
+    test('超长含噪文本 -> 无效（与生产的 isValidTextForAnyRank 门一致）', () {
+      // 生产 ocr_processor.dart:323-325 的军衔门含 isValidTextForAnyRank，
+      // 它拒掉长度 > 2 的文本。若少了这道门，'司令长' 会被 fromText 的
+      // 子串匹配救成 commander —— 本测试专门钉住这道门。
+      expect(PieceLocator.hasValidRank('司令长'), isFalse);
+      expect(PieceLocator.hasValidRank('排长长'), isFalse);
     });
 
     test('与生产同口径：单字关键词按既有映射解析（军 -> 军长）', () {
@@ -1634,10 +1642,16 @@ class PieceLocator {
   final OcrService _ocr;
   final void Function(String) _log;
 
-  /// 军衔判定：与生产同口径，覆盖全部合法军衔，不做任何特殊化。
+  /// 军衔判定：**与生产同口径**，覆盖全部合法军衔，不做任何特殊化。
+  ///
+  /// 生产 `ocr_processor.dart:323-325` 的军衔门是**三重**的：
+  ///   `filterToKnownChars` → `isValidTextForAnyRank` → `RankMapping.fromText`
+  /// 中间的 `isValidTextForAnyRank` 会拒掉长度 > 2 的文本（如 `司令长`），
+  /// 少了它就不是同口径。此处逐一对齐。
   static bool hasValidRank(String raw) {
     final cleaned = CharDeduction.filterToKnownChars(raw);
     if (cleaned.isEmpty) return false;
+    if (!CharDeduction.isValidTextForAnyRank(cleaned)) return false;
     return RankMapping.fromText(cleaned) != Rank.unknown;
   }
 
@@ -1724,10 +1738,10 @@ class PieceLocator {
         continue;
       }
       for (final o in out) {
-        final cleaned = CharDeduction.filterToKnownChars(o.text);
-        if (cleaned.isEmpty) continue;
-        final rk = RankMapping.fromText(cleaned);
-        if (rk == Rank.unknown) continue;
+        // 直接复用 hasValidRank，**不要**在此内联复制判定逻辑——
+        // 否则同一规则两处实现，将来必然漂移（reviewer 已在 Task 7 指出）。
+        if (!hasValidRank(o.text)) continue;
+        final rk = RankMapping.fromText(CharDeduction.filterToKnownChars(o.text));
         // 返回的 rect 也换算回原图坐标，与原图同系
         confirmed.add(LocatedPiece(
             rect: _rectScaled(r, back), rawText: o.text, rank: rk));
@@ -1846,7 +1860,7 @@ flutter test
 flutter analyze lib integration_test
 ```
 
-预期：`flutter test` 全 PASS（基线 **126**，本任务加 **5** 个 `hasValidRank` 测试后应为 **131**）；
+预期：`flutter test` 全 PASS（基线 **126**，本任务加 **6** 个 `hasValidRank` 测试后应为 **132**）；
 `flutter analyze` 无 error。
 
 - [ ] **Step 7: 提交**
