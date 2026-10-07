@@ -26,8 +26,13 @@ void main() {
     for (final f in files) {
       final name = f.uri.pathSegments.last;
       try {
-        // 三种做法都量：临时落盘(720) / 不缩放 / 坐标回放大
-        final loc = PieceLocator(ocr: ocr, log: (_) {});
+        final loc = PieceLocator(ocr: ocr, log: (m) {
+          // 只透传定位器发来的诊断行（Task 8 诊断）
+          if (m.startsWith('LOCDIAG|')) {
+            // ignore: avoid_print
+            print(m);
+          }
+        });
         final res = await loc.locate(f.path, workingLongSide: 720);
         final ranks = res.map((e) => e.rank.label).join(',');
         // ignore: avoid_print

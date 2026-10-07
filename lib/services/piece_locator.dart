@@ -283,29 +283,49 @@ List<RectCandidate> suppressOverlaps(
   List<RectCandidate> rs, {
   double maxAreaRatio = 2.0,
   double maxCenterDistFactor = 3.0,
+  // --- 临时诊断插桩（Task 8 诊断，验证后移除）：只累加计数，不改判定 ---
+  Map<String, int>? rejectStats,
 }) {
+  void bump(String k) {
+    if (rejectStats != null) rejectStats[k] = (rejectStats[k] ?? 0) + 1;
+  }
+
   (RectCandidate, RectCandidate)? best;
   var bestScore = -1.0;
   for (var i = 0; i < rs.length; i++) {
     for (var j = i + 1; j < rs.length; j++) {
+      bump('pairsTotal');
       final a = rs[i], b = rs[j];
       final areaA = a.area, areaB = b.area;
-      if (areaA <= 0 || areaB <= 0) continue;
+      if (areaA <= 0 || areaB <= 0) {
+        bump('area0');
+        continue;
+      }
       final ratio = math.max(areaA, areaB) / math.min(areaA, areaB);
-      if (ratio > maxAreaRatio) continue;
+      if (ratio > maxAreaRatio) {
+        bump('areaRatio');
+        continue;
+      }
 
       final dist = math.sqrt(math.pow(a.cx - b.cx, 2) + math.pow(a.cy - b.cy, 2));
       final diagA = math.sqrt(a.sideA * a.sideA + a.sideB * a.sideB);
       final diagB = math.sqrt(b.sideA * b.sideA + b.sideB * b.sideB);
-      if (dist > maxCenterDistFactor * math.max(diagA, diagB)) continue;
+      if (dist > maxCenterDistFactor * math.max(diagA, diagB)) {
+        bump('centerDist');
+        continue;
+      }
 
-      if (_rectIou(a, b) > 0.2) continue; // 重叠的不算两颗
+      if (_rectIou(a, b) > 0.2) {
+        bump('iou');
+        continue; // 重叠的不算两颗
+      }
 
       final s = a.score + b.score;
       if (s > bestScore) {
         bestScore = s;
         best = (a, b);
       }
+      bump('accepted');
     }
   }
   return best;
@@ -415,11 +435,20 @@ class PieceLocator {
     final minSide = w * 0.04;
     final maxSide = w * 0.60;
 
-    var rects = candidateRects(picked, minSidePx: minSide, maxSidePx: maxSide);
-    rects = rects.map((r) => scoreRect(r, grad, w, h)).toList();
+    final allRects = candidateRects(picked, minSidePx: minSide, maxSidePx: maxSide);
+    // --- 临时诊断插桩（Task 8 诊断，验证后移除）---
+    final nCand = allRects.length;
+    // --- 诊断插桩结束 ---
+    var rects = allRects.map((r) => scoreRect(r, grad, w, h)).toList();
     // 去掉"强边界"不成立的（支持率阈值与分辨率无关，是比例）
     rects = rects.where((r) => r.score >= 0.35).toList();
+    // --- 临时诊断插桩（Task 8 诊断，验证后移除）---
+    final nScore = rects.length;
+    // --- 诊断插桩结束 ---
     rects = suppressOverlaps(rects);
+    // --- 临时诊断插桩（Task 8 诊断，验证后移除）---
+    final nSuppress = rects.length;
+    // --- 诊断插桩结束 ---
     _log('PieceLocator: ${rects.length} rects after score+suppress');
 
     // 按分数取前若干（限制 OCR 次数：每次 OCR 都要 IO + ML Kit）
@@ -458,7 +487,26 @@ class PieceLocator {
     _log('PieceLocator: ${confirmed.length} confirmed pieces');
 
     final cand = confirmed.map((e) => e.rect).toList();
-    final pair = bestPair(cand);
+    // --- 临时诊断插桩（Task 8 诊断，验证后移除）---
+    final rejectStats = <String, int>{};
+    final pair = bestPair(cand, rejectStats: rejectStats);
+    final logName = file.uri.pathSegments.last;
+    _log('LOCDIAG|$logName'
+        '|lines=${lines.length}'
+        '|picked=${picked.length}'
+        '|cand=$nCand'
+        '|score=$nScore'
+        '|suppress=$nSuppress'
+        '|top=${top.length}'
+        '|confirmed=${confirmed.length}'
+        '|pair=${pair == null ? "N" : "Y"}'
+        '|pairsTotal=${rejectStats['pairsTotal'] ?? 0}'
+        '|area0=${rejectStats['area0'] ?? 0}'
+        '|areaRatio=${rejectStats['areaRatio'] ?? 0}'
+        '|centerDist=${rejectStats['centerDist'] ?? 0}'
+        '|iou=${rejectStats['iou'] ?? 0}'
+        '|accepted=${rejectStats['accepted'] ?? 0}');
+    // --- 诊断插桩结束 ---
     if (pair == null) return confirmed;
     return confirmed
         .where((e) => identical(e.rect, pair.$1) || identical(e.rect, pair.$2))
