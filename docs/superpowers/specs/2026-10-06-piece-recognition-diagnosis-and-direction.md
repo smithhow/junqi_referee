@@ -256,7 +256,13 @@
 ### 6.5 定位器实测结论（2026-10-07）
 
 表架：Task 8b"真替代"集成（开关 `OcrProcessor.debugUsePieceLocator`，定位器替换整图 OCR 取块，
-processPhoto 在定位器模式下只做颜色+军衔）。工作分辨率经 Task 9 实测标定为 480。
+processPhoto 在定位器模式下只做颜色+军衔）。
+
+**分辨率归属（勘误）**：下表 `locator2b` 数字由 A/B 台架
+`integration_test/experiments/replay_locator_test.dart:43` 生成，该台架**硬编码
+`workingLongSide: 720`**。Task 9 单独标定的 480 是**生产常量**
+`kWorkingLongSide`（`lib/services/piece_locator.dart:377`），**并未用于本 A/B 表**。
+因 Task 10 未上位（Step 4 跳过），此分辨率口径不影响本节结论。
 
 | 指标 | 单档基线 | 定位器（locator2b） |
 |---|---|---|
