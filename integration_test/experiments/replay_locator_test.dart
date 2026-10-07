@@ -31,6 +31,8 @@ void main() {
     final proc = OcrProcessor(colorDetector: color, ocrService: ocr, log: (_) {});
     final locator = PieceLocator(ocr: ocr, log: (_) {});
 
+    OcrProcessor.debugUsePieceLocator = true;
+
     for (final f in files) {
       final name = f.uri.pathSegments.last;
       try {
@@ -41,14 +43,17 @@ void main() {
         final located = await locator.locate(f.path, workingLongSide: 720);
 
         // 把定位出的两颗交给现有的"颜色 + 裁决"逻辑：
-        // 用定位框作为 OCR 结果喂进 processPhoto，可复用既有颜色分析。
-        final blocks = located
-            .map((p) => RecognizedText(
-                  text: p.rawText,
-                  boundingBox: _bbox(p.rect),
-                  confidence: 1.0,
-                ))
-            .toList();
+        // 用定位框作为 OCR 结果喂进 processPhoto（debugUsePieceLocator=true
+        // 时 processPhoto 只做颜色 + 军衔，不再自行取块/拆分）。
+        final blocks = located.map((p) {
+          final cs = p.rect.corners();
+          return RecognizedText(
+            text: p.rawText,
+            boundingBox: _bbox(p.rect),
+            cornerPoints: cs.map((c) => ui.Offset(c.$1, c.$2)).toList(),
+            confidence: 1.0,
+          );
+        }).toList();
 
         final res = await proc.processPhoto(
           imagePath: f.path,

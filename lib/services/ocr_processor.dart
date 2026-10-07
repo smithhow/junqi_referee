@@ -37,6 +37,14 @@ class PhotoProcessingResult {
 ///
 /// 不涉及 UI 状态管理，纯数据处理。
 class OcrProcessor {
+  /// 用结构化定位器（直线→矩形）替换"整图 OCR → 分割"的取块步骤。
+  ///
+  /// 默认 false = 生产行为完全不变。**仅用于定位器 A/B 台架**
+  /// （integration_test/experiments/replay_locator_test.dart）。
+  /// 取值依据见 docs/superpowers/specs/2026-10-06-piece-recognition-diagnosis-and-direction.md §6.5。
+  /// **不得在没有新实测的情况下改动。**
+  static bool debugUsePieceLocator = false;
+
   /// 是否允许用"最近的物理颜色块"的底色覆盖 [ColorDetector] 自己的判定。
   ///
   /// 【D2b】这个覆盖原本是**无条件**的，但它的设计意图（见调用处注释）是
@@ -282,6 +290,11 @@ class OcrProcessor {
     final overlays = <DebugOverlay>[];
     final debugPhotoPaths = <String>[];
 
+    // 定位器模式：外部（定位器）已给出两颗棋子的框，本方法只做"颜色 + 军衔"，
+    // 必须跳过整图 PieceDetector 取块与 WideBlock 二次拆分，否则会叠加出
+    // 与喂入的两块无关的额外棋子（Task 8b 根因）。
+    final locatorMode = debugUsePieceLocator;
+
     // 调试：输出 OCR 结果概览（用 print 确保进入 logcat）
     // ignore: avoid_print
     print('OCRPROC: photo=$photoIdx blocks=${ocrResults.length} image=${imageWidth}x$imageHeight');
@@ -345,7 +358,7 @@ class OcrProcessor {
       }
     }
     _pieceRegionsForPhoto = [];
-    if (hasShortEdgeFeature || hasAdjacentBlocks) {
+    if (!locatorMode && (hasShortEdgeFeature || hasAdjacentBlocks)) {
         final detector = PieceDetector(log: _log);
         final searchRegion = Rect.fromLTWH(
             imageWidth * 0.1, imageHeight * 0.1,
@@ -499,7 +512,9 @@ class OcrProcessor {
       _log('ColorBlock build error: $e');
       await _writeColorBlockLog('ERROR: $e');
     }
-    _blockColorAnalysisByRank = colorAnalysisByRank;
+    // 定位器模式下显式保持 null：Path A（颜色块映射）与区域就近修正都靠它触发，
+    // 必须保证不触发。
+    _blockColorAnalysisByRank = locatorMode ? null : colorAnalysisByRank;
 
     // 颜色块映射（map）是对每个物理颜色块单独 analyzeColor + 块内 OCR
     // 得到的权威结果。map 建立后，主循环对 map 内的军衔会 SKIP-NORMAL
@@ -876,7 +891,8 @@ class OcrProcessor {
         myCenter = charCenter2 != null
             ? Offset((charCenter1!.dx + charCenter2.dx) / 2, (charCenter1.dy + charCenter2.dy) / 2)
             : tightBox.center;
-        final bool isWideBlock = imageWidth > 0 && tightBox.width > imageWidth * 0.35;
+        final bool isWideBlock =
+            !locatorMode && imageWidth > 0 && tightBox.width > imageWidth * 0.35;
 
         if (isWideBlock) {
           _log('WideBlock[$photoIdx]: ${tightBox.width.toInt()}px > ${(imageWidth * 0.35).toInt()}px');
