@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui';
 
 import '../models/rank.dart';
@@ -333,10 +334,16 @@ class PieceLocator {
   final OcrService _ocr;
   final void Function(String) _log;
 
-  /// 军衔判定：与生产同口径，覆盖全部合法军衔，不做任何特殊化。
+  /// 军衔判定：与生产同口径（`ocr_processor.dart` 的 `blockRanks` 收集），
+  /// 覆盖全部合法军衔，不做任何特殊化。
+  ///
+  /// 生产是**三重门**：`filterToKnownChars` 清洗 → `isValidTextForAnyRank`
+  /// （长度 ≤2、字属某军衔标签）→ `fromText != unknown`。三者缺一不可，
+  /// 否则 `fromText` 的子串匹配会把 `'司令长'` 这类跨子噪声错误救成 commander。
   static bool hasValidRank(String raw) {
     final cleaned = CharDeduction.filterToKnownChars(raw);
     if (cleaned.isEmpty) return false;
+    if (!CharDeduction.isValidTextForAnyRank(cleaned)) return false;
     return RankMapping.fromText(cleaned) != Rank.unknown;
   }
 
@@ -354,30 +361,46 @@ class PieceLocator {
   }) async {
     final file = File(imagePath);
     if (!await file.exists()) return [];
-    final bytes = await file.readAsBytes();
-    final codec = await instantiateImageCodec(bytes);
-    final frame0 = await codec.getNextFrame();
-    final origW = frame0.image.width, origH = frame0.image.height;
-    final origLong = origW > origH ? origW : origH;
 
-    // 工作分辨率
-    final target = workingLongSide <= 0 ? origLong : workingLongSide;
-    var w = origW, h = origH;
-    var frame = frame0;
-    if (origLong != target) {
-      final k = target / origLong;
-      w = (origW * k).round();
-      h = (origH * k).round();
-      frame = await (await instantiateImageCodec(bytes,
-              targetWidth: w, targetHeight: h))
-          .getNextFrame();
+    late final int origW, origH;
+    late int w, h;
+    late final double back;
+    late final Uint8List rgba;
+    try {
+      final bytes = await file.readAsBytes();
+      final codec = await instantiateImageCodec(bytes);
+      final frame0 = await codec.getNextFrame();
+      origW = frame0.image.width;
+      origH = frame0.image.height;
+      final origLong = origW > origH ? origW : origH;
+
+      // 工作分辨率
+      final target = workingLongSide <= 0 ? origLong : workingLongSide;
+      var frame = frame0;
+      if (origLong != target) {
+        final k = target / origLong;
+        w = (origW * k).round();
+        h = (origH * k).round();
+        frame = await (await instantiateImageCodec(bytes,
+                targetWidth: w, targetHeight: h))
+            .getNextFrame();
+      } else {
+        w = origW;
+        h = origH;
+      }
+      // 工作坐标 -> 原图坐标的倍率（用于把结果换算回去）
+      back = origW / w;
+
+      final bd = await frame.image.toByteData(format: ImageByteFormat.rawRgba);
+      if (bd == null) {
+        _log('PieceLocator: decode produced no pixels for $imagePath');
+        return [];
+      }
+      rgba = bd.buffer.asUint8List();
+    } catch (e) {
+      _log('PieceLocator: decode failed for $imagePath: $e');
+      return [];
     }
-    // 工作坐标 -> 原图坐标的倍率（用于把结果换算回去）
-    final back = origW / w;
-
-    final bd = await frame.image.toByteData(format: ImageByteFormat.rawRgba);
-    if (bd == null) return [];
-    final rgba = bd.buffer.asUint8List();
 
     final gray = toGray(rgba, w, h);
     final grad = sobelGradients(gray, w, h);
@@ -423,10 +446,9 @@ class PieceLocator {
         continue;
       }
       for (final o in out) {
-        final cleaned = CharDeduction.filterToKnownChars(o.text);
-        if (cleaned.isEmpty) continue;
-        final rk = RankMapping.fromText(cleaned);
-        if (rk == Rank.unknown) continue;
+        if (!hasValidRank(o.text)) continue;
+        // "是否有效"由 hasValidRank 说了算；拿到 rank 时再走同一清洗 + 映射。
+        final rk = RankMapping.fromText(CharDeduction.filterToKnownChars(o.text));
         // 返回的 rect 也换算回原图坐标，与原图同系
         confirmed.add(LocatedPiece(
             rect: _rectScaled(r, back), rawText: o.text, rank: rk));

@@ -1,5 +1,4 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:junqi_referee/models/rank.dart';
 import 'package:junqi_referee/services/piece_locator.dart';
 
 /// 军衔判定必须与生产同口径、且**不对任何军衔特殊化**。
@@ -39,6 +38,13 @@ void main() {
       expect(PieceLocator.hasValidRank('军'), isTrue);
       expect(PieceLocator.hasValidRank('司'), isTrue);
       expect(PieceLocator.hasValidRank('排'), isTrue);
+    });
+
+    test('超长含噪文本 -> 无效（与生产的 isValidTextForAnyRank 门一致）', () {
+      // 少了 isValidTextForAnyRank 这道门，fromText 的子串匹配会把
+      // '司令长' 救成 commander，与生产 ocr_processor.dart:324 的口径不符。
+      expect(PieceLocator.hasValidRank('司令长'), isFalse);
+      expect(PieceLocator.hasValidRank('排长长'), isFalse);
     });
   });
 }
