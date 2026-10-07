@@ -26,17 +26,13 @@ void main() {
     for (final f in files) {
       final name = f.uri.pathSegments.last;
       try {
-        final loc = PieceLocator(ocr: ocr, log: (m) {
-          // 只透传定位器发来的诊断行（Task 8 诊断）
-          if (m.startsWith('LOCDIAG') || m.startsWith('LOCSUM')) {
-            // ignore: avoid_print
-            print(m);
-          }
-        });
-        final res = await loc.locate(f.path, workingLongSide: 720);
-        final ranks = res.map((e) => e.rank.label).join(',');
-        // ignore: avoid_print
-        print('LOC|$name|pieces=${res.length}|ranks=$ranks');
+        final loc = PieceLocator(ocr: ocr, log: (_) {});
+        for (final ls in [0, 480, 640, 720, 960, 1280, 1600]) {
+          final res = await loc.locate(f.path, workingLongSide: ls);
+          final ranks = res.map((e) => e.rank.label).join(',');
+          // ignore: avoid_print
+          print('LOC|$name|side=$ls|pieces=${res.length}|ranks=$ranks');
+        }
       } catch (e) {
         // ignore: avoid_print
         print('LOC|$name|ERROR|$e');

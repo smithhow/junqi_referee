@@ -370,10 +370,11 @@ class LocatedPiece {
 
 /// 工作分辨率长边（像素）。所有几何阈值相对它，故与棋子绝对尺寸无关。
 ///
-/// **初值 640 是占位**，必须由 Task 9 用
-/// `integration_test/experiments/probe_locator_test.dart` 在 51 张实拍上
-/// 遍历多档实测后替换。**不得凭直觉改这个值。**
-const int kWorkingLongSide = 640;
+/// 取值依据：`integration_test/experiments/probe_locator_test.dart` 在 51 张实拍
+/// 上遍历 `[0,480,640,720,960,1280,1600]` 的实测结果（`pieces==2` 照片数 / 51）：
+/// `0→45, 480→50, 640→48, 720→48, 960→48, 1280→47, 1600→48`，错误均为 0。
+/// 480 档最高（50/51），故取之。**不得凭直觉改这个值。**
+const int kWorkingLongSide = 480;
 
 class PieceLocator {
   PieceLocator({required OcrService ocr, required void Function(String) log})
