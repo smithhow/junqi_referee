@@ -258,35 +258,36 @@
 表架：Task 8b"真替代"集成（开关 `OcrProcessor.debugUsePieceLocator`，定位器替换整图 OCR 取块，
 processPhoto 在定位器模式下只做颜色+军衔）。
 
-**分辨率归属（勘误）**：下表 `locator2b` 数字由 A/B 台架
-`integration_test/experiments/replay_locator_test.dart:43` 生成，该台架**硬编码
-`workingLongSide: 720`**。Task 9 单独标定的 480 是**生产常量**
-`kWorkingLongSide`（`lib/services/piece_locator.dart:377`），**并未用于本 A/B 表**。
-因 Task 10 未上位（Step 4 跳过），此分辨率口径不影响本节结论。
+**分辨率归属**：下表 `locator2b` 数字由 A/B 台架
+`integration_test/experiments/replay_locator_test.dart:43` 生成，该台架调用
+`locate(f.path)`，即**走出厂默认** `kWorkingLongSide = 480`
+（`lib/services/piece_locator.dart:377`）——与生产常量一致，A/B 已实测出货分辨率。
 
 | 指标 | 单档基线 | 定位器（locator2b） |
 |---|---|---|
-| PASS | 5/51 | 10/51 |
-| 少子 | 32 | 3 |
+| PASS | 5/51 | 13/51 |
+| 少子 | 32 | 1 |
 | 过检 | 5 | 0 |
 | 仅颜色错 | 9 | 31 |
-| 军衔错 | 0 | 7 |
-| 候选含正确两颗（上限） | 8/51 | 10/51 |
+| 军衔错 | 0 | 6 |
+| 候选含正确两颗（上限） | 8/51 | 13/51 |
+
+`n` 分布：`n=0` 1 张、`n=2` 50 张（**无 `n≥3`**）。
 
 按配色组留出（`tools/verify_locator_holdout.ps1`）：
 
 | 配色组 | 张数 | PASS | 少子 | 过检 |
 |---|---|---|---|---|
-| blue+white | 15 | 3 | 0 | 0 |
-| blue+yellow | 15 | **0** | 3 | 0 |
-| green+white | 9 | 2 | 0 | 0 |
-| green+yellow | 12 | 5 | 0 | 0 |
+| blue+white | 15 | 5 | 0 | 0 |
+| blue+yellow | 15 | **0** | 1 | 0 |
+| green+white | 9 | 4 | 0 | 0 |
+| green+yellow | 12 | 4 | 0 | 0 |
 
-**结论：不上位。** 定位器整体把 PASS 从 5/51 提到 10/51、少子 32→3、过检 5→0，
+**结论：不上位。** 定位器整体把 PASS 从 5/51 提到 13/51、少子 32→1、过检 5→0，
 但**按配色组留出后 `blue+yellow` 组 15 张 PASS=0**——该配色下定位器完全失效。
 收益不跨配色通用（疑似过拟合到其它三组），未通过留出判据，故 `debugUsePieceLocator`
 **保持默认 `false`**，生产路径不切换。**已知代价**：定位器把军衔找对后，颜色判错被暴露出来
-（仅颜色错 9→31、军衔错 0→7）；颜色判定/蓝底白字盲区不在本计划范围（见 §5、§6 的"明确不在本计划内"）。
+（仅颜色错 9→31、军衔错 0→6）；颜色判定/蓝底白字盲区不在本计划范围（见 §5、§6 的"明确不在本计划内"）。
 
 ---
 

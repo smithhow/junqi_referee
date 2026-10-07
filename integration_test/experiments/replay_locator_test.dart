@@ -40,7 +40,7 @@ void main() {
         final frame = await codec.getNextFrame();
         final w = frame.image.width, h = frame.image.height;
 
-        final located = await locator.locate(f.path, workingLongSide: 720);
+        final located = await locator.locate(f.path);
 
         // 把定位出的两颗交给现有的"颜色 + 裁决"逻辑：
         // 用定位框作为 OCR 结果喂进 processPhoto（debugUsePieceLocator=true

@@ -289,27 +289,18 @@ List<RectCandidate> suppressOverlaps(
   List<RectCandidate> rs, {
   double maxAreaRatio = 2.5,
   double maxCenterDistFactor = 3.0,
-  // --- 临时诊断插桩（Task 8 诊断，验证后移除）：只累加计数，不改判定 ---
-  Map<String, int>? rejectStats,
 }) {
-  void bump(String k) {
-    if (rejectStats != null) rejectStats[k] = (rejectStats[k] ?? 0) + 1;
-  }
-
   (RectCandidate, RectCandidate)? best;
   var bestScore = -1.0;
   for (var i = 0; i < rs.length; i++) {
     for (var j = i + 1; j < rs.length; j++) {
-      bump('pairsTotal');
       final a = rs[i], b = rs[j];
       final areaA = a.area, areaB = b.area;
       if (areaA <= 0 || areaB <= 0) {
-        bump('area0');
         continue;
       }
       final ratio = math.max(areaA, areaB) / math.min(areaA, areaB);
       if (ratio > maxAreaRatio) {
-        bump('areaRatio');
         continue;
       }
 
@@ -317,12 +308,10 @@ List<RectCandidate> suppressOverlaps(
       final diagA = math.sqrt(a.sideA * a.sideA + a.sideB * a.sideB);
       final diagB = math.sqrt(b.sideA * b.sideA + b.sideB * b.sideB);
       if (dist > maxCenterDistFactor * math.max(diagA, diagB)) {
-        bump('centerDist');
         continue;
       }
 
       if (_rectIou(a, b) > 0.35) {
-        bump('iou');
         continue; // 重叠的不算两颗（0.35：实测 0.212 的相邻真对不该被拒）
       }
 
@@ -331,7 +320,6 @@ List<RectCandidate> suppressOverlaps(
         bestScore = s;
         best = (a, b);
       }
-      bump('accepted');
     }
   }
   return best;
@@ -411,9 +399,6 @@ class PieceLocator {
   }) async {
     final file = File(imagePath);
     if (!await file.exists()) return [];
-    // --- 临时诊断插桩（Task 8 诊断，验证后移除）---
-    final logName = file.uri.pathSegments.last;
-    // --- 诊断插桩结束 ---
 
     late final int origW, origH;
     late int w, h;
@@ -469,72 +454,21 @@ class PieceLocator {
     final maxSide = w * 0.60;
 
     final allRects = candidateRects(picked, minSidePx: minSide, maxSidePx: maxSide);
-    // --- 临时诊断插桩（Task 8 诊断，验证后移除）---
-    final nCand = allRects.length;
-    // --- 诊断插桩结束 ---
     var rects = allRects.map((r) => scoreRect(r, grad, w, h)).toList();
     // 去掉"强边界"不成立的（支持率阈值与分辨率无关，是比例）
     rects = rects.where((r) => r.score >= 0.35).toList();
-    // --- 临时诊断插桩（Task 8 诊断，验证后移除）---
-    final nScore = rects.length;
-    final scored = rects; // 保留去重前的候选，供 D2「更激进去重」对照
-    // --- 诊断插桩结束 ---
     rects = suppressOverlaps(rects);
-    // --- 临时诊断插桩（Task 8 诊断，验证后移除）---
-    final nSuppress = rects.length;
-    // --- 诊断插桩结束 ---
     _log('PieceLocator: ${rects.length} rects after score+suppress');
 
     // 按分数取前若干（限制 OCR 次数：每次 OCR 都要 IO + ML Kit）
     rects.sort((a, b) => b.score.compareTo(a.score));
     final top = rects.take(12).toList();
 
-    // --- 临时诊断插桩（Task 8 诊断 D2，验证后移除）：OCR 确认计数（不落库，只数）---
-    Future<int> ocrConfirmCount(List<RectCandidate> list) async {
-      var n = 0;
-      for (final r in list) {
-        final box = _bboxScaled(r, back);
-        if (box.width < 8 || box.height < 8) continue;
-        final pad = 0.12 * math.max(r.sideA, r.sideB) * back;
-        final scan = Rect.fromLTRB(
-          (box.left - pad).clamp(0, origW.toDouble()),
-          (box.top - pad).clamp(0, origH.toDouble()),
-          (box.right + pad).clamp(0, origW.toDouble()),
-          (box.bottom + pad).clamp(0, origH.toDouble()),
-        );
-        List<RecognizedText> out;
-        try {
-          out = await _ocr.processImageRegion(imagePath, scan);
-        } catch (_) {
-          continue;
-        }
-        for (final o in out) {
-          if (!hasValidRank(o.text)) continue;
-          n++;
-          break;
-        }
-      }
-      return n;
-    }
-    // --- 诊断插桩结束 ---
-
     // OCR 确认：**在原图坐标下**裁剪 + 识别
     final confirmed = <LocatedPiece>[];
-    var ci = 0;
     for (final r in top) {
-      // --- 临时诊断插桩（Task 8 诊断 D1，验证后移除）---
-      final dBox = _bboxScaled(r, back);
-      final dArea = (r.sideA * back) * (r.sideB * back);
-      final dBoxStr = '${dBox.left.round()},${dBox.top.round()},'
-          '${dBox.width.round()},${dBox.height.round()}';
-      final dScore = r.score.toStringAsFixed(3);
-      final dPre = 'LOCDIAG2|$logName|i=$ci|box=$dBoxStr'
-          '|area=${dArea.round()}|score=$dScore';
-      // --- 诊断插桩结束 ---
       final box = _bboxScaled(r, back);
       if (box.width < 8 || box.height < 8) {
-        _log('$dPre|ocr=""|rank=-'); // 诊断
-        ci++;
         continue;
       }
       // 外扩 12%（相对自身边长），把棋子完整边缘纳入
@@ -549,11 +483,8 @@ class PieceLocator {
       try {
         out = await _ocr.processImageRegion(imagePath, scan);
       } catch (_) {
-        _log('$dPre|ocr=""|rank=-'); // 诊断
-        ci++;
         continue;
       }
-      var dLogged = false; // 诊断
       for (final o in out) {
         if (!hasValidRank(o.text)) continue;
         // "是否有效"由 hasValidRank 说了算；拿到 rank 时再走同一清洗 + 映射。
@@ -561,52 +492,13 @@ class PieceLocator {
         // 返回的 rect 也换算回原图坐标，与原图同系
         confirmed.add(LocatedPiece(
             rect: _rectScaled(r, back), rawText: o.text, rank: rk));
-        _log('$dPre|ocr="${o.text}"|rank=${rk.name}'); // 诊断
-        dLogged = true; // 诊断
         break;
       }
-      if (!dLogged) {
-        final first = out.isNotEmpty ? out.first.text : '';
-        _log('$dPre|ocr="$first"|rank=-'); // 诊断
-      }
-      ci++; // 诊断
     }
     _log('PieceLocator: ${confirmed.length} confirmed pieces');
 
     final cand = confirmed.map((e) => e.rect).toList();
-    // --- 临时诊断插桩（Task 8 诊断，验证后移除）---
-    final rejectStats = <String, int>{};
-    final pair = bestPair(cand, rejectStats: rejectStats);
-    _log('LOCDIAG|$logName'
-        '|lines=${lines.length}'
-        '|picked=${picked.length}'
-        '|cand=$nCand'
-        '|score=$nScore'
-        '|suppress=$nSuppress'
-        '|top=${top.length}'
-        '|confirmed=${confirmed.length}'
-        '|pair=${pair == null ? "N" : "Y"}'
-        '|pairsTotal=${rejectStats['pairsTotal'] ?? 0}'
-        '|area0=${rejectStats['area0'] ?? 0}'
-        '|areaRatio=${rejectStats['areaRatio'] ?? 0}'
-        '|centerDist=${rejectStats['centerDist'] ?? 0}'
-        '|iou=${rejectStats['iou'] ?? 0}'
-        '|accepted=${rejectStats['accepted'] ?? 0}');
-    // D2：更激进去重（iouThreshold 0.3）对照，只测量不落默认
-    if (scored.isNotEmpty) {
-      final s03 = suppressOverlaps(scored, iouThreshold: 0.3);
-      final t03 = ([...s03]..sort((a, b) => b.score.compareTo(a.score)))
-          .take(12)
-          .toList();
-      final c03 = await ocrConfirmCount(t03);
-      _log('LOCDIAG2B|$logName'
-          '|t05_suppress=$nSuppress|t05_top=${top.length}'
-          '|t05_conf=${confirmed.length}'
-          '|t03_suppress=${s03.length}|t03_top=${t03.length}|t03_conf=$c03');
-    }
-    _log('LOCSUM|$logName|confirmed=${confirmed.length}'
-        '|pair=${pair == null ? "N" : "Y"}');
-    // --- 诊断插桩结束 ---
+    final pair = bestPair(cand);
     // bestPair 选不出时**不再全量返回** `confirmed`（可达 9 颗 → 下游过检）。
     // 兜底：按分数取两两互不重叠者，最多 2 颗（应用只需要两颗）。见 _topNonOverlapping。
     if (pair == null) return _topNonOverlapping(confirmed);

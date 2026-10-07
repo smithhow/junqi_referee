@@ -37,7 +37,6 @@ Gradients sobelGradients(Float32List gray, int w, int h) {
       // 线段方向 = 梯度方向 + 90°
       var a = math.atan2(gy, gx) * 180.0 / math.pi + 90.0;
       a = a % 180.0;
-      if (a < 0) a += 180.0;
       ang[i] = a;
     }
   }

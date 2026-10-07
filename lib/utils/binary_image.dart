@@ -29,6 +29,7 @@ class Component {
 /// 本工具把它参数化后，`PieceDetector` 传 `step: 2` 即可逐位保持原行为。
 List<Component> connectedComponents(Uint8List mask, int w, int h,
     {int step = 1}) {
+  assert(step > 0, 'step must be > 0');
   final visited = Uint8List(w * h);
   final out = <Component>[];
   for (var y = 0; y < h; y++) {
