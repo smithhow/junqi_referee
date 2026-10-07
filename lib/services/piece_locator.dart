@@ -226,3 +226,80 @@ RectCandidate scoreRect(RectCandidate r, Gradients g, int w, int h) {
   final s = edgeSupport(r, g, w, h);
   return r.copyWith(edgeSupport: s, score: s);
 }
+
+double _rectIou(RectCandidate a, RectCandidate b) {
+  // 用轴对齐包围盒近似（候选可旋转，但 IoU 只用于去重，近似足够）
+  List<double> bbox(RectCandidate r) {
+    final cs = r.corners();
+    var x0 = cs[0].$1, x1 = cs[0].$1, y0 = cs[0].$2, y1 = cs[0].$2;
+    for (final c in cs) {
+      if (c.$1 < x0) x0 = c.$1;
+      if (c.$1 > x1) x1 = c.$1;
+      if (c.$2 < y0) y0 = c.$2;
+      if (c.$2 > y1) y1 = c.$2;
+    }
+    return [x0, y0, x1, y1];
+  }
+
+  final A = bbox(a), B = bbox(b);
+  final l = math.max(A[0], B[0]);
+  final t = math.max(A[1], B[1]);
+  final r = math.min(A[2], B[2]);
+  final bo = math.min(A[3], B[3]);
+  if (r <= l || bo <= t) return 0;
+  final inter = (r - l) * (bo - t);
+  final ua = (A[2] - A[0]) * (A[3] - A[1]);
+  final ub = (B[2] - B[0]) * (B[3] - B[1]);
+  return inter / (ua + ub - inter);
+}
+
+/// 重叠候选去重：IoU 超阈者只留分高者（打分相同则留先出现的）。
+List<RectCandidate> suppressOverlaps(
+  List<RectCandidate> rs, {
+  double iouThreshold = 0.5,
+}) {
+  final sorted = [...rs]..sort((a, b) => b.score.compareTo(a.score));
+  final kept = <RectCandidate>[];
+  for (final r in sorted) {
+    if (kept.any((k) => _rectIou(k, r) > iouThreshold)) continue;
+    kept.add(r);
+  }
+  return kept;
+}
+
+/// 从候选里选一对：面积相近 + 中心距不过远 + 不重叠，取分数和最大者。
+///
+/// 面积比以两候选自身边长为尺度（`max(A,B)/min(A,B)`），
+/// 中心距以较大者的对角线为尺度（[maxCenterDistFactor] 倍），
+/// **两者都与绝对像素尺寸无关** —— 对应"棋子尺寸无规范"这一约束。
+(RectCandidate, RectCandidate)? bestPair(
+  List<RectCandidate> rs, {
+  double maxAreaRatio = 2.0,
+  double maxCenterDistFactor = 3.0,
+}) {
+  (RectCandidate, RectCandidate)? best;
+  var bestScore = -1.0;
+  for (var i = 0; i < rs.length; i++) {
+    for (var j = i + 1; j < rs.length; j++) {
+      final a = rs[i], b = rs[j];
+      final areaA = a.area, areaB = b.area;
+      if (areaA <= 0 || areaB <= 0) continue;
+      final ratio = math.max(areaA, areaB) / math.min(areaA, areaB);
+      if (ratio > maxAreaRatio) continue;
+
+      final dist = math.sqrt(math.pow(a.cx - b.cx, 2) + math.pow(a.cy - b.cy, 2));
+      final diagA = math.sqrt(a.sideA * a.sideA + a.sideB * a.sideB);
+      final diagB = math.sqrt(b.sideA * b.sideA + b.sideB * b.sideB);
+      if (dist > maxCenterDistFactor * math.max(diagA, diagB)) continue;
+
+      if (_rectIou(a, b) > 0.2) continue; // 重叠的不算两颗
+
+      final s = a.score + b.score;
+      if (s > bestScore) {
+        bestScore = s;
+        best = (a, b);
+      }
+    }
+  }
+  return best;
+}
