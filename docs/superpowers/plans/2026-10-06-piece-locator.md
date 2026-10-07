@@ -1341,7 +1341,7 @@ git -C "D:\junqi_referee" commit -m "feat: 两平行+两垂直构造矩形候选
 - Consumes: `RectCandidate`
 - Produces:
   - `List<RectCandidate> suppressOverlaps(List<RectCandidate> rs, {double iouThreshold = 0.5})` —— 同类重叠只留分高者
-  - `(RectCandidate, RectCandidate)? bestPair(List<RectCandidate> rs, {double maxAreaRatio = 2.0, double maxCenterDistFactor = 3.0})` —— 面积相近 + 距离近 + 不重叠
+  - `(RectCandidate, RectCandidate)? bestPair(List<RectCandidate> rs, {double maxAreaRatio = 2.5, double maxCenterDistFactor = 3.0})` —— 面积相近 + 距离近 + 不重叠（重叠门 IoU ≤ 0.35）
 
 > **尺度无关的根据**：同一副棋子的两颗**必然尺寸相近**（同一产品）。这是本设计中唯一与"棋子长什么样"无关的强约束。
 > 面积比与中心距都以"候选自身边长"为单位，故不依赖绝对尺寸。
@@ -1469,9 +1469,15 @@ List<RectCandidate> suppressOverlaps(
 /// 面积比以两候选自身边长为尺度（`max(A,B)/min(A,B)`），
 /// 中心距以较大者的对角线为尺度（[maxCenterDistFactor] 倍），
 /// **两者都与绝对像素尺寸无关** —— 对应"棋子尺寸无规范"这一约束。
+///
+/// **默认阈值的取值依据**（Task 8 诊断：对 12 张 rank 不同的实拍照按真值对账）：
+/// - `maxAreaRatio = 2.5`：正确对 `CAP5044` 实测面积比 **2.03**，原 2.0 会误杀（差 1.5%）。
+/// - IoU 门 **0.35**：正确对 `CAP3588` 实测 IoU **0.212**，原 0.2 会误杀——两颗**相邻**棋子
+///   的检测框本就会自然重叠，"重叠的不算两颗"用 0.2 过严。
+/// - `maxCenterDistFactor = 3.0` **保持不变**：诊断显示该条件在 609 对里一次都没触发。
 (RectCandidate, RectCandidate)? bestPair(
   List<RectCandidate> rs, {
-  double maxAreaRatio = 2.0,
+  double maxAreaRatio = 2.5,
   double maxCenterDistFactor = 3.0,
 }) {
   (RectCandidate, RectCandidate)? best;
@@ -1489,7 +1495,7 @@ List<RectCandidate> suppressOverlaps(
       final diagB = math.sqrt(b.sideA * b.sideA + b.sideB * b.sideB);
       if (dist > maxCenterDistFactor * math.max(diagA, diagB)) continue;
 
-      if (_rectIou(a, b) > 0.2) continue; // 重叠的不算两颗
+      if (_rectIou(a, b) > 0.35) continue; // 重叠的不算两颗（0.35：实测 0.212 的相邻真对不该被拒）
 
       final s = a.score + b.score;
       if (s > bestScore) {
@@ -1752,11 +1758,36 @@ class PieceLocator {
 
     final cand = confirmed.map((e) => e.rect).toList();
     final pair = bestPair(cand);
-    if (pair == null) return confirmed;
+    // bestPair 选不出时**不再全量返回** `confirmed`（实测可达 9 颗 → 下游过检）。
+    // 兜底：按分数取两两互不重叠者，最多 2 颗（应用只需要两颗）。见 _topNonOverlapping。
+    if (pair == null) return _topNonOverlapping(confirmed);
     return confirmed
         .where((e) => identical(e.rect, pair.$1) || identical(e.rect, pair.$2))
         .toList();
   }
+}
+
+/// 兜底选取：按分数降序，贪心取两两互不重叠（IoU ≤ [iouThreshold]）者，至多 [max] 颗。
+///
+/// 用于 [PieceLocator.locate] 在 [bestPair] 选不出对时的返回。
+/// 应用只需要两颗，**绝不能把 `confirmed` 全量（实测可达 9 颗）吐给下游**——那必然过检。
+/// 若连一颗都取不到（`confirmed` 为空）返回 `[]`。
+///
+/// 注意：这是"绕开几何门"（选不出时也不超发），与"放宽 [bestPair] 几何门"
+/// （让真对能被选上）互补，两者都要。
+List<LocatedPiece> _topNonOverlapping(
+  List<LocatedPiece> items, {
+  int max = 2,
+  double iouThreshold = 0.5,
+}) {
+  final sorted = [...items]..sort((a, b) => b.rect.score.compareTo(a.rect.score));
+  final kept = <LocatedPiece>[];
+  for (final e in sorted) {
+    if (kept.any((k) => _rectIou(k.rect, e.rect) > iouThreshold)) continue;
+    kept.add(e);
+    if (kept.length >= max) break;
+  }
+  return kept;
 }
 
 /// 把候选的包围盒按 [k] 缩放到目标坐标空间。
