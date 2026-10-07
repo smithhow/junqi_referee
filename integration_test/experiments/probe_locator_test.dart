@@ -28,7 +28,7 @@ void main() {
       try {
         final loc = PieceLocator(ocr: ocr, log: (m) {
           // 只透传定位器发来的诊断行（Task 8 诊断）
-          if (m.startsWith('LOCDIAG|')) {
+          if (m.startsWith('LOCDIAG') || m.startsWith('LOCSUM')) {
             // ignore: avoid_print
             print(m);
           }
