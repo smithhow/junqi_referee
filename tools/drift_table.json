@@ -1,0 +1,290 @@
+{
+  "params": {
+    "ar": 0.175046468401487,
+    "br": 138.66872676579925,
+    "ag": -0.1114123581336696,
+    "bg": 168.39501891551072,
+    "ab": 0.028450487429451,
+    "bb": 132.27129297075425
+  },
+  "prior": {
+    "white": [
+      245,
+      245,
+      245
+    ],
+    "yellow": [
+      220,
+      190,
+      40
+    ],
+    "green": [
+      0,
+      130,
+      70
+    ],
+    "blue": [
+      20,
+      60,
+      200
+    ],
+    "red": [
+      190,
+      30,
+      30
+    ],
+    "black": [
+      30,
+      30,
+      30
+    ]
+  },
+  "min_samples": 5,
+  "photos": {
+    "paired": 44,
+    "skipped": 6,
+    "pcd_photos": 50
+  },
+  "buckets": [
+    {
+      "part": "bg",
+      "color": "blue",
+      "n": 29,
+      "rgb": [
+        124,
+        142,
+        123
+      ],
+      "rg": 0.873,
+      "gb": 1.154,
+      "bg_ratio": 0.866,
+      "hue_median": 171.4,
+      "value_median": 126.0,
+      "overexposed_share": 0.0,
+      "warm_share": 0.345
+    },
+    {
+      "part": "bg",
+      "color": "green",
+      "n": 15,
+      "rgb": [
+        151,
+        134,
+        110
+      ],
+      "rg": 1.127,
+      "gb": 1.218,
+      "bg_ratio": 0.821,
+      "hue_median": 128.9,
+      "value_median": 126.0,
+      "overexposed_share": 0.0,
+      "warm_share": 0.533
+    },
+    {
+      "part": "bg",
+      "color": "white",
+      "n": 24,
+      "rgb": [
+        168.0,
+        141.5,
+        140.5
+      ],
+      "rg": 1.187,
+      "gb": 1.007,
+      "bg_ratio": 0.993,
+      "hue_median": 310.5,
+      "value_median": 151.0,
+      "overexposed_share": 0.0,
+      "warm_share": 0.875
+    },
+    {
+      "part": "bg",
+      "color": "yellow",
+      "n": 20,
+      "rgb": [
+        155.5,
+        138.5,
+        66.5
+      ],
+      "rg": 1.123,
+      "gb": 2.083,
+      "bg_ratio": 0.48,
+      "hue_median": 48.7,
+      "value_median": 121.3,
+      "overexposed_share": 0.0,
+      "warm_share": 0.8
+    },
+    {
+      "part": "txt",
+      "color": "green",
+      "n": 20,
+      "rgb": [
+        122.0,
+        139.0,
+        92.0
+      ],
+      "rg": 0.878,
+      "gb": 1.511,
+      "bg_ratio": 0.662,
+      "hue_median": 62.4,
+      "value_median": 121.5,
+      "overexposed_share": 0.0,
+      "warm_share": 0.5
+    },
+    {
+      "part": "txt",
+      "color": "red",
+      "n": 24,
+      "rgb": [
+        195.5,
+        194.0,
+        208.0
+      ],
+      "rg": 1.008,
+      "gb": 0.933,
+      "bg_ratio": 1.072,
+      "hue_median": 240.0,
+      "value_median": 196.0,
+      "overexposed_share": 0.0,
+      "warm_share": 0.417
+    },
+    {
+      "part": "txt",
+      "color": "white",
+      "n": 29,
+      "rgb": [
+        178,
+        184,
+        196
+      ],
+      "rg": 0.967,
+      "gb": 0.939,
+      "bg_ratio": 1.065,
+      "hue_median": 228.7,
+      "value_median": 181.3,
+      "overexposed_share": 0.0,
+      "warm_share": 0.483
+    },
+    {
+      "part": "txt",
+      "color": "yellow",
+      "n": 15,
+      "rgb": [
+        179,
+        176,
+        183
+      ],
+      "rg": 1.017,
+      "gb": 0.962,
+      "bg_ratio": 1.04,
+      "hue_median": 205.7,
+      "value_median": 172.3,
+      "overexposed_share": 0.0,
+      "warm_share": 0.467
+    }
+  ],
+  "color_class_medians": {
+    "yellow": [
+      168,
+      142,
+      84
+    ],
+    "green": [
+      151,
+      134,
+      104
+    ],
+    "blue": [
+      124,
+      142,
+      123
+    ],
+    "white": [
+      173,
+      157,
+      159
+    ],
+    "red": [
+      195.5,
+      194.0,
+      208.0
+    ]
+  },
+  "fit_points": {
+    "r": [
+      [
+        220,
+        168
+      ],
+      [
+        0,
+        151
+      ],
+      [
+        20,
+        124
+      ],
+      [
+        245,
+        173
+      ],
+      [
+        190,
+        195.5
+      ]
+    ],
+    "g": [
+      [
+        190,
+        142
+      ],
+      [
+        130,
+        134
+      ],
+      [
+        60,
+        142
+      ],
+      [
+        245,
+        157
+      ],
+      [
+        30,
+        194.0
+      ]
+    ],
+    "b": [
+      [
+        40,
+        84
+      ],
+      [
+        70,
+        104
+      ],
+      [
+        200,
+        123
+      ],
+      [
+        245,
+        159
+      ],
+      [
+        30,
+        208.0
+      ]
+    ]
+  },
+  "verdict": {
+    "call": "暖移为主（R>G 占比高，通道未大量夹断）",
+    "max_overexposed_share": 0.0,
+    "notes": [
+      "白底: n=24 RGB=[168.0, 141.5, 140.5] R/G=1.187 过曝占比=0.00 暖占比(R>G)=0.88",
+      "白字: n=29 RGB=[178, 184, 196] R/G=0.967 过曝占比=0.00 暖占比=0.48",
+      "绿底: n=15 RGB=[151, 134, 110] G/B=1.218 过曝占比=0.00"
+    ]
+  }
+}
