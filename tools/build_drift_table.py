@@ -70,6 +70,68 @@ def median_rgb(samples):
     return (r, g, b)
 
 
+A_FLOOR = 0.05  # 物理约束 a>0：LS 给出 a<=0 时的正向下限
+IDENT_MIN = 20.0  # 可辨识性门：某通道拍摄动态范围 < 此值则无法辨识斜率
+SLOPE_RATIO = 2.0  # 斜率一致性门：max(a_c)/min(a_c) > 此值 ⇒ 逐通道斜率不可辨识
+
+BANDS = {
+    'white': 'v>0.70 & s<0.25',
+    'yellow': '15<=h<80',
+    'green': '80<=h<190',
+    'blue': '190<=h<270',
+    'red': 'h>=320 or h<15',
+}
+
+
+def rgb_to_hsv(r, g, b):
+    """返回 (h 0-360, s 0-1, v 0-1)。"""
+    rd, gd, bd = r / 255.0, g / 255.0, b / 255.0
+    mx, mn = max(rd, gd, bd), min(rd, gd, bd)
+    d = mx - mn
+    if d == 0:
+        h = 0.0
+    elif mx == rd:
+        h = 60 * (((gd - bd) / d) % 6)
+    elif mx == gd:
+        h = 60 * (((bd - rd) / d) + 2)
+    else:
+        h = 60 * (((rd - gd) / d) + 4)
+    s = 0.0 if mx == 0 else d / mx
+    return h % 360.0, s, mx
+
+
+def in_band(color, h, s, v):
+    if color == 'white':
+        return v > 0.70 and s < 0.25
+    if color == 'red':
+        return h >= 320.0 or h < 15.0
+    lo, hi = {'yellow': (15, 80), 'green': (80, 190), 'blue': (190, 270)}[color]
+    return lo <= h < hi
+
+
+def fit_linear_constrained(pts):
+    """LS y=a*x+b，物理约束 a>0、b>=0（闪光对每通道单调增）。
+
+    若 LS 给出 a<=0，则把 a 夹到正向下限并据此重估 b，并在 notes 记录。
+    返回 {a,b,notes,residuals(pred-cap),rmse,max_abs}。
+    """
+    a, b = fit_linear(pts)
+    notes = []
+    if a <= 0:
+        a = A_FLOOR
+        notes.append('a<=0 -> clamp a=%.3f, refit b' % A_FLOOR)
+        b = sum(y - a * x for x, y in pts) / len(pts)
+    if b < 0:
+        b = 0.0
+        notes.append('b<0 -> clamp 0')
+    res = [(a * x + b) - y for x, y in pts]
+    rmse = (sum(r * r for r in res) / len(res)) ** 0.5
+    return {'a': a, 'b': b, 'notes': notes,
+            'residuals': [round(r, 2) for r in res],
+            'rmse': round(rmse, 2),
+            'max_abs': round(max(abs(r) for r in res), 2)}
+
+
 def to_rank_en(x):
     if x in RANK_CN:
         return RANK_CN[x]
@@ -203,24 +265,90 @@ def build():
         if len(samples) >= MIN_SAMPLES:
             stats[key] = bucket_stats(samples)
 
-    # 各色类通道中位（合并 bg/txt，每色类一个点）
+    # 拟合只用 bg（ring）样本：文字桶被冲淡成近灰，会病态化拟合。
+    # 每色类一个点（该色类 bg 桶的通道中位）。
+    bg_med = {}
+    for (part, color), samples in buckets.items():
+        if part == 'bg' and len(samples) >= MIN_SAMPLES:
+            bg_med[color] = median_rgb(samples)
+    # 全量色类中位（含 txt，仅用于报告表）
     color_samples = {}
     for (part, color), samples in buckets.items():
         color_samples.setdefault(color, []).extend(samples)
-    color_med = {}
-    for color, samples in color_samples.items():
-        if len(samples) >= MIN_SAMPLES:
-            color_med[color] = median_rgb(samples)
+    color_med = {c: median_rgb(s) for c, s in color_samples.items() if len(s) >= MIN_SAMPLES}
 
     pts = {'r': [], 'g': [], 'b': []}
-    for color, med in color_med.items():
+    for color, med in bg_med.items():
         pts['r'].append((PRIOR[color][0], med[0]))
         pts['g'].append((PRIOR[color][1], med[1]))
         pts['b'].append((PRIOR[color][2], med[2]))
 
-    (ar, br) = fit_linear(sorted(pts['r']))
-    (ag, bg) = fit_linear(sorted(pts['g']))
-    (ab, bb) = fit_linear(sorted(pts['b']))
+    # 先按控制器要求做"逐通道独立"拟合（bg only，约束 a>0, b>=0）
+    fr = fit_linear_constrained(sorted(pts['r']))
+    fg = fit_linear_constrained(sorted(pts['g']))
+    fb = fit_linear_constrained(sorted(pts['b']))
+    fits = {'r': fr, 'g': fg, 'b': fb}
+    for ch in 'rgb':
+        ys = [y for _, y in pts[ch]]
+        fits[ch]['range'] = round((max(ys) - min(ys)) if ys else 0.0, 1)
+        fits[ch]['identifiable'] = fits[ch]['range'] >= IDENT_MIN
+
+    # 可辨识性/一致性门：
+    #  (a) 某通道拍摄动态范围 < IDENT_MIN ⇒ 该通道斜率无法辨识；
+    #  (b) 逐通道斜率彼此相差过大（max/min > SLOPE_RATIO）⇒ 独立斜率是过参数化，
+    #      逆变换会把某通道过度放大（实测 a_b/a_g≈4.2 时 green→blue）。
+    # 两种情况下都退化到物理的"均匀加白 + 白平衡偏置"模型：共享斜率 a + 逐通道截距 b_c。
+    slopes = [fits[ch]['a'] for ch in 'rgb']
+    ratio = (max(slopes) / min(slopes)) if min(slopes) > 0 else 1e9
+    range_ok = all(fits[ch]['identifiable'] for ch in 'rgb')
+    model = 'per-channel'
+    if not (range_ok and ratio <= SLOPE_RATIO):
+        model = 'shared-slope(additive-white)'
+        best_a, best_rss = None, None
+        for k in range(1, 401):  # a ∈ (0,2]，步长 0.005
+            a = k * 0.005
+            rss = 0.0
+            for ch in 'rgb':
+                bc = sum(y - a * x for x, y in pts[ch]) / len(pts[ch])
+                if bc < 0:
+                    bc = 0.0
+                rss += sum((a * x + bc - y) ** 2 for x, y in pts[ch])
+            if best_rss is None or rss < best_rss:
+                best_rss, best_a = rss, a
+        shared_a = best_a
+        for i, ch in enumerate('rgb'):
+            f = fits[ch]
+            bc = sum(y - shared_a * x for x, y in pts[ch]) / len(pts[ch])
+            f['a'] = shared_a
+            f['b'] = bc if bc > 0 else 0.0
+            f['notes'] = f['notes'] + [
+                'shared-slope model (per-channel slope=%.4f rejected; range=%.1f, slope-ratio=%.2f)'
+                % (slopes[i], f['range'], ratio)]
+            res = [(f['a'] * x + f['b']) - y for x, y in pts[ch]]
+            f['residuals'] = [round(r, 2) for r in res]
+            f['rmse'] = round((sum(r * r for r in res) / len(res)) ** 0.5, 2)
+            f['max_abs'] = round(max(abs(r) for r in res), 2)
+
+    ar, br = fr['a'], fr['b']
+    ag, bg = fg['a'], fg['b']
+    ab, bb = fb['a'], fb['b']
+
+    # 逐色类验证：bg 拍摄中位 -> 反漂移 (cap-b)/a -> clamp -> HSV -> 色带
+    valid = []
+    coef = {'r': (ar, br), 'g': (ag, bg), 'b': (ab, bb)}
+    for color in sorted(bg_med):
+        cap = bg_med[color]
+        back = []
+        for i, ch in enumerate('rgb'):
+            a_c, b_c = coef[ch]
+            back.append(min(255.0, max(0.0, (cap[i] - b_c) / a_c)))
+        h, s, v = rgb_to_hsv(*back)
+        valid.append({'color': color,
+                      'captured': [round(x, 1) for x in cap],
+                      'derived': [round(x, 1) for x in back],
+                      'h': round(h, 1), 's': round(s, 3), 'v': round(v, 3),
+                      'band': BANDS[color], 'ok': in_band(color, h, s, v)})
+    all_ok = all(x['ok'] for x in valid)
 
     # "白→黄 / 绿→蓝"判读：夹断（过曝占比高）还是暖移（同亮度 R/G>1）
     def verdict():
@@ -275,7 +403,13 @@ def build():
             dict(part=k[0], color=k[1], **v) for k, v in sorted(stats.items())
         ],
         'color_class_medians': {k: [round(x, 1) for x in v] for k, v in color_med.items()},
+        'bg_class_medians': {k: [round(x, 1) for x in v] for k, v in bg_med.items()},
         'fit_points': pts,
+        'fit': {'r': fr, 'g': fg, 'b': fb},
+        'model': model,
+        'slope_ratio': round(ratio, 3),
+        'validation': valid,
+        'validation_all_ok': all_ok,
         'verdict': {'call': vcall, 'max_overexposed_share': vmaxover, 'notes': vlines},
     }
     with open(OUT_JSON, 'w', encoding='utf-8') as f:
@@ -302,12 +436,40 @@ def build():
                      v['hue_median'], v['value_median'],
                      v['overexposed_share'], v['warm_share']))
     md.append("")
-    md.append("## 各色类通道中位（拟合输入点）\n")
-    md.append("| color | 真实先验 | 拍摄中位 |")
-    md.append("|-------|----------|----------|")
-    for color in sorted(color_med):
-        md.append("| %s | %s | %s |" % (color, PRIOR[color], tuple(round(x, 1) for x in color_med[color])))
+    md.append("## 拟合输入：bg（环带）色类通道中位\n")
+    md.append("| color | 真实先验 | 拍摄中位(bg) |")
+    md.append("|-------|----------|--------------|")
+    for color in sorted(bg_med):
+        md.append("| %s | %s | %s |" % (color, PRIOR[color], tuple(round(x, 1) for x in bg_med[color])))
     md.append("")
+    md.append("## 拟合参数与残差（物理约束 a>0, b>=0）\n")
+    md.append("**模型：%s**（斜率一致性门 max/min≤%.1f；range 门≥%.0f）\n"
+              % (model, SLOPE_RATIO, IDENT_MIN))
+    md.append("| 通道 | a | b | 拍摄动态范围 | 可辨识 | RMSE | max|残差| | 约束说明 |")
+    md.append("|------|---|---|--------------|--------|------|-----------|----------|")
+    for ch, f in (('r', fr), ('g', fg), ('b', fb)):
+        md.append("| %s | %.6f | %.6f | %.1f | %s | %.2f | %.2f | %s |"
+                  % (ch, f['a'], f['b'], f['range'],
+                     'yes' if f['identifiable'] else '**NO**', f['rmse'], f['max_abs'],
+                     ('; '.join(f['notes']) if f['notes'] else '未触发约束')))
+    if model != 'per-channel':
+        md.append("")
+        md.append("> 逐通道独立斜率不可辨识（拍摄动态范围过小，或通道间斜率差 > %.1f 倍，"
+                  "逆变换会过度放大某通道）；已采用物理的**均匀加白**模型："
+                  "共享斜率 a + 逐通道截距 b_c。\n" % SLOPE_RATIO)
+    md.append("")
+    md.append("残差（预测−实测，逐色类）：r=%s g=%s b=%s\n"
+              % (fr['residuals'], fg['residuals'], fb['residuals']))
+    md.append("## 逐色类反漂移验证\n")
+    md.append("拍摄中位 -> `(cap-b)/a` -> clamp[0,255] -> HSV -> 期望色带。\n")
+    md.append("| color | 拍摄中位 | 反漂移后 | h | s | v | 期望色带 | 通过 |")
+    md.append("|-------|----------|----------|---|---|---|----------|------|")
+    for v in valid:
+        md.append("| %s | %s | %s | %s | %s | %s | %s | %s |"
+                  % (v['color'], v['captured'], v['derived'], v['h'], v['s'], v['v'],
+                     v['band'], 'OK' if v['ok'] else 'FAIL'))
+    md.append("")
+    md.append("**反漂移验证：%s**\n" % ('全部落带' if all_ok else '存在落带失败（见上表）'))
     md.append("## 判读：白→黄 / 绿→蓝 是夹断还是暖移\n")
     for ln in vlines:
         md.append("- " + ln)
@@ -320,9 +482,19 @@ def build():
     print("photos: paired=%d skipped=%d pcd_photos=%d" % (paired, skipped, total_pcd))
     print("kDriftParams: ar=%.6f br=%.6f ag=%.6f bg=%.6f ab=%.6f bb=%.6f"
           % (ar, br, ag, bg, ab, bb))
+    print("model:", model, "slope_ratio=%.2f" % ratio)
     print("verdict:", vcall)
     for ln in vlines:
         print("  " + ln)
+    for ch, f in (('r', fr), ('g', fg), ('b', fb)):
+        print("fit %s: a=%.6f b=%.6f range=%.1f identifiable=%s rmse=%.2f max|res|=%.2f notes=%s"
+              % (ch, f['a'], f['b'], f['range'], f['identifiable'],
+                 f['rmse'], f['max_abs'], f['notes']))
+    for v in valid:
+        print("valid %s: cap=%s -> %s h=%.1f s=%.3f v=%.3f band=[%s] %s"
+              % (v['color'], v['captured'], v['derived'], v['h'], v['s'], v['v'],
+                 v['band'], 'OK' if v['ok'] else 'FAIL'))
+    print("validation_all_ok:", all_ok)
     print("wrote:", OUT_DART)
     print("wrote:", OUT_JSON)
     print("wrote:", OUT_MD)
@@ -350,6 +522,15 @@ def _self_test():
     assert a is not None and a[0][1]['bg'] == 'blue' and a[1][1]['bg'] == 'white', a
     bad = [dict(e, rank_en='commander') for e in pe]
     assert best_assignment(bad, te) is None
+    # 约束拟合：正相关保持；负相关被夹到正下限并记录
+    f = fit_linear_constrained([(0, 100), (128, 140), (255, 180)])
+    assert f['a'] > 0 and f['b'] >= 0 and not f['notes'], f
+    f2 = fit_linear_constrained([(0, 200), (255, 100)])
+    assert f2['a'] > 0 and f2['notes'], f2
+    # 色带
+    assert in_band('white', 0, 0.1, 0.9)
+    assert in_band('green', 120, 0.5, 0.6) and not in_band('green', 200, 0.5, 0.6)
+    assert in_band('red', 350, 0.6, 0.6) and in_band('blue', 220, 0.6, 0.6)
     print("self-test OK")
 
 

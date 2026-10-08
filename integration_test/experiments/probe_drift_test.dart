@@ -80,33 +80,57 @@ Future<_SampleRow?> _samplePiece(String imagePath, ui.Rect rect) async {
   final c0 = math.min(rect.top, rect.bottom).round().clamp(0, h - 1);
   final c1 = math.max(rect.top, rect.bottom).round().clamp(0, h - 1);
   final cxs = (rect.left + rect.right) / 2, cys = (rect.top + rect.bottom) / 2;
+  final halfW = ((r1 - r0) + 1).toDouble(), halfH = ((c1 - c0) + 1).toDouble();
 
-  final bx = <int>[], bgpix = <int>[], core = <int>[], coreB = <int>[];
+  // 第一遍：整框亮度中位（≈底色亮度）——文字掩码的参照。
+  final allBright = <int>[];
+  for (var y = c0; y <= c1; y++) {
+    for (var x = r0; x <= r1; x++) {
+      final i = (y * w + x) * 4;
+      allBright.add((px[i] + px[i + 1] + px[i + 2]) ~/ 3);
+    }
+  }
+  if (allBright.isEmpty) return null;
+  allBright.sort();
+  final medBright = allBright[(allBright.length - 1) ~/ 2];
+
+  // 第二遍：底色 = 棋子**内区**（|dx|,|dy|<=0.36，避开 rect 外桌面）
+  // 里非文字、非"带色相且夹断"的像素；文字 = 亮度强偏离中位的像素。
+  // 内区采样取代旧的"外 30% 环带"——后者把 rect 外的深色桌面采进来，冲淡了底色。
+  final bgpix = <int>[], txtPix = <int>[];
+  var nBg = 0, nTxt = 0;
   for (var y = c0; y <= c1; y++) {
     for (var x = r0; x <= r1; x++) {
       final i = (y * w + x) * 4;
       final r = px[i].toInt(), g = px[i + 1].toInt(), b = px[i + 2].toInt();
+      if (_saturatedClipped(r, g, b)) continue; // 带色相且夹断：反光/脏污，剔除
       final bright = (r + g + b) ~/ 3;
-      final dx = (x - cxs).abs() / ((r1 - r0) + 1), dy = (y - cys).abs() / ((c1 - c0) + 1);
-      final inRing = dx > 0.3 || dy > 0.3; // 边缘 30% 环带≈底色（无文字）
-      if (inRing && bright < 250) { bgpix.addAll([r, g, b]); bx.add(bright); }
-      else { core.add(bright); coreB.addAll([r, g, b]); }
+      if ((bright - medBright).abs() >= 45) {
+        txtPix.addAll([r, g, b]);
+        nTxt++;
+      } else {
+        final dx = (x - cxs).abs() / halfW, dy = (y - cys).abs() / halfH;
+        if (dx <= 0.36 && dy <= 0.36) {
+          bgpix.addAll([r, g, b]);
+          nBg++;
+        }
+      }
     }
   }
-  if (bx.length < 20) return null;
-  // 底色样本：边缘环带所有像素的 RGB 中位
+  if (nBg < 20) return null;
   final bgMed = _medianRgb(bgpix);
-  // 字色样本：core 里亮度离群（与 bg 亮度差 ≥40 或饱和度更高的簇）中位
-  final bgLum = bx.reduce((a, b) => a + b) ~/ bx.length;
-  final txtPix = <int>[];
-  for (var i = 0; i < core.length; i++) {
-    if ((core[i] - bgLum).abs() >= 40) {
-      txtPix.addAll([coreB[i * 3], coreB[i * 3 + 1], coreB[i * 3 + 2]]);
-    }
-  }
-  final txtMed = txtPix.length >= 10 ? _medianRgb(txtPix) : (0, 0, 0);
+  final txtMed = nTxt >= 10 ? _medianRgb(txtPix) : (0, 0, 0);
   return _SampleRow(bgMed.$1, bgMed.$2, bgMed.$3, txtMed.$1, txtMed.$2, txtMed.$3,
-      bx.length, txtPix.length);
+      nBg, nTxt);
+}
+
+// 与 ColorDrift.isSaturatedOrClipped 同口径（该类型 Task 2 才加）：带色相且任一通道夹断。
+bool _saturatedClipped(int r, int g, int b) {
+  if (r < 255 && g < 255 && b < 255) return false;
+  final mx = math.max(r, math.max(g, b));
+  final mn = math.min(r, math.min(g, b));
+  final s = mx == 0 ? 0.0 : (mx - mn) / mx;
+  return s > 0.15;
 }
 
 (int, int, int) _medianRgb(List<int> rgbs) {

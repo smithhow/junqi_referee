@@ -1,11 +1,11 @@
 {
   "params": {
-    "ar": 0.175046468401487,
-    "br": 138.66872676579925,
-    "ag": -0.1114123581336696,
-    "bg": 168.39501891551072,
-    "ab": 0.028450487429451,
-    "bb": 132.27129297075425
+    "ar": 0.28500000000000003,
+    "br": 134.81875,
+    "ag": 0.28500000000000003,
+    "bg": 118.84375,
+    "ab": 0.28500000000000003,
+    "bb": 100.58125
   },
   "prior": {
     "white": [
@@ -51,240 +51,380 @@
       "color": "blue",
       "n": 29,
       "rgb": [
-        124,
-        142,
-        123
+        167,
+        161,
+        177
       ],
-      "rg": 0.873,
-      "gb": 1.154,
-      "bg_ratio": 0.866,
-      "hue_median": 171.4,
-      "value_median": 126.0,
+      "rg": 1.037,
+      "gb": 0.91,
+      "bg_ratio": 1.099,
+      "hue_median": 205.1,
+      "value_median": 159.7,
       "overexposed_share": 0.0,
-      "warm_share": 0.345
+      "warm_share": 0.621
     },
     {
       "part": "bg",
       "color": "green",
       "n": 15,
       "rgb": [
-        151,
-        134,
-        110
+        133,
+        149,
+        122
       ],
-      "rg": 1.127,
-      "gb": 1.218,
-      "bg_ratio": 0.821,
-      "hue_median": 128.9,
-      "value_median": 126.0,
+      "rg": 0.893,
+      "gb": 1.221,
+      "bg_ratio": 0.819,
+      "hue_median": 145.3,
+      "value_median": 138.7,
       "overexposed_share": 0.0,
-      "warm_share": 0.533
+      "warm_share": 0.467
     },
     {
       "part": "bg",
       "color": "white",
       "n": 24,
       "rgb": [
-        168.0,
-        141.5,
-        140.5
+        194.0,
+        188.5,
+        195.0
       ],
-      "rg": 1.187,
-      "gb": 1.007,
-      "bg_ratio": 0.993,
-      "hue_median": 310.5,
-      "value_median": 151.0,
+      "rg": 1.029,
+      "gb": 0.967,
+      "bg_ratio": 1.034,
+      "hue_median": 281.4,
+      "value_median": 192.3,
       "overexposed_share": 0.0,
-      "warm_share": 0.875
+      "warm_share": 1.0
     },
     {
       "part": "bg",
       "color": "yellow",
       "n": 20,
       "rgb": [
-        155.5,
-        138.5,
+        183.5,
+        155.0,
         66.5
       ],
-      "rg": 1.123,
-      "gb": 2.083,
-      "bg_ratio": 0.48,
-      "hue_median": 48.7,
-      "value_median": 121.3,
+      "rg": 1.184,
+      "gb": 2.331,
+      "bg_ratio": 0.429,
+      "hue_median": 45.3,
+      "value_median": 134.2,
       "overexposed_share": 0.0,
-      "warm_share": 0.8
+      "warm_share": 1.0
     },
     {
       "part": "txt",
       "color": "green",
       "n": 20,
       "rgb": [
-        122.0,
-        139.0,
-        92.0
+        87.0,
+        79.0,
+        63.0
       ],
-      "rg": 0.878,
-      "gb": 1.511,
-      "bg_ratio": 0.662,
-      "hue_median": 62.4,
-      "value_median": 121.5,
+      "rg": 1.101,
+      "gb": 1.254,
+      "bg_ratio": 0.797,
+      "hue_median": 45.0,
+      "value_median": 75.8,
       "overexposed_share": 0.0,
-      "warm_share": 0.5
+      "warm_share": 0.7
     },
     {
       "part": "txt",
       "color": "red",
       "n": 24,
       "rgb": [
-        195.5,
-        194.0,
-        208.0
+        172.5,
+        73.0,
+        66.0
       ],
-      "rg": 1.008,
-      "gb": 0.933,
-      "bg_ratio": 1.072,
-      "hue_median": 240.0,
-      "value_median": 196.0,
+      "rg": 2.363,
+      "gb": 1.106,
+      "bg_ratio": 0.904,
+      "hue_median": 208.1,
+      "value_median": 95.8,
       "overexposed_share": 0.0,
-      "warm_share": 0.417
+      "warm_share": 0.792
     },
     {
       "part": "txt",
       "color": "white",
       "n": 29,
       "rgb": [
-        178,
-        184,
-        196
+        92,
+        79,
+        64
       ],
-      "rg": 0.967,
-      "gb": 0.939,
-      "bg_ratio": 1.065,
-      "hue_median": 228.7,
-      "value_median": 181.3,
+      "rg": 1.165,
+      "gb": 1.234,
+      "bg_ratio": 0.81,
+      "hue_median": 40.0,
+      "value_median": 80.0,
       "overexposed_share": 0.0,
-      "warm_share": 0.483
+      "warm_share": 0.931
     },
     {
       "part": "txt",
       "color": "yellow",
       "n": 15,
       "rgb": [
-        179,
-        176,
-        183
+        162,
+        100,
+        86
       ],
-      "rg": 1.017,
-      "gb": 0.962,
-      "bg_ratio": 1.04,
-      "hue_median": 205.7,
-      "value_median": 172.3,
+      "rg": 1.62,
+      "gb": 1.163,
+      "bg_ratio": 0.86,
+      "hue_median": 235.7,
+      "value_median": 99.7,
       "overexposed_share": 0.0,
-      "warm_share": 0.467
+      "warm_share": 0.533
     }
   ],
   "color_class_medians": {
     "yellow": [
-      168,
-      142,
-      84
+      179,
+      150,
+      72
     ],
     "green": [
-      151,
-      134,
-      104
+      97,
+      135,
+      90
     ],
     "blue": [
-      124,
-      142,
-      123
+      167,
+      161,
+      177
     ],
     "white": [
-      173,
-      157,
-      159
+      154,
+      96,
+      86
     ],
     "red": [
-      195.5,
+      172.5,
+      73.0,
+      66.0
+    ]
+  },
+  "bg_class_medians": {
+    "yellow": [
+      183.5,
+      155.0,
+      66.5
+    ],
+    "blue": [
+      167,
+      161,
+      177
+    ],
+    "white": [
       194.0,
-      208.0
+      188.5,
+      195.0
+    ],
+    "green": [
+      133,
+      149,
+      122
     ]
   },
   "fit_points": {
     "r": [
       [
         220,
-        168
-      ],
-      [
-        0,
-        151
+        183.5
       ],
       [
         20,
-        124
+        167
       ],
       [
         245,
-        173
+        194.0
       ],
       [
-        190,
-        195.5
+        0,
+        133
       ]
     ],
     "g": [
       [
         190,
-        142
-      ],
-      [
-        130,
-        134
+        155.0
       ],
       [
         60,
-        142
+        161
       ],
       [
         245,
-        157
+        188.5
       ],
       [
-        30,
-        194.0
+        130,
+        149
       ]
     ],
     "b": [
       [
         40,
-        84
-      ],
-      [
-        70,
-        104
+        66.5
       ],
       [
         200,
-        123
+        177
       ],
       [
         245,
-        159
+        195.0
       ],
       [
-        30,
-        208.0
+        70,
+        122
       ]
     ]
   },
+  "fit": {
+    "r": {
+      "a": 0.28500000000000003,
+      "b": 134.81875,
+      "notes": [
+        "shared-slope model (per-channel slope=0.1818 rejected; range=61.0, slope-ratio=4.18)"
+      ],
+      "residuals": [
+        14.02,
+        -26.48,
+        10.64,
+        1.82
+      ],
+      "rmse": 15.92,
+      "max_abs": 26.48,
+      "range": 61.0,
+      "identifiable": true
+    },
+    "g": {
+      "a": 0.28500000000000003,
+      "b": 118.84375,
+      "notes": [
+        "shared-slope model (per-channel slope=0.1346 rejected; range=39.5, slope-ratio=4.18)"
+      ],
+      "residuals": [
+        17.99,
+        -25.06,
+        0.17,
+        6.89
+      ],
+      "rmse": 15.8,
+      "max_abs": 25.06,
+      "range": 39.5,
+      "identifiable": true
+    },
+    "b": {
+      "a": 0.28500000000000003,
+      "b": 100.58125,
+      "notes": [
+        "shared-slope model (per-channel slope=0.5625 rejected; range=128.5, slope-ratio=4.18)"
+      ],
+      "residuals": [
+        45.48,
+        -19.42,
+        -24.59,
+        -1.47
+      ],
+      "rmse": 27.63,
+      "max_abs": 45.48,
+      "range": 128.5,
+      "identifiable": true
+    }
+  },
+  "model": "shared-slope(additive-white)",
+  "slope_ratio": 4.179,
+  "validation": [
+    {
+      "color": "blue",
+      "captured": [
+        167,
+        161,
+        177
+      ],
+      "derived": [
+        112.9,
+        147.9,
+        255.0
+      ],
+      "h": 225.2,
+      "s": 0.557,
+      "v": 1.0,
+      "band": "190<=h<270",
+      "ok": true
+    },
+    {
+      "color": "green",
+      "captured": [
+        133,
+        149,
+        122
+      ],
+      "derived": [
+        0.0,
+        105.8,
+        75.2
+      ],
+      "h": 162.6,
+      "s": 1.0,
+      "v": 0.415,
+      "band": "80<=h<190",
+      "ok": true
+    },
+    {
+      "color": "white",
+      "captured": [
+        194.0,
+        188.5,
+        195.0
+      ],
+      "derived": [
+        207.7,
+        244.4,
+        255.0
+      ],
+      "h": 193.4,
+      "s": 0.186,
+      "v": 1.0,
+      "band": "v>0.70 & s<0.25",
+      "ok": true
+    },
+    {
+      "color": "yellow",
+      "captured": [
+        183.5,
+        155.0,
+        66.5
+      ],
+      "derived": [
+        170.8,
+        126.9,
+        0.0
+      ],
+      "h": 44.6,
+      "s": 1.0,
+      "v": 0.67,
+      "band": "15<=h<80",
+      "ok": true
+    }
+  ],
+  "validation_all_ok": true,
   "verdict": {
     "call": "暖移为主（R>G 占比高，通道未大量夹断）",
     "max_overexposed_share": 0.0,
     "notes": [
-      "白底: n=24 RGB=[168.0, 141.5, 140.5] R/G=1.187 过曝占比=0.00 暖占比(R>G)=0.88",
-      "白字: n=29 RGB=[178, 184, 196] R/G=0.967 过曝占比=0.00 暖占比=0.48",
-      "绿底: n=15 RGB=[151, 134, 110] G/B=1.218 过曝占比=0.00"
+      "白底: n=24 RGB=[194.0, 188.5, 195.0] R/G=1.029 过曝占比=0.00 暖占比(R>G)=1.00",
+      "白字: n=29 RGB=[92, 79, 64] R/G=1.165 过曝占比=0.00 暖占比=0.93",
+      "绿底: n=15 RGB=[133, 149, 122] G/B=1.221 过曝占比=0.00"
     ]
   }
 }

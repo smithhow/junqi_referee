@@ -2,5 +2,5 @@
 import 'piece_drift.dart';
 
 const kDriftParams = DriftParams(
-  ar: 0.175046, br: 138.668727, ag: -0.111412, bg: 168.395019, ab: 0.028450, bb: 132.271293,
+  ar: 0.285000, br: 134.818750, ag: 0.285000, bg: 118.843750, ab: 0.285000, bb: 100.581250,
 );
