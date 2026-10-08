@@ -106,6 +106,8 @@ class ColorDetectorConfig {
   static const double glareSLow = 0.15;
   // 过曝：任意接近纯白
   static const double overExposedV = 0.92;
+  // 反漂移只修彩色像素的色相；近中性白/灰像素走基线规则，避免中性被反推出色相
+  static const double kDeDriftMinSaturation = 0.15;
 }
 
 class ColorDetector {
@@ -1145,7 +1147,11 @@ class ColorDetector {
     final de = <HSVColor>[];
     for (final c in colors) {
       if (ColorDrift.isSaturatedOrClipped(c)) continue; // 带色相且夹断：不可靠反漂移，剔出投票
-      de.add(ColorDrift.inDomain(c) ? ColorDrift.deDrift(c) : c); // 暗于截距的暗墨迹保持原值，不外推
+      if (ColorDrift.inDomain(c) && c.s > ColorDetectorConfig.kDeDriftMinSaturation) {
+        de.add(ColorDrift.deDrift(c)); // 彩色像素：反漂移修色相
+      } else {
+        de.add(c); // 暗墨迹或近中性白/灰：保持原值（不外推、不反推出色相）
+      }
     }
     final result = ColorClassifier.classify(de);
     _logColorVote(colors, result);
