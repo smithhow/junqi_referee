@@ -8,6 +8,7 @@ import '../models/piece_color.dart';
 import '../utils/text_region_utils.dart';
 import 'seam_detector.dart';
 import 'color_classifier.dart';
+import 'piece_drift.dart';
 
 class PieceColorAnalysis {
   /// 鏂囧瓧棰滆壊锛堢孩瀛?榛戝瓧/钃濆瓧绛夛級
@@ -1140,7 +1141,13 @@ class ColorDetector {
   ///   鍙湁"浣庨ケ鍜屽害 + 浠绘剰浜害"鐨勫儚绱犳墠绠楅粦鑹?鐏拌壊/鐧借壊鍣偣銆?
   /// - 绾?钃濆ⅷ姘村湪甯歌鍏夌収涓?v 杈冮珮锛? 0.5锛夛紝鍘熸湰灏辫蛋閫氫簡鑹茬浉鍒嗘敮锛岃涓轰笉鍙樸€?
   _ColorVoteResult _classifyColors(List<HSVColor> colors) {
-    final result = ColorClassifier.classify(colors);
+    // 反漂移只作用于"颜色命名"，不改动底/字分离（分离在 k-means，用原始像素）。
+    final de = <HSVColor>[];
+    for (final c in colors) {
+      if (ColorDrift.isSaturatedOrClipped(c)) continue; // 带色相且夹断：不可靠反漂移，剔出投票
+      de.add(ColorDrift.inDomain(c) ? ColorDrift.deDrift(c) : c); // 暗于截距的暗墨迹保持原值，不外推
+    }
+    final result = ColorClassifier.classify(de);
     _logColorVote(colors, result);
     return _ColorVoteResult(winner: result.winner, votes: result.votes);
   }

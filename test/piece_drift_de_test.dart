@@ -40,4 +40,14 @@ void main() {
       expect(ColorDrift.isSaturatedOrClipped(HSVColor.fromRgb(200, 180, 100)), isFalse);
     });
   });
+
+  group('inDomain', () {
+    test('亮像素在所有截距之上 → 在有效域内', () {
+      expect(ColorDrift.inDomain(forward(245, 245, 245), params: p), isTrue);
+    });
+    test('暗于截距的暗墨迹 → 不在有效域内', () {
+      expect(ColorDrift.inDomain(HSVColor.fromRgb(30, 30, 30), params: p), isFalse);
+      expect(ColorDrift.inDomain(HSVColor.fromRgb(57, 80, 64), params: p), isFalse);
+    });
+  });
 }

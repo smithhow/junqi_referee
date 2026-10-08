@@ -46,4 +46,11 @@ class ColorDrift {
     if ((p.r >= 255 || p.g >= 255 || p.b >= 255) && p.s > 0.15) return true;
     return false;
   }
+
+  /// 模型有效域：所有通道都在其加白截距之上（此时反变换 (cap-b)/a 非负，不是外推）。
+  /// 暗于截距的像素（暗墨迹）不满足模型假设，不应反漂移。
+  static bool inDomain(HSVColor p, {DriftParams? params}) {
+    final d = params ?? kDriftParams;
+    return p.r >= d.br && p.g >= d.bg && p.b >= d.bb;
+  }
 }
