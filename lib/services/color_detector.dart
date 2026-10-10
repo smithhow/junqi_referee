@@ -114,6 +114,60 @@ class ColorDetector {
 
   /// 是否保存调试图片（带标注框线）
   bool saveDebugImages = true;
+
+  /// [诊断专用] 颜色管线探针汇聚点。默认 null = 关闭，零行为影响。
+  ///
+  /// 非 null 时，[analyzeColor] 的 quad 分支会通过它吐出中间量
+  /// （采样像素数、簇中位数、反漂移后中位数、投票与胜出），供设备端探针打印。
+  /// **只读诊断，不改动任何控制流/阈值/输出。**
+  static void Function(String)? debugSink;
+
+  void _diag(String s) {
+    final sink = debugSink;
+    if (sink != null) sink(s);
+  }
+
+  static String _fmtRectDiag(Rect r) =>
+      '${_n(r.left)},${_n(r.top)},${_n(r.right)},${_n(r.bottom)}';
+
+  /// [诊断专用] 一组 HSVColor 的逐通道中位数 RGB。
+  static (int, int, int) _medianRgbOf(List<HSVColor> xs) {
+    if (xs.isEmpty) return (0, 0, 0);
+    final r = xs.map((c) => c.r).toList()..sort();
+    final g = xs.map((c) => c.g).toList()..sort();
+    final b = xs.map((c) => c.b).toList()..sort();
+    int m(List<int> a) => a[(a.length - 1) ~/ 2];
+    return (m(r), m(g), m(b));
+  }
+
+  /// [诊断专用] 复刻 [_classifyColors] 的单像素反漂移门（供中位代表像素用）。
+  static HSVColor _deDriftOne(HSVColor c) {
+    if (ColorDrift.isSaturatedOrClipped(c)) return c;
+    if (ColorDrift.inDomain(c) &&
+        c.s > ColorDetectorConfig.kDeDriftMinSaturation) {
+      return ColorDrift.deDrift(c);
+    }
+    return c;
+  }
+
+  /// [诊断专用] 复刻 [_classifyColors] 喂给分类器的像素列表。
+  static List<HSVColor> _deDriftAll(List<HSVColor> colors) {
+    final de = <HSVColor>[];
+    for (final c in colors) {
+      if (ColorDrift.isSaturatedOrClipped(c)) continue;
+      if (ColorDrift.inDomain(c) &&
+          c.s > ColorDetectorConfig.kDeDriftMinSaturation) {
+        de.add(ColorDrift.deDrift(c));
+      } else {
+        de.add(c);
+      }
+    }
+    return de;
+  }
+
+  static String _fmtVotesDiag(Map<PieceColor, int> v) =>
+      'r${v[PieceColor.red]} b${v[PieceColor.blue]} g${v[PieceColor.green]} '
+      'y${v[PieceColor.yellow]} k${v[PieceColor.black]} w${v[PieceColor.white]}';
   /// 鍒嗘瀽妫嬪瓙棰滆壊銆?
   /// [imagePath] - 瀹屾暣鍥惧儚璺緞
   /// [textRegion] - OCR璇嗗埆鍑虹殑鏂囧瓧鍖哄煙
@@ -344,12 +398,35 @@ class ColorDetector {
                 debugPrint('ColorDetector: bg color=$bgColor (${bgHSV.length} px quad-shrink)');
               }
             }
+
+            // [诊断专用] quad 分支全链路转储（仅 debugSink != null 时触发）。
+            if (debugSink != null) {
+              final tm = _medianRgbOf(textHSV);
+              final bm = _medianRgbOf(bgHSV);
+              final tmDe = _deDriftOne(HSVColor.fromRgb(tm.$1, tm.$2, tm.$3));
+              final bmDe = _deDriftOne(HSVColor.fromRgb(bm.$1, bm.$2, bm.$3));
+              final tv = ColorClassifier.classify(_deDriftAll(textHSV));
+              final bv = ColorClassifier.classify(_deDriftAll(bgHSV));
+              _diag('path=quad|scanPx=${scanPixels.length}'
+                  '|textN=${textHSV.length}|bgN=${bgHSV.length}');
+              _diag('quad|eff=${_fmtRectDiag(effectiveRegion)}'
+                  '|scanQuad=${_fmtPoints(scanQuad)}'
+                  '|tightQuad=${_fmtPoints(tightQuad)}');
+              _diag('textMed=${tm.$1},${tm.$2},${tm.$3}'
+                  '|bgMed=${bm.$1},${bm.$2},${bm.$3}|captured');
+              _diag('textDe=${tmDe.r},${tmDe.g},${tmDe.b}'
+                  '|bgDe=${bmDe.r},${bmDe.g},${bmDe.b}|dedrifted');
+              _diag('text=${textColor.name}|bg=${bgColor.name}'
+                  '|textVotes=[${_fmtVotesDiag(tv.votes)}]'
+                  '|bgVotes=[${_fmtVotesDiag(bv.votes)}]');
+            }
           }
         }
       }
 
       // ========== 方案 B：k-means 回退（无 cornerPoints 或收缩失败） ==========
       if (tightQuad == null) {
+        _diag('path=fallback'); // [诊断专用]
         // k-means 像素收集：先用 effectiveRegion 作为扫描范围（单颗棋子）
         Rect scanRect = effectiveRegion;
 
