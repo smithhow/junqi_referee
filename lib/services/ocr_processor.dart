@@ -12,6 +12,7 @@ import '../services/piece_detector.dart';
 import '../services/seam_detector.dart';
 import '../utils/char_knowledge.dart';
 import '../utils/rank_mapping.dart';
+import '../utils/rank_voting.dart';
 import '../utils/text_region_utils.dart';
 
 /// 单张照片的 OCR + 颜色分析结果
@@ -380,8 +381,8 @@ class OcrProcessor {
           // 绿块识别营长常不稳定（有时只读出"营"/"长"单字或"司长"误读），
           // 投票聚合能选出多数一致的结果，避免被最长文本误导。
           final shrinkResults = <String>[];
+          final allTrialTexts = <String>[];
           final rankVotes = <Rank, int>{};
-          final rankScore = <Rank, int>{};
           for (final trial in [
             (region: r.boundingBox, label: 'full'),
             (region: r.boundingBox, label: 's15'),
@@ -397,39 +398,25 @@ class OcrProcessor {
               final cleaned = CharDeduction.filterToKnownChars(o.text);
               if (cleaned.isNotEmpty) {
                 t += cleaned;
-                // 每个候选文本独立投票
-                final rk = cleaned.isNotEmpty
-                    ? RankMapping.fromText(cleaned)
-                    : Rank.unknown;
+                allTrialTexts.add(o.text);
+                // 每个候选文本独立计数（仅用于日志展示票数分布）
+                final rk = RankMapping.fromText(cleaned);
                 if (rk != Rank.unknown) {
                   rankVotes[rk] = (rankVotes[rk] ?? 0) + 1;
-                  // 精确匹配（cleaned==rank.label）权重更高
-                  if (cleaned == rk.label) {
-                    rankScore[rk] = (rankScore[rk] ?? 0) + 3;
-                  } else {
-                    rankScore[rk] = (rankScore[rk] ?? 0) + 1;
-                  }
                 }
               }
             }
             shrinkResults.add('${trial.label}="$t"');
           }
-          // 投票选出军衔：优先精确匹配权重，其次票数
-          Rank? votedRank;
-          int bestScore = 0;
-          for (final entry in rankScore.entries) {
-            if (entry.value > bestScore) { bestScore = entry.value; votedRank = entry.key; }
-          }
-          if (votedRank == null) {
-            for (final entry in rankVotes.entries) {
-              if (entry.value > bestScore) { bestScore = entry.value; votedRank = entry.key; }
-            }
-          }
+          // 投票选出军衔：复用 rank_voting 的多试次加权投票（cleaned==label 记 3 分，
+          // 否则记 1 分，取分高者、平局取先出现）。含 isValidTextForAnyRank 门，
+          // 与生产三重门同口径。
+          final votedRank = voteRankFromTexts(allTrialTexts);
           await _writeColorBlockLog('block[${r.dominantColor.label}] ${r.boundingBox} '
               'trials=${shrinkResults.join(",")} '
               'votes=${rankVotes.entries.map((e) => "${e.key.label}:${e.value}").join(",")} '
-              '-> ${votedRank?.label ?? "未知"}');
-          if (votedRank == null || map.containsKey(votedRank)) continue;
+              '-> ${votedRank.label}');
+          if (votedRank == Rank.unknown || map.containsKey(votedRank)) continue;
           final blockRank = votedRank;
           final blockText = r.dominantColor.label;
 

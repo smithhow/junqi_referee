@@ -6,6 +6,7 @@ import 'dart:ui';
 import '../models/rank.dart';
 import '../utils/char_knowledge.dart';
 import '../utils/rank_mapping.dart';
+import '../utils/rank_voting.dart';
 import 'line_detector.dart';
 import 'ocr_service.dart';
 
@@ -479,21 +480,28 @@ class PieceLocator {
         (box.right + pad).clamp(0, origW.toDouble()),
         (box.bottom + pad).clamp(0, origH.toDouble()),
       );
-      List<RecognizedText> out;
-      try {
-        out = await _ocr.processImageRegion(imagePath, scan);
-      } catch (_) {
-        continue;
+      // 每候选：3 试次 OCR（shrinkRatio 0/0.15/0.25），把每试次的候选文本全部
+      // 丢给 voteRankFromTexts 投票；hasValidRank 过滤掉无需入读的噪音文本
+      // （与生产三重门一致，hasValidRank 保留）。
+      final trials = [0.0, 0.15, 0.25];
+      final rawTexts = <String>[];
+      for (final sh in trials) {
+        List<RecognizedText> out;
+        try {
+          out = await _ocr.processImageRegion(imagePath, scan, shrinkRatio: sh);
+        } catch (_) {
+          continue;
+        }
+        for (final o in out) {
+          if (hasValidRank(o.text)) rawTexts.add(o.text);
+        }
       }
-      for (final o in out) {
-        if (!hasValidRank(o.text)) continue;
-        // "是否有效"由 hasValidRank 说了算；拿到 rank 时再走同一清洗 + 映射。
-        final rk = RankMapping.fromText(CharDeduction.filterToKnownChars(o.text));
-        // 返回的 rect 也换算回原图坐标，与原图同系
-        confirmed.add(LocatedPiece(
-            rect: _rectScaled(r, back), rawText: o.text, rank: rk));
-        break;
-      }
+      final rk = voteRankFromTexts(rawTexts);
+      if (rk == Rank.unknown) continue;
+      confirmed.add(LocatedPiece(
+          rect: _rectScaled(r, back),
+          rawText: bestRawFromTexts(rawTexts, rk),
+          rank: rk));
     }
     _log('PieceLocator: ${confirmed.length} confirmed pieces');
 
