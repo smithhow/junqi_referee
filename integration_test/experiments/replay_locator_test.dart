@@ -6,10 +6,14 @@ import 'package:integration_test/integration_test.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:junqi_referee/services/color_detector.dart';
 import 'package:junqi_referee/services/ocr_service.dart';
-import 'package:junqi_referee/services/ocr_processor.dart';
 import 'package:junqi_referee/services/piece_locator.dart';
 
 /// A/B 实验组：用定位器给出的两颗棋子，替代整图 OCR 的分割结果。
+///
+/// 颜色走定位器 quad 路径（`analyzeColor` + 各自角点），并做**轮廓互斥采样**：
+/// 分析一颗时把另一颗已定位轮廓作为 `siblingQuads` 传入，剔除落在其内的像素，
+/// 避免重叠矩形互相污染底色/文字色（`processPhoto` 的 locatorMode 颜色路径
+/// 就是同样的 quad analyzeColor，无后续覆盖，故此口径等同端到端）。
 ///
 /// 输出与 replay_all_test.dart 同格式（REPLAY|name|n=..|rank/bg/text,...），
 /// 以便直接用 tools/replay_verify.ps1 核验。
@@ -28,46 +32,39 @@ void main() {
 
     final ocr = OcrService();
     final color = ColorDetector()..saveDebugImages = false;
-    final proc = OcrProcessor(colorDetector: color, ocrService: ocr, log: (_) {});
     final locator = PieceLocator(ocr: ocr, log: (_) {});
-
-    OcrProcessor.debugUsePieceLocator = true;
 
     for (final f in files) {
       final name = f.uri.pathSegments.last;
       try {
-        final codec = await ui.instantiateImageCodec(await f.readAsBytes());
-        final frame = await codec.getNextFrame();
-        final w = frame.image.width, h = frame.image.height;
-
         final located = await locator.locate(f.path);
 
-        // 把定位出的两颗交给现有的"颜色 + 裁决"逻辑：
-        // 用定位框作为 OCR 结果喂进 processPhoto（debugUsePieceLocator=true
-        // 时 processPhoto 只做颜色 + 军衔，不再自行取块/拆分）。
-        final blocks = located.map((p) {
+        final desc = <String>[];
+        for (var i = 0; i < located.length; i++) {
+          final p = located[i];
           final cs = p.rect.corners();
-          return RecognizedText(
-            text: p.rawText,
-            boundingBox: _bbox(p.rect),
-            cornerPoints: cs.map((c) => ui.Offset(c.$1, c.$2)).toList(),
-            confidence: 1.0,
-          );
-        }).toList();
+          final corners = cs.map((c) => ui.Offset(c.$1, c.$2)).toList();
+          final bbox = _bbox(p.rect);
 
-        final res = await proc.processPhoto(
-          imagePath: f.path,
-          photoIdx: 0,
-          ocrResults: blocks,
-          imageWidth: w,
-          imageHeight: h,
-        );
-        final desc = res.pieces
-            .map((p) =>
-                '${p.rank.name}/${p.colorAnalysis.bgColor.name}/${p.colorAnalysis.textColor.name}')
-            .join(',');
+          // 其余已定位棋子作为兄弟轮廓（每颗 = 其 4 个定向角点）。
+          final siblingQuads = <List<ui.Offset>>[];
+          for (var j = 0; j < located.length; j++) {
+            if (j == i) continue;
+            final q = located[j];
+            siblingQuads.add(
+                q.rect.corners().map((c) => ui.Offset(c.$1, c.$2)).toList());
+          }
+
+          final analysis = await color.analyzeColor(
+            f.path,
+            bbox,
+            cornerPoints: corners,
+            siblingQuads: siblingQuads.isEmpty ? null : siblingQuads,
+          );
+          desc.add('${p.rank.name}/${analysis.bgColor.name}/${analysis.textColor.name}');
+        }
         // ignore: avoid_print
-        print('REPLAY|$name|n=${res.pieces.length}|$desc');
+        print('REPLAY|$name|n=${located.length}|${desc.join(',')}');
       } catch (e) {
         // ignore: avoid_print
         print('REPLAY|$name|ERROR|$e');

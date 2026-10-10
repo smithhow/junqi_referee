@@ -177,6 +177,7 @@ class ColorDetector {
     Rect textRegion, {
     List<Offset>? cornerPoints,
     List<Rect>? siblingTextRegions,
+    List<List<Offset>>? siblingQuads,
     Offset? adjacentPieceCenter,
     Offset? thisPieceCenter,
     Offset? charCenter1,
@@ -321,6 +322,9 @@ class ColorDetector {
               // 限制扫描范围到单颗棋子区域（effectiveRegion），
               // 避免 subCorners 覆盖两颗棋子导致扫描混合
               if (!effectiveRegion.contains(mp)) continue;
+              // 轮廓互斥采样：跳过落在"另一颗已定位棋子轮廓"内的像素，
+              // 否则位置重叠的两颗棋子会把彼此底色/文字色互相污染。
+              if (_inAnySiblingQuad(mp, siblingQuads)) continue;
 
               // 接缝裁剪：跳过属于对面棋子的像素
               if (seamLine != null && !_isOnOwnSideOfSeam(mp, seamLine, referenceRect: textRegion)) continue;
@@ -665,7 +669,8 @@ class ColorDetector {
       //     无条件接管(采用)        底色 88% 字色 92% 全对 88%
       // 曾试过"只在 primary 不自洽时接管"，结果反而更差并让 4 张已认对的图回归。
       final recovered =
-          _recoverByHue(buffer, width, height, hueRegion, whiteMassIsText: coloredOwnsBorder);
+          _recoverByHue(buffer, width, height, hueRegion,
+              whiteMassIsText: coloredOwnsBorder, siblingQuads: siblingQuads);
       if (recovered != null) {
         textColor = recovered.textColor;
         bgColor = recovered.bgColor;
@@ -1605,8 +1610,16 @@ class ColorDetector {
   /// 用于处理"底色和文字色亮度接近但色相不同"的棋子（如黄底绿字）。
   ({PieceColor textColor, PieceColor bgColor})? _recoverByHue(
       Uint8List buffer, int width, int height, Rect region,
-      {bool whiteMassIsText = false}) {
-    final allPixels = _collectPixelsInRect(buffer, width, height, region, step: 1);
+      {bool whiteMassIsText = false,
+      List<List<Offset>>? siblingQuads}) {
+    final collected = _collectPixelsInRect(buffer, width, height, region, step: 1);
+    // 轮廓互斥采样：剔除落在"另一颗已定位棋子轮廓"内的像素，
+    // 短边相接时色相分离区域常混入相邻棋子底色，导致整段反转。
+    final allPixels = (siblingQuads == null || siblingQuads.isEmpty)
+        ? collected
+        : collected
+            .where((p) => !_inAnySiblingQuad(Offset(p.x.toDouble(), p.y.toDouble()), siblingQuads))
+            .toList();
     if (allPixels.length < 20) return null;
 
     // 把像素分成两群：
@@ -1874,6 +1887,17 @@ class ColorDetector {
       }
     }
     return true;
+  }
+
+  /// 判断点是否落在任一兄弟棋子轮廓内（轮廓互斥采样用）。
+  /// [quads] 为各兄弟棋子的 4 个定向角点；null/空/角点不足时返回 false。
+  bool _inAnySiblingQuad(Offset p, List<List<Offset>>? quads) {
+    if (quads == null) return false;
+    for (final quad in quads) {
+      if (quad.length < 4) continue;
+      if (_pointInQuad(p, quad)) return true;
+    }
+    return false;
   }
 
   /// 取四边形上边（TL→TR）方向作为 X 轴单位向量。
