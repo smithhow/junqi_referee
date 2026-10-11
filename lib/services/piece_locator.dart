@@ -441,8 +441,9 @@ class PieceLocator {
       return [];
     }
 
-    final gray = toGray(rgba, w, h);
-    final grad = sobelGradients(gray, w, h);
+    // 逐通道颜色梯度：能抓住以**色差**为主的边（如两枚相贴棋子的接缝），
+    // 灰度 Sobel 会漏掉它。其余流程（候选/打分/去重/配对）不变。
+    final grad = sobelGradientsColor(rgba, w, h);
 
     final lines = detectLines(grad, w, h);
     _log('PieceLocator: ${lines.length} lines @${w}x$h');
