@@ -73,9 +73,22 @@ class RectCandidate {
 
 /// 由直线段构造矩形候选。
 ///
-/// 判据（用户口述的"找像"）：两条平行线 + 垂直的两条平行线。
-/// 这里在 [LineSegment] 的角度上做：任取两组线 `(a1,a2)` 与 `(b1,b2)`，
-/// 若 a 组方向与 b 组方向近似垂直，且各自两条线近似平行，则四线围成一矩形。
+/// 判据（用户口述的"找像"）：一颗棋子 = 一对平行边 + 垂直的一对平行边围成的
+/// 紧致格。任取两组线 `(a1,a2)` 与 `(b1,b2)`，若 a 组方向与 b 组方向近似垂直、
+/// 且各自两条线近似平行，则四线围成一矩形。**候选生成保持全枚举**——正确紧致格
+/// 与"两子并集"都产自这里；并集的剔除不能放在这一层，见 [dropContainers] 及
+/// [PieceLocator.locate] 里的调用点。
+///
+/// 为什么不能在这一层按"并集=容器"剔除：实测诊断
+/// （`.superpowers/.../diag-cands.md` + `test/diag_cands_test.dart` 的线端点转储）显示
+/// 真棋子**内部**常有同族边线——文字笔画/反光/卡面压痕形成与真边同长的平行线
+/// （CAP4736 的 ρ=27.6/64.0 落在子格内部 s 区间、ρ=64.0 贯穿整子，把子格平铺成
+/// 两块 56%/44%；CAP5477 的 ρ=241.3/320.1 长 89px 与真边等长）。于是"ρ 相邻成对"
+/// "内含 ≥25% 单胞"“被 ≥2 胞平铺”三种几何判据在原始候选层都会把正确紧致格一并
+/// 杀掉（已逐一遍历：CAP4736/CAP5477 的 69×110/78×102/72.8×103.9 紧致格实测消失）。
+/// 并集↔紧致格在原始候选层几何上**不可分**；唯一无歧义的区分点在 OCR 确认之后：
+/// 并集读得出完整军衔，而子格内部的字区胞（部分笔画）确认不了军衔，不会进入
+/// `confirmed`。故并集剔除放在 [dropContainers]（对已确认列表执行）。
 ///
 /// 纯几何，**不涉及颜色**。所有长度阈值为绝对像素（调用方按工作分辨率给）。
 ///
@@ -124,6 +137,73 @@ List<RectCandidate> candidateRects(
   return out;
 }
 
+/// 最紧致格判据的**最终关口**：剔除"容器"格。
+///
+/// 规则：若候选 `r` 的四边形几乎完全装下（[_quadInside]，四角点全在 `r` 内）另一个
+/// 候选胞 `inner`，且 `inner` 的面积占 `r` 的 [minInnerFrac]~[maxInnerFrac]（显著小
+/// 于 `r` 又足够大），则 `r` 不是"不含其它棋子胞的最紧致格"，被剔除。这专治两子
+/// "并集"格：并集恰好按一颗子（~50% 面积、完全内含）被识别为容器并清除；真正更大
+/// 的容器（子只占 ~20%+）同样被清。而真正的单颗紧致格之间两两重叠度 ≤0.35
+/// （`bestPair` 的 IoU 门实测），互不内含，全部保留。
+///
+/// **必须作用在 OCR 确认之后**（[PieceLocator.locate] 在 [bestPair] 前调用）：
+/// 原始候选里子格内部还有字区胞（占子格 30~44%、完全内含），但它们读不出完整
+/// 军衔、进不了 `confirmed`，所以在确认集里只有"并集↔紧致子"这类真的内含关系
+/// 存在，这里剔除并集是安全且无歧义的。
+List<RectCandidate> dropContainers(
+  List<RectCandidate> rs, {
+  double minInnerFrac = 0.2,
+  double maxInnerFrac = 2.0 / 3.0,
+}) {
+  final kept = <RectCandidate>[];
+  for (final r in rs) {
+    var containsCell = false;
+    for (final inner in rs) {
+      if (identical(inner, r)) continue;
+      if (inner.area < r.area * minInnerFrac) continue;
+      if (inner.area >= r.area * maxInnerFrac) continue;
+      if (_quadInside(inner, r)) {
+        containsCell = true;
+        break;
+      }
+    }
+    if (!containsCell) kept.add(r);
+  }
+  return kept;
+}
+
+/// [inner] 的四个角点是否全部落在 [outer] 的凸四边形内（容差为 [tolFrac]×outer 短边）。
+///
+/// 用凸多边形的叉积符号判定（角点顺序 [RectCandidate.corners] 为一致的
+/// 左上→右上→右下→左下）。为什么不用包围盒：候选可旋转，旋转格的 bbox 有
+/// 观景 padding，bbox 内含判定会漏判真内含关系；角点判定与旋转无关、对凸四边形
+/// 精确。为什么要有容差：紧致子与并集格可能由**不同**的检出线围成（密度/角度
+/// 量化的极小差异），子角点会比并集边外凸亚像素~几像素（实测 CAP4736 右子角点
+/// 外凸 0.1px、可能更大）；容差按 outer 短边比例取（工作/原图坐标分辨率无关，
+/// 调用方在**原图坐标**下执行 dropContainers）。比例上限由"两子间距"约束：相邻
+/// 子沿接缝方向的角点距 ~半子宽（远大于 8% 短边），不会把子误认为内含另一子。
+bool _quadInside(RectCandidate inner, RectCandidate outer, {double tolFrac = 0.08}) {
+  final tol = tolFrac * math.min(outer.sideA, outer.sideB);
+  final q = outer.corners();
+  for (final c in inner.corners()) {
+    if (!_pointInQuadTol(c, q, tol)) return false;
+  }
+  return true;
+}
+
+/// 点是否在凸四边形内：到每条边的**有符号距离** ≥ -[tol]（容差放行近边/亚像素外凸）。
+bool _pointInQuadTol((double, double) p, List<(double, double)> q, double tol) {
+  for (var i = 0; i < 4; i++) {
+    final a = q[i], b = q[(i + 1) % 4];
+    final ex = b.$1 - a.$1, ey = b.$2 - a.$2;
+    final cross = ex * (p.$2 - a.$2) - ey * (p.$1 - a.$1);
+    final len = math.sqrt(ex * ex + ey * ey);
+    if (len < 1e-9) continue;
+    if (cross / len < -tol) return false;
+  }
+  return true;
+}
+
 double _angDiff(double a, double b) {
   var d = (a - b).abs() % 180.0;
   if (d > 90) d = 180 - d;
@@ -170,11 +250,63 @@ List<LineSegment> selectLinesForRects(List<LineSegment> lines, {int maxLines = 4
   return (x, y);
 }
 
+/// 四边各自的"落在强边缘且方向一致"的采样命中比例（长度恒为 4）。
+///
+/// 与 [edgeSupport] 同一套邻域搜索口径，只是**按边分别统计**，供分数层的
+/// "手指遮挡容差"判定用：若恰好一条边弱、其余三条强，则该条边的低支持
+/// 不应把整颗棋子判死（见 [scoreRect]）。
+List<double> edgeHitRatios(
+  RectCandidate r,
+  Gradients g,
+  int w,
+  int h, {
+  double magThreshold = 48,
+  double angleTolDeg = 20,
+  int searchRadius = 3,
+}) {
+  final cs = r.corners();
+  final ratios = <double>[];
+  for (var e = 0; e < 4; e++) {
+    final p0 = cs[e];
+    final p1 = cs[(e + 1) % 4];
+    final dx = p1.$1 - p0.$1;
+    final dy = p1.$2 - p0.$2;
+    final len = math.sqrt(dx * dx + dy * dy);
+    final steps = math.max(8, len ~/ 3);
+    // 该边方向（模 180）
+    var edgeAng = math.atan2(dy, dx) * 180.0 / math.pi % 180.0;
+    if (edgeAng < 0) edgeAng += 180.0;
+    var hit = 0;
+    for (var s = 0; s < steps; s++) {
+      final t = s / (steps - 1);
+      final x0 = (p0.$1 + dx * t).round();
+      final y0 = (p0.$2 + dy * t).round();
+      // 在 ±searchRadius 邻域内找最强且方向一致者
+      var ok = false;
+      for (var oy = -searchRadius; oy <= searchRadius && !ok; oy++) {
+        for (var ox = -searchRadius; ox <= searchRadius; ox++) {
+          final x = x0 + ox, y = y0 + oy;
+          if (x < 0 || y < 0 || x >= w || y >= h) continue;
+          final i = y * w + x;
+          if (g.mag[i] < magThreshold) continue;
+          if (_angDiff(g.lineAngleDeg[i], edgeAng) <= angleTolDeg) {
+            ok = true;
+            break;
+          }
+        }
+      }
+      if (ok) hit++;
+    }
+    ratios.add(steps == 0 ? 0 : hit / steps);
+  }
+  return ratios;
+}
+
 /// 四条边落在**强边缘且方向一致**的采样比例 —— 即用户说的"强边界"。
 ///
-/// 沿每条边等距采样；在每个采样点的 **±[searchRadius] 邻域**内取最强梯度像素，
-/// 若其 `mag >= magThreshold` 且线段方向与这条边的方向差在 [angleTolDeg] 内，记为命中。
-/// 返回四边命中的总比例。
+/// 四边命中比例的平均。沿每条边等距采样；在每个采样点的 **±[searchRadius] 邻域**内
+/// 取最强梯度像素，若其 `mag >= magThreshold` 且线段方向与这条边的方向差在
+/// [angleTolDeg] 内，记为命中。
 ///
 /// **为什么必须做邻域搜索（不是可选优化）**：
 /// 上游直线检测有量化误差——法线角桶宽 5°（±2.5°）、rho 桶 3px。
@@ -195,64 +327,53 @@ double edgeSupport(
   double angleTolDeg = 20,
   int searchRadius = 3,
 }) {
-  final cs = r.corners();
-  var hit = 0, total = 0;
-  for (var e = 0; e < 4; e++) {
-    final p0 = cs[e];
-    final p1 = cs[(e + 1) % 4];
-    final dx = p1.$1 - p0.$1;
-    final dy = p1.$2 - p0.$2;
-    final len = math.sqrt(dx * dx + dy * dy);
-    final steps = math.max(8, len ~/ 3);
-    // 该边方向（模 180）
-    var edgeAng = math.atan2(dy, dx) * 180.0 / math.pi % 180.0;
-    if (edgeAng < 0) edgeAng += 180.0;
-    for (var s = 0; s < steps; s++) {
-      final t = s / (steps - 1);
-      final x0 = (p0.$1 + dx * t).round();
-      final y0 = (p0.$2 + dy * t).round();
-      total++;
-      // 在 ±searchRadius 邻域内找最强且方向一致者
-      var ok = false;
-      for (var oy = -searchRadius; oy <= searchRadius && !ok; oy++) {
-        for (var ox = -searchRadius; ox <= searchRadius; ox++) {
-          final x = x0 + ox, y = y0 + oy;
-          if (x < 0 || y < 0 || x >= w || y >= h) continue;
-          final i = y * w + x;
-          if (g.mag[i] < magThreshold) continue;
-          if (_angDiff(g.lineAngleDeg[i], edgeAng) <= angleTolDeg) {
-            ok = true;
-            break;
-          }
-        }
-      }
-      if (ok) hit++;
-    }
-  }
-  return total == 0 ? 0 : hit / total;
+  final es = edgeHitRatios(r, g, w, h,
+      magThreshold: magThreshold, angleTolDeg: angleTolDeg, searchRadius: searchRadius);
+  if (es.isEmpty) return 0;
+  return es.reduce((a, b) => a + b) / es.length;
 }
 
-/// 给候选打分（当前 `score = edgeSupport`）。
+/// 手指遮挡容差：判定"弱边"的边支持阈值。
+const double kWeakEdgeSupport = 0.35;
+
+/// 给候选打分。
+///
+/// `score` 默认 = [edgeSupport]（四边命中平均），但在**恰好一条**边弱
+/// （`< [kWeakEdgeSupport]`）而其余三条强时，按"手指挡住一条边"处理：
+/// 用**最强三条边的平均**作为分数（该弱边不参与平均），四边原始平均仍存入
+/// [RectCandidate.edgeSupport] 供诊断。
+///
+/// 为什么需要该容差：判据要求"连接边连续/直线明确（反光可容忍）"，且手指
+/// 可能压住一个子的一条边。若仍用四边平均，一条被挡住的真边会把分数拉到
+/// ~0.75 以下、与"两条以上弱边"的真实噪格难以区分，运气差就被 0.35 门或
+/// 排序挤掉。只容差**一条**弱边：两条以上弱边仍按原口径打分（真弱格）。
 RectCandidate scoreRect(RectCandidate r, Gradients g, int w, int h) {
-  final s = edgeSupport(r, g, w, h);
-  return r.copyWith(edgeSupport: s, score: s);
+  final es = edgeHitRatios(r, g, w, h);
+  final mean4 = es.isEmpty ? 0.0 : es.reduce((a, b) => a + b) / es.length;
+  var score = mean4;
+  if (es.length == 4 &&
+      es.where((e) => e < kWeakEdgeSupport).length == 1) {
+    final s = [...es]..sort();
+    score = (s[1] + s[2] + s[3]) / 3;
+  }
+  return r.copyWith(edgeSupport: mean4, score: score);
+}
+
+List<double> _bboxOf(RectCandidate r) {
+  final cs = r.corners();
+  var x0 = cs[0].$1, x1 = cs[0].$1, y0 = cs[0].$2, y1 = cs[0].$2;
+  for (final c in cs) {
+    if (c.$1 < x0) x0 = c.$1;
+    if (c.$1 > x1) x1 = c.$1;
+    if (c.$2 < y0) y0 = c.$2;
+    if (c.$2 > y1) y1 = c.$2;
+  }
+  return [x0, y0, x1, y1];
 }
 
 double _rectIou(RectCandidate a, RectCandidate b) {
   // 用轴对齐包围盒近似（候选可旋转，但 IoU 只用于去重，近似足够）
-  List<double> bbox(RectCandidate r) {
-    final cs = r.corners();
-    var x0 = cs[0].$1, x1 = cs[0].$1, y0 = cs[0].$2, y1 = cs[0].$2;
-    for (final c in cs) {
-      if (c.$1 < x0) x0 = c.$1;
-      if (c.$1 > x1) x1 = c.$1;
-      if (c.$2 < y0) y0 = c.$2;
-      if (c.$2 > y1) y1 = c.$2;
-    }
-    return [x0, y0, x1, y1];
-  }
-
-  final A = bbox(a), B = bbox(b);
+  final A = _bboxOf(a), B = _bboxOf(b);
   final l = math.max(A[0], B[0]);
   final t = math.max(A[1], B[1]);
   final r = math.min(A[2], B[2]);
@@ -509,7 +630,12 @@ class PieceLocator {
     }
     _log('PieceLocator: ${confirmed.length} confirmed pieces');
 
-    final cand = confirmed.map((e) => e.rect).toList();
+    // 剔除"并集"容器格：两子并集格也能 OCR 出完整军衔而进入 confirmed，但它包含
+    // 真正的紧致子格（IoU≈0.5 在 suppressOverlaps 的 0.5 门边上，若单颗子未被
+    // OCR 确认，兜底 _topNonOverlapping 会给出重叠的 {子, 并集}——设备 diag2 实测
+    // CAP4736 正是如此）。此时只有"并集↔紧致子"是唯一无歧义的包含关系（字区胞
+    // 确认不了军衔，不会进来），dropContainers 据此把并集格清走，再交给 bestPair。
+    final cand = dropContainers(confirmed.map((e) => e.rect).toList());
     final pair = bestPair(cand);
     // bestPair 选不出时**不再全量返回** `confirmed`（可达 9 颗 → 下游过检）。
     // 兜底：按分数取两两互不重叠者，最多 2 颗（应用只需要两颗）。见 _topNonOverlapping。
