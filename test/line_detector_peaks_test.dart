@@ -147,5 +147,22 @@ void main() {
           reason: '弯曲边应被分散到多个方向桶，不应产出长直段，'
               '实际 ${long.map((e) => e.support).toList()}');
     });
+
+    test('同一方向桶内的连续游程但不共线 -> 直线度门槛拒绝该段', () {
+      // 单列像素是直的，但两列交错的锯齿让整段像素**不共线**：
+      // 相对 TLS 拟合线左右各偏 2px（>1.5px）。方向全为 90° → 同桶；
+      // 两列 rho 只差 1~2 个 rho 桶，落在同一峰的邻域带内。
+      // 若无 straightness 门槛，这段（80px、连续、同方向）会被当作一条长直线。
+      const w = 80, h = 80;
+      final edges = <(int, int, double)>[
+        for (var y = 0; y < h; y++) ((y % 2 == 0) ? 38 : 42, y, 90.0),
+      ];
+      final g = syntheticGradients(w, h, edges);
+      final lines = detectLines(g, w, h, orientBins: 37);
+      final v =
+          lines.where((l) => isVerticalFamily(l.normalDeg, 5)).toList();
+      expect(v, isEmpty,
+          reason: '不共线的连续游程应被直线度门槛拒绝，实际 ${v.length} 段');
+    });
   });
 }

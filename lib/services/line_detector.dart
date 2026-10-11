@@ -231,8 +231,11 @@ List<LineSegment> detectLines(
       final delta = denom.abs() < 1e-9 ? 0.0 : 0.5 * (y0 - y2) / denom;
       final rhoPeak = (r + delta) * rhoBinPx - rhoOffset;
 
-      // 收集落在**本 rho 桶**的支持像素，投影到线坐标：
+      // 收集落在**峰 rho 桶 ±1 邻域**的支持像素，投影到线坐标：
       //   s = -x·sinφ + y·cosφ   （沿线位置）
+      // 取 ±1 桶（而非只有本桶）让支撑像素的**法向偏差能有 ≥1.5px 的动态范围**，
+      // 直线度门槛才有判别力：真正共线的边散布到邻桶仍共线（直度≈1），
+      // 而"同向同桶但像素不共线"的锯齿/弯段会因直度低被拒。
       final ss = <double>[];
       final px = <double>[];
       final py = <double>[];
@@ -240,7 +243,8 @@ List<LineSegment> detectLines(
         final x = (i % w).toDouble();
         final y = (i ~/ w).toDouble();
         final rho = x * cn + y * sn;
-        if ((rho + rhoOffset) ~/ rhoBinPx != r) continue;
+        final ri = (rho + rhoOffset) ~/ rhoBinPx;
+        if (ri < r - 1 || ri > r + 1) continue;
         ss.add(-x * sn + y * cn);
         px.add(x);
         py.add(y);
@@ -267,12 +271,12 @@ List<LineSegment> detectLines(
       }
       runs.add(cur);
 
-      // 太长断口的峰（最长游程覆盖不足）整体丢弃
+      // 太长断口的峰（最长游程覆盖不足）整体丢弃；覆盖相对邻域收集数计
       var longest = 0;
       for (final run in runs) {
         if (run.length > longest) longest = run.length;
       }
-      if (longest < minCoverage * c) continue;
+      if (longest < minCoverage * n) continue;
 
       // 每个够长且够直的游程 -> 一条独立线段（天然把共线断口拆成多条）
       for (final run in runs) {

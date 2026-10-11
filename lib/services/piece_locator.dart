@@ -188,6 +188,9 @@ double edgeSupport(
   Gradients g,
   int w,
   int h, {
+  // 虽已切到颜色梯度，但此阈值在 d98c1d8 上调为 120 后 A/B 净回归
+  // （PASS 21→20、仅颜色错 22→24，仅少子 1→0），按评审判据**保持 48** 原值；
+  // 颜色 mag 大只会让本就不受限的命中更稳，阈值 48 已被 0.35 分数门约束。
   double magThreshold = 48,
   double angleTolDeg = 20,
   int searchRadius = 3,
