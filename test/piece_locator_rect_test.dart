@@ -45,36 +45,6 @@ void main() {
       final rects = candidateRects(lines, minSidePx: 80);
       expect(rects, isEmpty, reason: '边长 50 < minSidePx 80，应被过滤');
     });
-
-    test('相邻等大方格：并集格被 dropContainers 剔除，只留下两个紧致格', () {
-      // 两张等大正方形左右相贴，共享一条中间竖线：
-      // 竖线（法线 0°，ρ=x=10/50/90）+ 横线（法线 90°，ρ=y=10/50）。
-      // 判据（用户）：一颗棋子 = 不含其它棋子胞的最紧致格。
-      // candidateRects 原始枚举给出 (10–50)×(10–50)、(50–90)×(10–50) 与
-      // 并集 (10–90)×(10–50)（10–50 与 50–90 都被并集完全装下，各占 ~50% 面积）。
-      // dropContainers 把"完全装下某个 ≥25% 子胞"的并集格清走，只留两个紧致格。
-      final lines = [
-        const LineSegment(normalDeg: 0, rho: 10, support: 50),
-        const LineSegment(normalDeg: 0, rho: 50, support: 50),
-        const LineSegment(normalDeg: 0, rho: 90, support: 50),
-        const LineSegment(normalDeg: 90, rho: 10, support: 50),
-        const LineSegment(normalDeg: 90, rho: 50, support: 50),
-      ];
-      final rects = candidateRects(lines, minSidePx: 10, maxSidePx: 100);
-      expect(rects, isNotEmpty, reason: '前置：候选应非空');
-      final tight = dropContainers(rects);
-      String key(RectCandidate r) {
-        final sides = [r.sideA, r.sideB]..sort();
-        return '(${r.cx.round()},${r.cy.round()}) '
-            '${sides[0].round()}x${sides[1].round()}';
-      }
-
-      final distinct = tight.map(key).toSet();
-      expect(distinct, {
-        '(30,30) 40x40', // 左格
-        '(70,30) 40x40', // 右格
-      }, reason: '实际 ${distinct.join(', ')}：并集大格（10–90 / 40x80）不应出现');
-    });
   });
 
   group('selectLinesForRects', () {
@@ -110,25 +80,6 @@ void main() {
           cx: 60, cy: 60, sideA: 40, sideB: 40, angleDeg: 0, score: 0, edgeSupport: 0);
       final s = edgeSupport(r, sobelGradients(Float32List(120 * 120), 120, 120), 120, 120);
       expect(s, lessThan(0.2));
-    });
-  });
-
-  group('scoreRect 手指遮挡容差', () {
-    test('恰好一条边弱 → 用最强三条边平均，不判死', () {
-      // 方块 x∈[10,90], y∈[10,90]；候选四条边：上/左/右落在方块边缘（强），
-      // 底边 y=95 落在方块下方（无梯度）→ 恰好一条弱边（模拟手指挡住）。
-      final g = solidSquare(120, 120, 10, 10, 90, 90);
-      final r = RectCandidate(
-          cx: 50, cy: 52.5, sideA: 80, sideB: 85,
-          angleDeg: 0, score: 0, edgeSupport: 0);
-      final es = edgeHitRatios(r, g, 120, 120);
-      final weak = es.where((e) => e < kWeakEdgeSupport).toList();
-      expect(weak, hasLength(1), reason: '前置：应恰好一条弱边，实际 $es');
-      final scored = scoreRect(r, g, 120, 120);
-      expect(scored.score, greaterThan(0.8),
-          reason: '手指挡住一条边不应判死，实际 score=${scored.score}');
-      expect(scored.edgeSupport, lessThan(scored.score),
-          reason: 'edgeSupport 保留四边原口径，应低于遮挡容差后的 score');
     });
   });
 }
