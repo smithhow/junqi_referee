@@ -9,6 +9,7 @@ import '../utils/rank_mapping.dart';
 import '../utils/rank_voting.dart';
 import 'line_detector.dart';
 import 'ocr_service.dart';
+import 'piece_region.dart';
 
 /// 一个矩形候选。
 ///
@@ -459,7 +460,16 @@ class PieceLocator {
     final maxSide = w * 0.60;
 
     final allRects = candidateRects(picked, minSidePx: minSide, maxSidePx: maxSide);
-    var rects = allRects.map((r) => scoreRect(r, grad, w, h)).toList();
+    // **区域候选源**：从颜色梯度边图的"封闭内部区域"直接拟合紧致四边形。
+    // 两枚相贴棋子的接缝在颜色梯度上是闭合强边，取非边掩码里不触图的内部
+    // 连通分量即可把两子干净分开（而外边线会把它们并成一个并集格）。与
+    // Hough 候选**并集**投池，统一走 scoreRect→≥0.35→suppressOverlaps→OCR 管线；
+    // 目标是让正确的逐子紧致四边形胜出并为后续筛选提供候选。
+    final regionRects = pieceRegionsFromEdges(grad.mag, w, h);
+    _log('PieceLocator: ${regionRects.length} region rects from color-edge interiors');
+    var rects = [...allRects, ...regionRects]
+        .map((r) => scoreRect(r, grad, w, h))
+        .toList();
     // 去掉"强边界"不成立的（支持率阈值与分辨率无关，是比例）
     rects = rects.where((r) => r.score >= 0.35).toList();
     rects = suppressOverlaps(rects);
