@@ -9,6 +9,7 @@ import '../utils/rank_mapping.dart';
 import '../utils/rank_voting.dart';
 import 'line_detector.dart';
 import 'ocr_service.dart';
+import 'piece_region.dart';
 
 /// 一个矩形候选。
 ///
@@ -458,7 +459,13 @@ class PieceLocator {
     final minSide = w * 0.04;
     final maxSide = w * 0.60;
 
-    final allRects = candidateRects(picked, minSidePx: minSide, maxSidePx: maxSide);
+    final houghRects =
+        candidateRects(picked, minSidePx: minSide, maxSidePx: maxSide);
+    // REGION 候选源：从颜色梯度边图'封闭内部区域'还原的**整颗棋子**（含边框环）
+    // 四边形，并集入候选池，走下方同一管线（打分 → 去重 → OCR 确认 → 配对）。
+    final regionRects = pieceQuadsFromEdges(grad.mag, w, h);
+    _log('PieceLocator: +${regionRects.length} region quads');
+    final allRects = <RectCandidate>[...houghRects, ...regionRects];
     var rects = allRects.map((r) => scoreRect(r, grad, w, h)).toList();
     // 去掉"强边界"不成立的（支持率阈值与分辨率无关，是比例）
     rects = rects.where((r) => r.score >= 0.35).toList();
