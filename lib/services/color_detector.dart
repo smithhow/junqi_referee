@@ -746,8 +746,24 @@ class ColorDetector {
           bgHSV
             ..clear()
             ..addAll(cutedge.bg);
+          // [诊断专用] 出画"认准"路径的输入/输出。仅 debugSink != null 时触发，
+          // 默认关闭，零行为影响。quad=喂入 _cutedgeRead 的四角；bgMed/textMed=
+          // 内环带 / 中心区像素的逐通道中位 RGB；bandN/textN=参与中位的像素数。
+          if (debugSink != null) {
+            final bgm = _medianRgbOf(cutedge.bg);
+            final txtm = _medianRgbOf(cutedge.text);
+            _diag('cutedge|trigger=true|override=true'
+                '|bg=${cutedge.bgColor.name}|text=${cutedge.textColor.name}'
+                '|bgMed=${bgm.$1},${bgm.$2},${bgm.$3}'
+                '|textMed=${txtm.$1},${txtm.$2},${txtm.$3}'
+                '|bandN=${cutedge.bg.length}|textN=${cutedge.text.length}'
+                '|quad=${_fmtPoints(cornerPoints.sublist(0, 4))}');
+          }
           debugPrint('ColorDetector: cutedge override text=${textColor.name} '
               'bg=${bgColor.name} (${cutedge.text.length}+${cutedge.bg.length} px)');
+        } else if (debugSink != null) {
+          _diag('cutedge|trigger=true|override=false|reason=null-or-samecolor'
+              '|quad=${_fmtPoints(cornerPoints.sublist(0, 4))}');
         }
       }
 
