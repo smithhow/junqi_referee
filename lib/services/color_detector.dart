@@ -728,6 +728,29 @@ class ColorDetector {
         }
       }
 
+      // ========== 出画棋子鲁棒读取（Step3，diag-cutedge-full.md） ==========
+      // 棋子探出画面边界时（角点被钳到图像边上），下游 quad-shrink/色相
+      // 分离的"外框边界一圈 = 底色"前提被破坏（可见面被画面截断），
+      // 换用"认准"法：底色 = 可见面内环带中位；文字 = 中心区去眩光后的
+      // 色相异于底色 ∪ 近中性亮 ∪ 暗于底色 三路并集中位（宿主已验证 10/10）。
+      // 仅当 cornerPoints 存在且接触画面边界时生效；画面内棋子完全不受影响。
+      if (cornerPoints != null && cornerPoints.length >= 4 &&
+          _quadTouchesImageBorder(cornerPoints, width, height)) {
+        final cutedge = _cutedgeRead(buffer, width, height, cornerPoints.sublist(0, 4));
+        if (cutedge != null) {
+          textColor = cutedge.textColor;
+          bgColor = cutedge.bgColor;
+          textHSV
+            ..clear()
+            ..addAll(cutedge.text);
+          bgHSV
+            ..clear()
+            ..addAll(cutedge.bg);
+          debugPrint('ColorDetector: cutedge override text=${textColor.name} '
+              'bg=${bgColor.name} (${cutedge.text.length}+${cutedge.bg.length} px)');
+        }
+      }
+
       final double glareRatio = textRegionPixelCount > 0
           ? glarePixelCount / textRegionPixelCount
           : 0.0;
@@ -1887,6 +1910,127 @@ class ColorDetector {
       }
     }
     return true;
+  }
+
+  /// 四边形任一角点是否钳制到（≈接触）图像边界 —— 用于判定"出画棋子"。
+  bool _quadTouchesImageBorder(List<Offset> quad, int width, int height) {
+    for (final p in quad) {
+      if (p.dx <= 1.0 ||
+          p.dy <= 1.0 ||
+          p.dx >= width - 1.0 ||
+          p.dy >= height - 1.0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 点到四边形（按顺序连成的凸四边形）四条边的最短距离。
+  double _distToQuad(Offset p, List<Offset> quad) {
+    var best = double.infinity;
+    for (var i = 0; i < quad.length; i++) {
+      final a = quad[i];
+      final b = quad[(i + 1) % quad.length];
+      final dx = b.dx - a.dx;
+      final dy = b.dy - a.dy;
+      final l2 = dx * dx + dy * dy;
+      double t;
+      if (l2 < 1e-9) {
+        t = 0;
+      } else {
+        t = ((p.dx - a.dx) * dx + (p.dy - a.dy) * dy) / l2;
+        t = t.clamp(0.0, 1.0).toDouble();
+      }
+      final qx = a.dx + t * dx;
+      final qy = a.dy + t * dy;
+      final d = sqrt((p.dx - qx) * (p.dx - qx) + (p.dy - qy) * (p.dy - qy));
+      if (d < best) best = d;
+    }
+    return best;
+  }
+
+  /// 出画棋子的"认准"读取（diag-cutedge-full.md 第 2–3 步，宿主已验证 10/10）：
+  /// - 底色：可见面内 4–14px 环带（距四边形边界的垂直距离）的中位，并剔除被
+  ///   画面截断那一侧 16px（该处不是棋子轮廓而是画面边 / 背景桌面）；
+  /// - 文字：中心 60% 区域的像素（含字迹，不用去字后的面掩码），去镜面眩光
+  ///   （v 高且 s 低）后，满足 色相异于底色 >40° ∪ 近中性亮 ∪ 暗于底色的并集；
+  /// - 中位送既有分类器。像素不足或分类不可信时返回 null（沿用原路径）。
+  ({List<HSVColor> text, List<HSVColor> bg, PieceColor textColor, PieceColor bgColor})?
+      _cutedgeRead(Uint8List buffer, int width, int height, List<Offset> quad) {
+    double qx0 = quad[0].dx, qx1 = quad[0].dx;
+    double qy0 = quad[0].dy, qy1 = quad[0].dy;
+    for (final p in quad) {
+      qx0 = min(qx0, p.dx); qx1 = max(qx1, p.dx);
+      qy0 = min(qy0, p.dy); qy1 = max(qy1, p.dy);
+    }
+    final x0 = qx0.round().clamp(0, width - 1);
+    final y0 = qy0.round().clamp(0, height - 1);
+    final x1 = qx1.round().clamp(0, width - 1);
+    final y1 = qy1.round().clamp(0, height - 1);
+
+    // 被画面截断的边（该侧不是棋子真实轮廓）
+    bool sideTouched(double v, double limit) => v <= 1.0 || v >= limit - 1.0;
+    final leftTouch = sideTouched(qx0, width.toDouble());
+    final rightTouch = sideTouched(qx1, width.toDouble());
+    final topTouch = sideTouched(qy0, height.toDouble());
+    final bottomTouch = sideTouched(qy1, height.toDouble());
+
+    final band = <HSVColor>[];
+    for (int py = y0; py <= y1; py += 2) {
+      for (int px = x0; px <= x1; px += 2) {
+        final p = Offset(px.toDouble(), py.toDouble());
+        if (!_pointInQuad(p, quad)) continue;
+        final d = _distToQuad(p, quad);
+        if (d < 4.0 || d > 14.0) continue;
+        if (leftTouch && px - x0 < 16) continue;
+        if (rightTouch && x1 - px < 16) continue;
+        if (topTouch && py - y0 < 16) continue;
+        if (bottomTouch && y1 - py < 16) continue;
+        final idx = (py * width + px) * 4;
+        if (idx + 2 >= buffer.length) continue;
+        band.add(HSVColor.fromRgb(buffer[idx], buffer[idx + 1], buffer[idx + 2]));
+      }
+    }
+    if (band.length < 12) return null;
+    final bgMed = _medianRgbOf(band);
+    final bgHsv = HSVColor.fromRgb(bgMed.$1, bgMed.$2, bgMed.$3);
+    final bgColor = _classifyColors([bgHsv]).winner;
+    if (bgColor == PieceColor.unknown) return null;
+
+    // 文字：中心 60% 区域（含字迹像素，不要用去字后的面掩码）
+    final cx = (qx0 + qx1) / 2, cy = (qy0 + qy1) / 2;
+    final hw = (qx1 - qx0) * 0.3, hh = (qy1 - qy0) * 0.3;
+    final tx0 = (cx - hw).round().clamp(0, width - 1);
+    final ty0 = (cy - hh).round().clamp(0, height - 1);
+    final tx1 = (cx + hw).round().clamp(0, width - 1);
+    final ty1 = (cy + hh).round().clamp(0, height - 1);
+    final text = <HSVColor>[];
+    for (int py = ty0; py <= ty1; py += 2) {
+      for (int px = tx0; px <= tx1; px += 2) {
+        final idx = (py * width + px) * 4;
+        if (idx + 2 >= buffer.length) continue;
+        final hsv = HSVColor.fromRgb(buffer[idx], buffer[idx + 1], buffer[idx + 2]);
+        // 去镜面眩光
+        if (hsv.v > 0.85 && hsv.s < 0.30) continue;
+        final hueHit = ColorClassifier.hueDistance(hsv.h, bgHsv.h) > 40.0;
+        final brightNeutral = hsv.s < 0.18 && hsv.v > 0.6;
+        final darker = hsv.v < bgHsv.v - 0.15 && hsv.s > 0.2;
+        if (hueHit || brightNeutral || darker) text.add(hsv);
+      }
+    }
+    if (text.length < 8) return null;
+    final txMed = _medianRgbOf(text);
+    final textColor =
+        _classifyColors([HSVColor.fromRgb(txMed.$1, txMed.$2, txMed.$3)]).winner;
+    if (textColor == PieceColor.unknown) return null;
+    // 物理不变量：文字与底色必然不同色（可读性设计）。相等 = 采样失真
+    // （例如把定位器误检出的"跨子大框"当棋子），退回原路径。
+    if (textColor == bgColor &&
+        bgColor != PieceColor.white &&
+        bgColor != PieceColor.black) {
+      return null;
+    }
+    return (text: text, bg: band, textColor: textColor, bgColor: bgColor);
   }
 
   /// 判断点是否落在任一兄弟棋子轮廓内（轮廓互斥采样用）。

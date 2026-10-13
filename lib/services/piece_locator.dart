@@ -28,6 +28,20 @@ class RectCandidate {
   final double score;
   final double edgeSupport;
 
+  /// 范围钳制：非默认时，[corners()] 会把每个角点钳到
+  /// `[minX, maxX]×[minY, maxY]` 内（见 [clampedTo]）。
+  ///
+  /// **为什么需要钳制**：棋子探出画面边界时（“出画”棋子），未钳制的四边形
+  /// 角点会得到负坐标/越界坐标。下游 `analyzeColor` 的 periphery 环带、
+  /// `_recoverByHue` 采样区都按“外接框边界一圈”取底色（框一旦探出画面，
+  /// 画面内像素相对框边界就不再是“边界一圈”，底色采样失效），OCR 扫描区
+  /// 也会跨出画面。钳到画面边界后，下游只采样可见（画面内）部分。
+  ///
+  /// 注意：平行四边形钳角后一般不再是平行四边形，但仍是**凸**四边形且保持
+  /// 顶点的循环顺序（左上→右上→右下→左下），`analyzeColor` 的凸四边形
+  /// 判定（`_pointInQuad`）不受影响。
+  final double minX, minY, maxX, maxY;
+
   const RectCandidate({
     required this.cx,
     required this.cy,
@@ -36,6 +50,10 @@ class RectCandidate {
     required this.angleDeg,
     required this.score,
     required this.edgeSupport,
+    this.minX = double.negativeInfinity,
+    this.minY = double.negativeInfinity,
+    this.maxX = double.infinity,
+    this.maxY = double.infinity,
   });
 
   RectCandidate copyWith({double? score, double? edgeSupport}) => RectCandidate(
@@ -46,19 +64,42 @@ class RectCandidate {
         angleDeg: angleDeg,
         score: score ?? this.score,
         edgeSupport: edgeSupport ?? this.edgeSupport,
+        minX: minX,
+        minY: minY,
+        maxX: maxX,
+        maxY: maxY,
+      );
+
+  /// 返回钳制到图像范围 `[0, imageW]×[0, imageH]` 的副本（仅 [corners()]
+  /// 生效，中心/边长/朝向等原始几何不变）。见 [minX]/[maxX] 的注释。
+  RectCandidate clampedTo(double imageW, double imageH) => RectCandidate(
+        cx: cx,
+        cy: cy,
+        sideA: sideA,
+        sideB: sideB,
+        angleDeg: angleDeg,
+        score: score,
+        edgeSupport: edgeSupport,
+        minX: 0,
+        minY: 0,
+        maxX: imageW,
+        maxY: imageH,
       );
 
   /// 四角点，顺序 左上→右上→右下→左下（相对 angleDeg 的局部坐标）。
+  /// 若设置了 [minX]~[maxY] 钳制范围，则每个角点先按平行四边形算出，
+  /// 再各自钳到范围内（保证在画面内）。
   List<(double, double)> corners() {
     final t = angleDeg * math.pi / 180.0;
     final ux = math.cos(t), uy = math.sin(t); // 沿 sideA
     final vx = -uy, vy = ux; // 法向，沿 sideB
     final ha = sideA / 2, hb = sideB / 2;
+    double c(double v, double lo, double hi) => math.min(math.max(v, lo), hi);
     return [
-      (cx - ux * ha - vx * hb, cy - uy * ha - vy * hb),
-      (cx + ux * ha - vx * hb, cy + uy * ha - vy * hb),
-      (cx + ux * ha + vx * hb, cy + uy * ha + vy * hb),
-      (cx - ux * ha + vx * hb, cy - uy * ha + vy * hb),
+      (c(cx - ux * ha - vx * hb, minX, maxX), c(cy - uy * ha - vy * hb, minY, maxY)),
+      (c(cx + ux * ha - vx * hb, minX, maxX), c(cy + uy * ha - vy * hb, minY, maxY)),
+      (c(cx + ux * ha + vx * hb, minX, maxX), c(cy + uy * ha + vy * hb, minY, maxY)),
+      (c(cx - ux * ha + vx * hb, minX, maxX), c(cy - uy * ha + vy * hb, minY, maxY)),
     ];
   }
 
@@ -503,7 +544,7 @@ class PieceLocator {
       final rk = voteRankFromTexts(rawTexts);
       if (rk == Rank.unknown) continue;
       confirmed.add(LocatedPiece(
-          rect: _rectScaled(r, back),
+          rect: _rectScaled(r, back).clampedTo(origW.toDouble(), origH.toDouble()),
           rawText: bestRawFromTexts(rawTexts, rk),
           rank: rk));
     }
