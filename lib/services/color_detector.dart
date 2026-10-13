@@ -257,6 +257,9 @@ class ColorDetector {
       Rect tightBox = effectiveRegion; // 默认回退到收缩后的区域
       List<Offset> textPixelCoords = [];
       List<Offset>? tightQuad;
+      /// 主分类是否来自**定向四边形（quad）路径**。仅此路径的主分类足够可信，
+      /// 色相分离的自信门禁才适用；k-means 回退路径仍需色相分离兜底。
+      bool quadPrimary = false;
       /// 区域边界一圈是否由"彩色度更高"的那一簇占据。
       /// true = 彩色是底色、白色那团是粗字（蓝底白字）。
       /// false = 白色那团是底色、彩色是字（白底红字）。
@@ -402,6 +405,10 @@ class ColorDetector {
                 debugPrint('ColorDetector: bg color=$bgColor (${bgHSV.length} px quad-shrink)');
               }
             }
+
+            // quad 路径成功产出了主分类（textPx 足够）——标记它，供色相分离
+            // 的自信门禁判断"主分类是否可信"。
+            quadPrimary = true;
 
             // [诊断专用] quad 分支全链路转储（仅 debugSink != null 时触发）。
             if (debugSink != null) {
@@ -658,22 +665,42 @@ class ColorDetector {
           debugPrint('ColorDetector: hueRegion clipped by seam to $hueRegion');
         }
       }
-      // ========== 色相分离 ==========
+      // ========== 色相分离（恢复步骤） ==========
       // 亮度分离（方案A/B）依赖"框内哪个簇是文字"，而 OCR 框是紧贴文字的：
       // 黄底绿字时绿字更暗会被分反，营长这种粗笔画黄字在框内又会占多数。
-      // 色相分离用"面积多数 = 底色"来分，方向不同、失效模式也不同，
-      // 所以它【无条件】接管——这是实测结论，不是保守选择：
-      //   区域级台架（test/color_region_accuracy_test.dart，25 条真实 OCR 框）
-      //     只用亮度分离            底色 60% 字色 76% 全对 56%
-      //     有条件接管(试过，弃用)  底色 72% 字色 76% 全对 72%
-      //     无条件接管(采用)        底色 88% 字色 92% 全对 88%
-      // 曾试过"只在 primary 不自洽时接管"，结果反而更差并让 4 张已认对的图回归。
-      final recovered =
-          _recoverByHue(buffer, width, height, hueRegion,
-              whiteMassIsText: coloredOwnsBorder, siblingQuads: siblingQuads);
-      if (recovered != null) {
-        textColor = recovered.textColor;
-        bgColor = recovered.bgColor;
+      // 色相分离用"面积多数 = 底色"来分，方向不同、失效模式也不同。
+      //
+      // 但色相分离是**恢复**步骤，只能在主分类失效时接管。旧实现【无条件】接管，
+      // 而它的 hueRegion 是整个 effectiveRegion 的外接框，短边相接时会连邻居/
+      // 背景一起采样；此时一个**本来正确的**主分类会被混入邻居的恢复结果推翻
+      // （定点诊断：CAP1715/CAP4736 分类器本已给出 green/yellow、red/white，
+      // 随后被覆盖成 text=blue；合成回归见 test/color_recover_gate_test.dart）。
+      //
+      // 台架代价说明：旧注释称"有条件接管更差"（区域级台架 88%→72%），那是拿
+      // **跨子整框**当 textRegion 的旧口径；本分支的 quad 路径用定向四边形只在
+      // 本子采样，主分类已足够自信，恢复不再需要兜底。真机口径以
+      // integration_test/experiments/replay_locator_proc_test.dart 为准。
+      //
+      // 接管条件（primary 不自洽）：有未知色，或文字色==底色（物理上不可能，
+      // 说明分离失败；白/黑除外——它们允许与半透明/反光下的另一色相撞）。
+      final bool primaryUncertain = textColor == PieceColor.unknown ||
+          bgColor == PieceColor.unknown ||
+          (textColor == bgColor &&
+              bgColor != PieceColor.white &&
+              bgColor != PieceColor.black);
+      // 只在**主分类来自定向四边形**（quadPrimary，quad 路径）时启用上面的
+      // 自信门禁；k-means 回退路径（无 cornerPoints / 收缩失败）的主分类本就
+      // 不可靠，色相分离仍是它必需的分离器，故保持无条件接管（否则区域级台架
+      // 100%→48%）。缺陷只出在 quad 路径：主分类已用本子四边形采样、结果可信，
+      // 却被混入邻居的 hueRegion 恢复推翻。
+      if (!quadPrimary || primaryUncertain) {
+        final recovered =
+            _recoverByHue(buffer, width, height, hueRegion,
+                whiteMassIsText: coloredOwnsBorder, siblingQuads: siblingQuads);
+        if (recovered != null) {
+          textColor = recovered.textColor;
+          bgColor = recovered.bgColor;
+        }
       }
 
       // ========== 方案 C：饱和度底色采样（fallback） ==========
