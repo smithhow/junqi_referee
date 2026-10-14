@@ -541,10 +541,31 @@ class PieceLocator {
           if (hasValidRank(o.text)) rawTexts.add(o.text);
         }
       }
+      // 基础 3 试次一个有效军衔都没读出：棋子文字可能大角度倾斜（实测斜排
+      // ~45°），ML Kit 对斜排中文召回差。追加旋转试次（把裁剪旋到水平再 OCR）。
+      // 仅在前 3 试次全空时触发，正常候选零额外开销。
+      if (rawTexts.isEmpty) {
+        for (final angle in const [45.0, 135.0, 90.0, 180.0]) {
+          List<RecognizedText> out;
+          try {
+            out = await _ocr.processImageRegion(imagePath, scan,
+                shrinkRatio: 0.15, rotations: [angle]);
+          } catch (_) {
+            continue;
+          }
+          for (final o in out) {
+            if (hasValidRank(o.text)) rawTexts.add(o.text);
+          }
+          if (rawTexts.isNotEmpty) break;
+        }
+      }
       final rk = voteRankFromTexts(rawTexts);
       if (rk == Rank.unknown) continue;
+      // 不在这里钳制返回矩形：钳制只应作用于"本棋子采样"（在 analyzeColor
+      // 内对角点做），不能改变定位框的原始几何——否则一颗探出画面的棋子的
+      // 钳制会改动它相邻那颗棋子的接缝/邻域几何，把邻居结果也带翻（解耦）。
       confirmed.add(LocatedPiece(
-          rect: _rectScaled(r, back).clampedTo(origW.toDouble(), origH.toDouble()),
+          rect: _rectScaled(r, back),
           rawText: bestRawFromTexts(rawTexts, rk),
           rank: rk));
     }

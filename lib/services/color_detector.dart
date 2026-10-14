@@ -108,6 +108,19 @@ class ColorDetectorConfig {
   static const double overExposedV = 0.92;
   // 反漂移只修彩色像素的色相；近中性白/灰像素走基线规则，避免中性被反推出色相
   static const double kDeDriftMinSaturation = 0.15;
+
+  // 出画触发（面到边界）：定位框停在画面内侧时，若"棋子面色"的饱和带紧贴
+  // 画面边缘，则认定该面本身越出画面，把该侧角点外扩到边界走"认准"读取。
+  // 边缘带**亮度**下界：真出画子的可见面是明亮的纯色棋面（实测 V≈0.82）；
+  // 而画面外的黑边/暗背景像素（如浅色边上 UI 的黑色条）虽在 HSV 里"高饱和"
+  // （暗像素 delta/max 可很大），但亮度极低（实测 V≈0.02–0.07），据此分离。
+  static const double kFaceBorderMinValue = 0.45;
+  // 边缘带**中位饱和度**下界：真出画子可见面 S=190–243/255≈0.75–0.95。
+  static const double kFaceBorderMinSat = 0.72;
+  // 边缘带色相与框内面色代理的最大差（度）。真出画子同色相（Δ≈0–28°）。
+  static const double kFaceBorderHueTol = 20.0;
+  // 框内面色（含内环带）自身的饱和度下界：面色不饱和时无法可靠判定"面到边界"。
+  static const double kFaceBorderMinFaceSat = 0.50;
 }
 
 class ColorDetector {
@@ -210,6 +223,17 @@ class ColorDetector {
       final width = image.width;
       final height = image.height;
       final imageSize = Size(width.toDouble(), height.toDouble());
+
+      // 钳制只作用于**本棋子采样**：定位器可能返回探出画面的角点（负/越界坐标），
+      // 这里把 cornerPoints 夹到画面内，使 quad-shrink/"认准"读取只采可见面。
+      // 而**兄弟几何**（processPhoto 用的 boundingBox/seamLine/adjacentPieceCenter）
+      // 保持未钳制——故一颗棋子的钳制不会改变另一颗的结果（解耦，见 Fix2）。
+      final double wD = width.toDouble(), hD = height.toDouble();
+      if (cornerPoints != null && cornerPoints.isNotEmpty) {
+        cornerPoints = cornerPoints
+            .map((p) => Offset(p.dx.clamp(0.0, wD), p.dy.clamp(0.0, hD)))
+            .toList();
+      }
 
       // ML Kit 返回的文字框可能异常宽/高（覆盖两颗棋子，参数不可靠）。
       // 收缩到合理范围（单颗棋子大小），避免颜色采样跨两颗棋子。
@@ -734,9 +758,24 @@ class ColorDetector {
       // 换用"认准"法：底色 = 可见面内环带中位；文字 = 中心区去眩光后的
       // 色相异于底色 ∪ 近中性亮 ∪ 暗于底色 三路并集中位（宿主已验证 10/10）。
       // 仅当 cornerPoints 存在且接触画面边界时生效；画面内棋子完全不受影响。
-      if (cornerPoints != null && cornerPoints.length >= 4 &&
-          _quadTouchesImageBorder(cornerPoints, width, height)) {
-        final cutedge = _cutedgeRead(buffer, width, height, cornerPoints.sublist(0, 4));
+      if (cornerPoints != null && cornerPoints.length >= 4) {
+        var cutQuad = cornerPoints.sublist(0, 4);
+        var borderTouched = _quadTouchesImageBorder(cutQuad, width, height);
+        // 定位框可能停在画面边界内侧（真实棋子却探出画面）：若**棋子面色**
+        // 的饱和带紧贴画面边缘，把该侧角点外扩到边界，再走"认准"读取。
+        var faceExtended = false;
+        if (!borderTouched) {
+          final extended =
+              _extendQuadToFaceBorder(buffer, width, height, cutQuad);
+          if (extended != null) {
+            cutQuad = extended;
+            borderTouched = true;
+            faceExtended = true;
+          }
+        }
+        final cutedge = borderTouched
+            ? _cutedgeRead(buffer, width, height, cutQuad)
+            : null;
         if (cutedge != null) {
           textColor = cutedge.textColor;
           bgColor = cutedge.bgColor;
@@ -752,18 +791,18 @@ class ColorDetector {
           if (debugSink != null) {
             final bgm = _medianRgbOf(cutedge.bg);
             final txtm = _medianRgbOf(cutedge.text);
-            _diag('cutedge|trigger=true|override=true'
+            _diag('cutedge|trigger=true|override=true|faceExtended=$faceExtended'
                 '|bg=${cutedge.bgColor.name}|text=${cutedge.textColor.name}'
                 '|bgMed=${bgm.$1},${bgm.$2},${bgm.$3}'
                 '|textMed=${txtm.$1},${txtm.$2},${txtm.$3}'
                 '|bandN=${cutedge.bg.length}|textN=${cutedge.text.length}'
-                '|quad=${_fmtPoints(cornerPoints.sublist(0, 4))}');
+                '|quad=${_fmtPoints(cutQuad)}');
           }
           debugPrint('ColorDetector: cutedge override text=${textColor.name} '
               'bg=${bgColor.name} (${cutedge.text.length}+${cutedge.bg.length} px)');
-        } else if (debugSink != null) {
+        } else if (borderTouched && debugSink != null) {
           _diag('cutedge|trigger=true|override=false|reason=null-or-samecolor'
-              '|quad=${_fmtPoints(cornerPoints.sublist(0, 4))}');
+              '|faceExtended=$faceExtended|quad=${_fmtPoints(cutQuad)}');
         }
       }
 
@@ -2047,6 +2086,168 @@ class ColorDetector {
       return null;
     }
     return (text: text, bg: band, textColor: textColor, bgColor: bgColor);
+  }
+
+  /// 出画触发（面到边界）：定位框停在画面内侧时，若**棋子面色**的饱和带
+  /// 紧贴画面边缘（在定位框的垂直/水平跨度内），说明该面本身越出画面——
+  /// 把该侧两个角点外扩到画面边界，交给 [_cutedgeRead] 的"认准"读取。
+  ///
+  /// 仅在边缘带是"饱和 + 与框内面色代理同色相"时触发；居中棋子的边缘是
+  /// 桌面/背景（低饱和或异色），不触发，故画面内棋子行为不变。
+  List<Offset>? _extendQuadToFaceBorder(
+      Uint8List buffer, int width, int height, List<Offset> quad) {
+    double qx0 = double.infinity, qy0 = double.infinity;
+    double qx1 = double.negativeInfinity, qy1 = double.negativeInfinity;
+    for (final p in quad) {
+      qx0 = min(qx0, p.dx); qx1 = max(qx1, p.dx);
+      qy0 = min(qy0, p.dy); qy1 = max(qy1, p.dy);
+    }
+    // 面色代理优先用"内环带"（更接近纯棋面，中心含字迹/反光会拉低饱和），
+    // 环带不可用时退回中心已区域中位。
+    final face = _ringFaceHsv(buffer, width, height, quad) ??
+        _medianFaceHsv(buffer, width, height, qx0, qy0, qx1, qy1);
+    if (face == null || face.s < ColorDetectorConfig.kFaceBorderMinFaceSat) {
+      return null;
+    }
+    var out = quad;
+    var changed = false;
+    if (qx0 > 1.0 &&
+        _faceBandMatches(buffer, width, height, face,
+            near: true, span0: qy0, span1: qy1)) {
+      out = _setQuadBorderSide(out, axis: 0, atMin: true, value: 0.0);
+      changed = true;
+    }
+    if (qx1 < width - 1.0 &&
+        _faceBandMatches(buffer, width, height, face,
+            near: false, span0: qy0, span1: qy1)) {
+      out = _setQuadBorderSide(out, axis: 0, atMin: false, value: width.toDouble());
+      changed = true;
+    }
+    if (qy0 > 1.0 &&
+        _faceBandMatches(buffer, width, height, face,
+            near: true, span0: qx0, span1: qx1, horizontal: true)) {
+      out = _setQuadBorderSide(out, axis: 1, atMin: true, value: 0.0);
+      changed = true;
+    }
+    if (qy1 < height - 1.0 &&
+        _faceBandMatches(buffer, width, height, face,
+            near: false, span0: qx0, span1: qx1, horizontal: true)) {
+      out = _setQuadBorderSide(out, axis: 1, atMin: false, value: height.toDouble());
+      changed = true;
+    }
+    return changed ? out : null;
+  }
+
+  /// 框内中心 60% 区域的逐通道中位 RGB，作为"面色代理"。
+  HSVColor? _medianFaceHsv(Uint8List buffer, int width, int height,
+      double qx0, double qy0, double qx1, double qy1) {
+    final cx = (qx0 + qx1) / 2, cy = (qy0 + qy1) / 2;
+    final hw = (qx1 - qx0) * 0.3, hh = (qy1 - qy0) * 0.3;
+    final tx0 = (cx - hw).round().clamp(0, width - 1);
+    final ty0 = (cy - hh).round().clamp(0, height - 1);
+    final tx1 = (cx + hw).round().clamp(0, width - 1);
+    final ty1 = (cy + hh).round().clamp(0, height - 1);
+    final xs = <HSVColor>[];
+    for (int py = ty0; py <= ty1; py += 2) {
+      for (int px = tx0; px <= tx1; px += 2) {
+        final idx = (py * width + px) * 4;
+        if (idx + 2 >= buffer.length) continue;
+        xs.add(HSVColor.fromRgb(buffer[idx], buffer[idx + 1], buffer[idx + 2]));
+      }
+    }
+    if (xs.length < 8) return null;
+    final m = _medianRgbOf(xs);
+    return HSVColor.fromRgb(m.$1, m.$2, m.$3);
+  }
+
+  /// 四边形内 4–14px 环带（距边界垂距）的逐通道中位色——比中心 60% 更接近
+  /// "纯棋面"（中心含字迹/反光会拉低饱和）。
+  HSVColor? _ringFaceHsv(
+      Uint8List buffer, int width, int height, List<Offset> quad) {
+    double qx0 = double.infinity, qy0 = double.infinity;
+    double qx1 = double.negativeInfinity, qy1 = double.negativeInfinity;
+    for (final p in quad) {
+      qx0 = min(qx0, p.dx); qx1 = max(qx1, p.dx);
+      qy0 = min(qy0, p.dy); qy1 = max(qy1, p.dy);
+    }
+    final x0 = qx0.round().clamp(0, width - 1);
+    final y0 = qy0.round().clamp(0, height - 1);
+    final x1 = qx1.round().clamp(0, width - 1);
+    final y1 = qy1.round().clamp(0, height - 1);
+    final xs = <HSVColor>[];
+    for (int py = y0; py <= y1; py += 2) {
+      for (int px = x0; px <= x1; px += 2) {
+        final p = Offset(px.toDouble(), py.toDouble());
+        if (!_pointInQuad(p, quad)) continue;
+        final d = _distToQuad(p, quad);
+        if (d < 4.0 || d > 14.0) continue;
+        final idx = (py * width + px) * 4;
+        if (idx + 2 >= buffer.length) continue;
+        xs.add(HSVColor.fromRgb(buffer[idx], buffer[idx + 1], buffer[idx + 2]));
+      }
+    }
+    if (xs.length < 12) return null;
+    final m = _medianRgbOf(xs);
+    return HSVColor.fromRgb(m.$1, m.$2, m.$3);
+  }
+
+  /// 画面边缘 3px 薄带（垂直于 [span0]~[span1] 方向）的中位色是否"饱和且
+  /// 与 [face] 同色相"。near=true 取 min 侧边界，否则取 max 侧边界。
+  bool _faceBandMatches(Uint8List buffer, int width, int height, HSVColor face,
+      {required bool near, required double span0, required double span1,
+      bool horizontal = false}) {
+    final xs = <HSVColor>[];
+    void add(int x, int y) {
+      final idx = (y * width + x) * 4;
+      if (idx + 2 >= buffer.length) return;
+      xs.add(HSVColor.fromRgb(buffer[idx], buffer[idx + 1], buffer[idx + 2]));
+    }
+
+    if (horizontal) {
+      final y0 = near ? 0 : height - 3;
+      final y1 = near ? 2 : height - 1;
+      final p0 = span0.round().clamp(0, width - 1);
+      final p1 = span1.round().clamp(0, width - 1);
+      for (int y = y0; y <= y1; y++) {
+        for (int x = p0; x <= p1; x += 2) {
+          add(x, y);
+        }
+      }
+    } else {
+      final x0 = near ? 0 : width - 3;
+      final x1 = near ? 2 : width - 1;
+      final p0 = span0.round().clamp(0, height - 1);
+      final p1 = span1.round().clamp(0, height - 1);
+      for (int y = p0; y <= p1; y += 2) {
+        for (int x = x0; x <= x1; x++) {
+          add(x, y);
+        }
+      }
+    }
+    if (xs.length < 8) return false;
+    final m = _medianRgbOf(xs);
+    final band = HSVColor.fromRgb(m.$1, m.$2, m.$3);
+    // 真出画子可见面：明亮（V 高）+ 高饱和 + 同色相。黑边/暗背景虽在 HSV
+    // 里"高饱和"（暗像素 delta/max 大），但亮度极低，被 V 门下界挡掉。
+    return band.v >= ColorDetectorConfig.kFaceBorderMinValue &&
+        band.s >= ColorDetectorConfig.kFaceBorderMinSat &&
+        ColorClassifier.hueDistance(band.h, face.h) <=
+            ColorDetectorConfig.kFaceBorderHueTol;
+  }
+
+  /// 把四边形某条边上（坐标取值 = min/max 极值的两个角点）的坐标改到 [value]。
+  List<Offset> _setQuadBorderSide(
+      List<Offset> quad, {required int axis, required bool atMin,
+      required double value}) {
+    final coords = quad.map((p) => axis == 0 ? p.dx : p.dy).toList();
+    final extreme = atMin ? coords.reduce(min) : coords.reduce(max);
+    return quad.map((p) {
+      final c = axis == 0 ? p.dx : p.dy;
+      if ((c - extreme).abs() < 1.0) {
+        return axis == 0 ? Offset(value, p.dy) : Offset(p.dx, value);
+      }
+      return p;
+    }).toList();
   }
 
   /// 判断点是否落在任一兄弟棋子轮廓内（轮廓互斥采样用）。

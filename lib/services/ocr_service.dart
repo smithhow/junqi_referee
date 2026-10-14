@@ -296,10 +296,14 @@ class OcrService {
   /// 但颜色连通块（绿底/黄底）位置可靠。对每个颜色块裁剪后 OCR，
   /// 块内文字就是该棋子的军衔。
   /// [shrinkRatio] 若 >0，先将区域每侧向内缩该比例（避开混入的相邻棋子边缘）。
+  /// [rotations] 非空时，对同一裁剪区域按各角度（度，顺时针）各 OCR 一遍并合并
+  ///   —— 用于棋子文字大角度倾斜（实测斜排 45°）时 ML Kit 召回差的情况。
+  ///   默认空 = 零行为影响，仅显式请求者（定位器确认循环）启用。
   /// 返回裁剪区域内的文字识别结果；失败返回空列表。
   Future<List<RecognizedText>> processImageRegion(
     String imagePath, Rect region, {
     double shrinkRatio = 0,
+    List<double> rotations = const [],
   }) async {
     try {
       final file = File(imagePath);
@@ -366,25 +370,69 @@ class OcrService {
         debugPrint('OcrService.processImageRegion preproc failed: $e');
       }
 
+      var merged = results;
       if (processedRed != null) {
         final redResults = await _extractResults(InputImage.fromBitmap(
           bitmap: processedRed, width: rw, height: rh,
         ));
-        final merged = _mergeResults(results, redResults);
-        if (processedGamma != null) {
-          final gammaResults = await _extractResults(InputImage.fromBitmap(
-            bitmap: processedGamma, width: rw, height: rh,
-          ));
-          return _mergeResults(merged, gammaResults);
-        }
-        return merged;
+        merged = _mergeResults(merged, redResults);
+      }
+      if (processedGamma != null) {
+        final gammaResults = await _extractResults(InputImage.fromBitmap(
+          bitmap: processedGamma, width: rw, height: rh,
+        ));
+        merged = _mergeResults(merged, gammaResults);
+      }
+
+      // 旋转试次（惰性）：仅当调用方请求。棋子文字大角度倾斜时，
+      // 把裁剪旋转到水平再 OCR，可显著提升中文召回。
+      for (final angle in rotations) {
+        final rr = await _regionRotatedPass(image, x0, y0, rw, rh, angle);
+        if (rr.isNotEmpty) merged = _mergeResults(merged, rr);
       }
 
       debugPrint('OcrService.processImageRegion: region=$region '
-          'got ${results.length} results');
-      return results;
+          'got ${merged.length} results');
+      return merged;
     } catch (e, st) {
       debugPrint('OcrService.processImageRegion error: $e\n$st');
+      return [];
+    }
+  }
+
+  /// 把裁剪区域（原图坐标 x0,y0,rw,rh）绕其中心顺时针旋转 [angleDeg] 度后
+  /// OCR，并把结果框映射回**原图坐标**。用于处理斜排文字。
+  Future<List<RecognizedText>> _regionRotatedPass(
+      ui.Image image, int x0, int y0, int rw, int rh, double angleDeg) async {
+    try {
+      final frame = RotationFrame.rotated(
+          angleDeg: angleDeg, srcW: rw.toDouble(), srcH: rh.toDouble());
+      final rgba = await _rotateRgba(
+          image, image.width, image.height,
+          Rect.fromLTWH(x0.toDouble(), y0.toDouble(), rw.toDouble(), rh.toDouble()),
+          angleDeg, frame);
+      if (rgba == null) return [];
+      final res = await _extractResults(InputImage.fromBitmap(
+        bitmap: rgba, width: frame.destWidthPx, height: frame.destHeightPx,
+      ));
+      final off = Offset(x0.toDouble(), y0.toDouble());
+      return res.map((r) {
+        Offset toOriginal(Offset p) => frame.destToSrc(p) + off;
+        List<Offset>? mapOffsets(List<Offset>? src) =>
+            src?.map(toOriginal).toList();
+        return RecognizedText(
+          text: r.text,
+          boundingBox: frame.destRectToSrc(r.boundingBox).shift(off),
+          cornerPoints: mapOffsets(r.cornerPoints),
+          confidence: r.confidence,
+          elementCorners: r.elementCorners
+              ?.map(mapOffsets)
+              .whereType<List<Offset>>()
+              .toList(),
+        );
+      }).toList();
+    } catch (e) {
+      debugPrint('OcrService: region rotate-$angleDeg failed: $e');
       return [];
     }
   }
