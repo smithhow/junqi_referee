@@ -11,16 +11,23 @@ import 'package:junqi_referee/services/ocr_service.dart';
 import 'package:junqi_referee/services/piece_locator.dart';
 import 'package:junqi_referee/utils/rank_voting.dart';
 
-/// 诊断探针：CAP3699 的**第二颗**棋子为何没通过 OCR 军衔门。
+/// 诊断探针（有界版）：CAP3699 的**第二颗**棋子为何没通过 OCR 军衔门。
 ///
 /// 复刻 `PieceLocator.locate` 的漏斗（同一批参数）并逐候选打印：
 ///   - 漏斗计数：lines / picked / candidateRects / afterScore / afterSuppress / topTaken
 ///   - 每个 top 候选的 (cx,cy,sideA,sideB,angle,score)
 ///   - OCR 确认：每个候选的 scan 裁剪框 + 3 个试次 (shrink 0/0.15/0.25)
-///     每次识别出的全部 text、是否过 `PieceLocator.hasValidRank`、投票结果
+///     每次识别出的全部 text、是否过 `PieceLocator.hasValidRank`
+///
+/// **有界保证**：top 硬上限 [kMaxTop]=12；OCR 调用硬上限 12×3=36；
+/// 每次 OCR 单调用 60s 超时；每步打印 stage 心跳，卡住即可定位。
 ///
 /// 目的：判定问题属于 (a) 只有 1 个候选到达 OCR（几何）/ (b) 2 个到达但第 2 个
 /// 的裁剪没读出有效军衔（识别）/ (c) 2 个都确认但 bestPair/suppress 丢了一个。
+const int kMaxTop = 12;
+const int kMaxOcrCalls = kMaxTop * 3;
+const List<double> kTrials = [0.0, 0.15, 0.25];
+
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
@@ -67,19 +74,30 @@ void main() {
     final back = origW / w;
     final bd = await frame.image.toByteData(format: ImageByteFormat.rawRgba);
     final rgba = bd!.buffer.asUint8List();
+    // ignore: avoid_print
+    print('PROBE|stage|decoded orig=${origW}x$origH work=${w}x$h');
 
-    // ---- 漏斗 ----
+    // ---- 漏斗（与 locate 同参数）----
     final grad = sobelGradientsColor(rgba, w, h);
+    // ignore: avoid_print
+    print('PROBE|stage|sobel done');
     final lines = detectLines(grad, w, h);
+    // ignore: avoid_print
+    print('PROBE|stage|detectLines done lines=${lines.length}');
     final picked = selectLinesForRects(lines);
     final minSide = w * 0.04;
     final maxSide = w * 0.60;
     final allRects = candidateRects(picked, minSidePx: minSide, maxSidePx: maxSide);
+    // ignore: avoid_print
+    print('PROBE|stage|candidateRects done allRects=${allRects.length}');
     final scored = allRects.map((r) => scoreRect(r, grad, w, h)).toList();
+    // ignore: avoid_print
+    print('PROBE|stage|scoring done scored=${scored.length}');
     final afterScore = scored.where((r) => r.score >= 0.35).toList();
     final kept = suppressOverlaps(afterScore);
     kept.sort((a, b) => b.score.compareTo(a.score));
-    final top = kept.take(12).toList();
+    // 硬上限：locate 取 12，这里同样限 12（防呆，绝不放大）
+    final top = kept.take(kMaxTop).toList();
 
     // ignore: avoid_print
     print('PROBE|funnel|orig=${origW}x$origH work=${w}x$h back=${back.toStringAsFixed(3)} '
@@ -97,7 +115,8 @@ void main() {
     // ---- OCR 确认（与 locate 同一循环）----
     final confirmed = <LocatedPiece>[];
     var reachedOcr = 0;
-    for (var i = 0; i < top.length; i++) {
+    var ocrCalls = 0;
+    for (var i = 0; i < top.length && i < kMaxTop; i++) {
       final r = top[i];
       final box = _bboxScaled(r, back);
       if (box.width < 8 || box.height < 8) {
@@ -114,11 +133,23 @@ void main() {
         (box.right + pad).clamp(0, origW.toDouble()),
         (box.bottom + pad).clamp(0, origH.toDouble()),
       );
+      // ignore: avoid_print
+      print('PROBE|ocr[$i]|scan=L${scan.left.round()},T${scan.top.round()},'
+          'R${scan.right.round()},B${scan.bottom.round()}');
       final rawTexts = <String>[];
-      for (final sh in [0.0, 0.15, 0.25]) {
+      for (final sh in kTrials) {
+        if (ocrCalls >= kMaxOcrCalls) {
+          // ignore: avoid_print
+          print('PROBE|ocr[$i]|shrink=$sh|ABORT callBudget=$kMaxOcrCalls');
+          break;
+        }
+        ocrCalls++;
         List<RecognizedText> out;
         try {
-          out = await ocr.processImageRegion(path, scan, shrinkRatio: sh);
+          // 单次调用硬超时：ML Kit 一旦卡死也不会拖垮整轮
+          out = await ocr
+              .processImageRegion(path, scan, shrinkRatio: sh)
+              .timeout(const Duration(seconds: 60));
         } catch (e) {
           // ignore: avoid_print
           print('PROBE|ocr[$i]|shrink=$sh|ERROR $e');
@@ -149,7 +180,7 @@ void main() {
       ));
     }
     // ignore: avoid_print
-    print('PROBE|reachedOcr|count=$reachedOcr');
+    print('PROBE|reachedOcr|count=$reachedOcr ocrCalls=$ocrCalls');
     // ignore: avoid_print
     print('PROBE|confirmed|count=${confirmed.length} '
         'ranks=${confirmed.map((e) => e.rank.name).join(",")}');
@@ -170,6 +201,8 @@ void main() {
       print('PROBE|pair|found n=${matched.length} '
           'ranks=${matched.map((e) => e.rank.name).join(",")}');
     }
+    // ignore: avoid_print
+    print('PROBE|result|DONE');
   }, timeout: const Timeout(Duration(minutes: 20)));
 }
 
