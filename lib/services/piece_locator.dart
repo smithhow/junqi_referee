@@ -9,6 +9,7 @@ import '../utils/rank_mapping.dart';
 import '../utils/rank_voting.dart';
 import 'line_detector.dart';
 import 'ocr_service.dart';
+import 'piece_region.dart';
 
 /// 一个矩形候选。
 ///
@@ -513,61 +514,32 @@ class PieceLocator {
     // OCR 确认：**在原图坐标下**裁剪 + 识别
     final confirmed = <LocatedPiece>[];
     for (final r in top) {
-      final box = _bboxScaled(r, back);
-      if (box.width < 8 || box.height < 8) {
-        continue;
-      }
-      // 外扩 12%（相对自身边长），把棋子完整边缘纳入
-      final pad = 0.12 * math.max(r.sideA, r.sideB) * back;
-      final scan = Rect.fromLTRB(
-        (box.left - pad).clamp(0, origW.toDouble()),
-        (box.top - pad).clamp(0, origH.toDouble()),
-        (box.right + pad).clamp(0, origW.toDouble()),
-        (box.bottom + pad).clamp(0, origH.toDouble()),
-      );
-      // 每候选：3 试次 OCR（shrinkRatio 0/0.15/0.25），把每试次的候选文本全部
-      // 丢给 voteRankFromTexts 投票；hasValidRank 过滤掉无需入读的噪音文本
-      // （与生产三重门一致，hasValidRank 保留）。
-      final trials = [0.0, 0.15, 0.25];
-      final rawTexts = <String>[];
-      for (final sh in trials) {
-        List<RecognizedText> out;
-        try {
-          out = await _ocr.processImageRegion(imagePath, scan, shrinkRatio: sh);
-        } catch (_) {
-          continue;
-        }
-        for (final o in out) {
-          if (hasValidRank(o.text)) rawTexts.add(o.text);
+      final p = await _confirmRect(imagePath, r, back, origW, origH);
+      if (p != null) confirmed.add(p);
+    }
+
+    // ===== 非封闭棋子补位（不要求闭合，用可见面区域认军衔）=====
+    // 前段 Hough 候选要求两条平行的**两组**强边闭合成矩形；探出画面（缺一
+    // 侧边）或被手指遮挡的棋子只有部分可见直边，会整体漏定位——实测
+    // CAP3699 第二子 n=1（该子文字实测 ~45° 斜排、浅字蓝底）。仅当常规路径
+    // 确认**不足两颗**时，再从颜色梯度边图的"内部区域"补一个候选源
+    // （含触画面边界的可见面，[pieceRegionsFromEdges] includeFrameTouch），
+    // 用同一套 OCR 确认（含斜排旋转试次）补位。两颗都已确认时此段不执行，
+    // 居中/封闭棋子**逐位不变**（门控）。
+    if (confirmed.length < 2) {
+      final regions =
+          pieceRegionsFromEdges(grad.mag, w, h, includeFrameTouch: true);
+      _log('PieceLocator: recover faces — ${regions.length} region candidates');
+      for (final r in regions) {
+        if (confirmed.length >= 2) break;
+        // 与已确认框重叠的可见面跳过（避免对同一颗重复 OCR）。
+        final rs = _rectScaled(r, back);
+        if (confirmed.any((e) => _rectIou(e.rect, rs) > 0.3)) continue;
+        final p = await _confirmRect(imagePath, r, back, origW, origH);
+        if (p != null && !confirmed.any((e) => _rectIou(e.rect, p.rect) > 0.3)) {
+          confirmed.add(p);
         }
       }
-      // 基础 3 试次一个有效军衔都没读出：棋子文字可能大角度倾斜（实测斜排
-      // ~45°），ML Kit 对斜排中文召回差。追加旋转试次（把裁剪旋到水平再 OCR）。
-      // 仅在前 3 试次全空时触发，正常候选零额外开销。
-      if (rawTexts.isEmpty) {
-        for (final angle in const [45.0, 135.0, 90.0, 180.0]) {
-          List<RecognizedText> out;
-          try {
-            out = await _ocr.processImageRegion(imagePath, scan,
-                shrinkRatio: 0.15, rotations: [angle]);
-          } catch (_) {
-            continue;
-          }
-          for (final o in out) {
-            if (hasValidRank(o.text)) rawTexts.add(o.text);
-          }
-          if (rawTexts.isNotEmpty) break;
-        }
-      }
-      final rk = voteRankFromTexts(rawTexts);
-      if (rk == Rank.unknown) continue;
-      // 不在这里钳制返回矩形：钳制只应作用于"本棋子采样"（在 analyzeColor
-      // 内对角点做），不能改变定位框的原始几何——否则一颗探出画面的棋子的
-      // 钳制会改动它相邻那颗棋子的接缝/邻域几何，把邻居结果也带翻（解耦）。
-      confirmed.add(LocatedPiece(
-          rect: _rectScaled(r, back),
-          rawText: bestRawFromTexts(rawTexts, rk),
-          rank: rk));
     }
     _log('PieceLocator: ${confirmed.length} confirmed pieces');
 
@@ -579,6 +551,65 @@ class PieceLocator {
     return confirmed
         .where((e) => identical(e.rect, pair.$1) || identical(e.rect, pair.$2))
         .toList();
+  }
+
+  /// 对一个候选框做 OCR 军衔确认，成功返回 [LocatedPiece]，失败返回 null。
+  ///
+  /// 多重试次：基础 3 试次（shrinkRatio 0/0.15/0.25）——每试次的候选文本全部
+  /// 丢给 [voteRankFromTexts] 投票，[hasValidRank] 过滤噪音（与生产三重门一致）。
+  /// 若基础 3 试次一个有效军衔都没读出（棋子文字可能大角度倾斜，实测斜排
+  /// ~45°），追加旋转试次（把裁剪旋到水平再 OCR）；仅在前 3 试次全空时触发，
+  /// 正常候选零额外开销。
+  ///
+  /// 抽成方法供常规 Hough 候选与"非封闭棋子补位"的可见面候选共用。
+  Future<LocatedPiece?> _confirmRect(
+      String imagePath, RectCandidate r, double back, int origW, int origH) async {
+    final box = _bboxScaled(r, back);
+    if (box.width < 8 || box.height < 8) return null;
+    // 外扩 12%（相对自身边长），把棋子完整边缘纳入
+    final pad = 0.12 * math.max(r.sideA, r.sideB) * back;
+    final scan = Rect.fromLTRB(
+      (box.left - pad).clamp(0, origW.toDouble()),
+      (box.top - pad).clamp(0, origH.toDouble()),
+      (box.right + pad).clamp(0, origW.toDouble()),
+      (box.bottom + pad).clamp(0, origH.toDouble()),
+    );
+    final rawTexts = <String>[];
+    for (final sh in const [0.0, 0.15, 0.25]) {
+      List<RecognizedText> out;
+      try {
+        out = await _ocr.processImageRegion(imagePath, scan, shrinkRatio: sh);
+      } catch (_) {
+        continue;
+      }
+      for (final o in out) {
+        if (hasValidRank(o.text)) rawTexts.add(o.text);
+      }
+    }
+    if (rawTexts.isEmpty) {
+      for (final angle in const [45.0, 135.0, 90.0, 180.0]) {
+        List<RecognizedText> out;
+        try {
+          out = await _ocr.processImageRegion(imagePath, scan,
+              shrinkRatio: 0.15, rotations: [angle]);
+        } catch (_) {
+          continue;
+        }
+        for (final o in out) {
+          if (hasValidRank(o.text)) rawTexts.add(o.text);
+        }
+        if (rawTexts.isNotEmpty) break;
+      }
+    }
+    final rk = voteRankFromTexts(rawTexts);
+    if (rk == Rank.unknown) return null;
+    // 不在这里钳制返回矩形：钳制只应作用于"本棋子采样"（在 analyzeColor
+    // 内对角点做），不能改变定位框的原始几何——否则一颗探出画面的棋子的
+    // 钳制会改动它相邻那颗棋子的接缝/邻域几何，把邻居结果也带翻（解耦）。
+    return LocatedPiece(
+        rect: _rectScaled(r, back),
+        rawText: bestRawFromTexts(rawTexts, rk),
+        rank: rk);
   }
 }
 

@@ -402,6 +402,10 @@ class OcrService {
 
   /// 把裁剪区域（原图坐标 x0,y0,rw,rh）绕其中心顺时针旋转 [angleDeg] 度后
   /// OCR，并把结果框映射回**原图坐标**。用于处理斜排文字。
+  ///
+  /// **多通道预处理**：旋转后再跑与原图裁剪同款的"红通道 + gamma0.4"通道。
+  /// 实测斜排的**浅字蓝底**（白字蓝底）在裸旋转图上 ML Kit 一行都召不回
+  /// （低对比 + 旋转插值），而红通道把蓝压暗、白字保亮，gamma 提对比后可读。
   Future<List<RecognizedText>> _regionRotatedPass(
       ui.Image image, int x0, int y0, int rw, int rh, double angleDeg) async {
     try {
@@ -412,9 +416,29 @@ class OcrService {
           Rect.fromLTWH(x0.toDouble(), y0.toDouble(), rw.toDouble(), rh.toDouble()),
           angleDeg, frame);
       if (rgba == null) return [];
-      final res = await _extractResults(InputImage.fromBitmap(
-        bitmap: rgba, width: frame.destWidthPx, height: frame.destHeightPx,
-      ));
+      final dW = frame.destWidthPx, dH = frame.destHeightPx;
+      var res = await _extractResults(
+          InputImage.fromBitmap(bitmap: rgba, width: dW, height: dH));
+      Uint8List? processedRed;
+      Uint8List? processedGamma;
+      try {
+        final preproc = await Future.wait([
+          Future(() => ImageProcessor.fullPreprocessRed(rgba, dW, dH)),
+          Future(() => ImageProcessor.fullPreprocessGamma(rgba, dW, dH, gamma: 0.4)),
+        ]);
+        processedRed = preproc[0];
+        processedGamma = preproc[1];
+      } catch (e) {
+        debugPrint('OcrService: rotated-$angleDeg preproc failed: $e');
+      }
+      if (processedRed != null) {
+        res = _mergeResults(res, await _extractResults(InputImage.fromBitmap(
+            bitmap: processedRed, width: dW, height: dH)));
+      }
+      if (processedGamma != null) {
+        res = _mergeResults(res, await _extractResults(InputImage.fromBitmap(
+            bitmap: processedGamma, width: dW, height: dH)));
+      }
       final off = Offset(x0.toDouble(), y0.toDouble());
       return res.map((r) {
         Offset toOriginal(Offset p) => frame.destToSrc(p) + off;
