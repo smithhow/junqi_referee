@@ -9,7 +9,6 @@ import '../utils/rank_mapping.dart';
 import '../utils/rank_voting.dart';
 import 'line_detector.dart';
 import 'ocr_service.dart';
-import 'piece_region.dart';
 
 /// 一个矩形候选。
 ///
@@ -518,29 +517,6 @@ class PieceLocator {
       if (p != null) confirmed.add(p);
     }
 
-    // ===== 非封闭棋子补位（不要求闭合，用可见面区域认军衔）=====
-    // 前段 Hough 候选要求两条平行的**两组**强边闭合成矩形；探出画面（缺一
-    // 侧边）或被手指遮挡的棋子只有部分可见直边，会整体漏定位——实测
-    // CAP3699 第二子 n=1（该子文字实测 ~45° 斜排、浅字蓝底）。仅当常规路径
-    // 确认**不足两颗**时，再从颜色梯度边图的"内部区域"补一个候选源
-    // （含触画面边界的可见面，[pieceRegionsFromEdges] includeFrameTouch），
-    // 用同一套 OCR 确认（含斜排旋转试次）补位。两颗都已确认时此段不执行，
-    // 居中/封闭棋子**逐位不变**（门控）。
-    if (confirmed.length < 2) {
-      final regions =
-          pieceRegionsFromEdges(grad.mag, w, h, includeFrameTouch: true);
-      _log('PieceLocator: recover faces — ${regions.length} region candidates');
-      for (final r in regions) {
-        if (confirmed.length >= 2) break;
-        // 与已确认框重叠的可见面跳过（避免对同一颗重复 OCR）。
-        final rs = _rectScaled(r, back);
-        if (confirmed.any((e) => _rectIou(e.rect, rs) > 0.3)) continue;
-        final p = await _confirmRect(imagePath, r, back, origW, origH);
-        if (p != null && !confirmed.any((e) => _rectIou(e.rect, p.rect) > 0.3)) {
-          confirmed.add(p);
-        }
-      }
-    }
     _log('PieceLocator: ${confirmed.length} confirmed pieces');
 
     final cand = confirmed.map((e) => e.rect).toList();
@@ -561,7 +537,6 @@ class PieceLocator {
   /// ~45°），追加旋转试次（把裁剪旋到水平再 OCR）；仅在前 3 试次全空时触发，
   /// 正常候选零额外开销。
   ///
-  /// 抽成方法供常规 Hough 候选与"非封闭棋子补位"的可见面候选共用。
   Future<LocatedPiece?> _confirmRect(
       String imagePath, RectCandidate r, double back, int origW, int origH) async {
     final box = _bboxScaled(r, back);
