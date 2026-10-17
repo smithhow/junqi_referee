@@ -442,48 +442,52 @@ void main() {
 
 > 说明：真实样本的偏差大、`classify([单个像素])` 只验证颜色归属一致；最终一致性仍以 Task 6 的 51 张 A/B 为准。
 
-- [ ] **Step 2: 实现接入（两个采样点）**
+- [ ] **Step 2: 实现接入（在"分类命名"收口处，不改采样/分离）**
+
+> **设计修订（2026-10-08，控制端）**：反漂移的本质是修**颜色命名**，不应改动"底/字分离"。
+> 先前把反漂移加在采样→k-means 之前，会改变分离 → 既有 `color_bg_text_swap_test.dart`
+> 蓝/白互换 6→8 回归。**改法**：只在分类收口 `_classifyColors(...)` 处对输入反漂移，
+> 采样与 k-means 分离保持基线不变。这样两条路径统一覆盖，且不回归分离质量。
 
 打开 `lib/services/color_detector.dart`：
 
 1. 顶部引入：`import 'piece_drift.dart';`（相对 `lib/services/` 同目录）。
-2. **quad 路径**（约 `:274`）：把一行 `final hsv = HSVColor.fromRgb(r, g, b);` 改为"先判 glare、再审带色相夹断、再反漂移"：
+2. 找到私有的分类包装器 `_classifyColors(List<HSVColor> colors)`（约 `:1142-1146`，它内部调用
+   `ColorClassifier.classify`）。把它改为**先剔带色相夹断像素、再反漂移、再分类**：
 
 ```dart
-    var hsv = HSVColor.fromRgb(r, g, b);
-    textRegionPixelCount++;
-    if (_isGlare(hsv)) { glarePixelCount++; continue; }      // 既有：glare 不参与
-    if (ColorDrift.isSaturatedOrClipped(hsv)) continue;      // 新增：带色相且夹断（反光/脏污）剔除
-    hsv = ColorDrift.deDrift(hsv);                           // 新增：反漂移到 D65 空间
-```
-
-> 原代码是 `final hsv = ...; textRegionPixelCount++; if (_isGlare(hsv)) {...} scanPixels.add(...)`；请保持 `textRegionPixelCount++` 与 `glarePixelCount` 与原 XML 一致，只把 `final`→`var` 并在 `_isGlare` 判断后插入两行。
-
-3. **k-means 兜底路径**（约 `:362-378`）：在 `_collectPixelsInRect` 结果之后、`_kMeansPixelRgb2` 之前，过滤+反漂移：
-
-```dart
-    final allPixels0 = _collectPixelsInRect(buffer, width, height, scanRect, step: 2);
-    final allPixels = <_CollectedPixel>[];
-    for (final sp in allPixels0) {
-      if (ColorDrift.isSaturatedOrClipped(sp.hsv)) continue;
-      allPixels.add(_CollectedPixel(
-          x: sp.x, y: sp.y, brightness: sp.brightness,
-          hsv: ColorDrift.deDrift(sp.hsv)));
+  _ColorVoteResult _classifyColors(List<HSVColor> colors) {
+    // 反漂移只作用于"颜色命名"，不改动底/字分离（分离在 k-means，用原始像素）。
+    final de = <HSVColor>[];
+    for (final c in colors) {
+      if (ColorDrift.isSaturatedOrClipped(c)) continue; // 带色相且夹断，不可靠反漂移，剔出投票
+      de.add(ColorDrift.deDrift(c));
     }
+    final r = ColorClassifier.classify(de); // 原实现即调此；保持返回类型转换不变
+    return ...; // 保持该包装器原有的 _ColorVoteResult 返回构造
+  }
 ```
 
-4. `_isGlare` 的空过滤器语义不变；`textHSV`/`bgHSV` 里现在装**反漂移后**的值；`ColorClassifier.classify` 阈值语义不变（输入已近似 D65，原色带阈值适用）。不得删除既有 `glarePixelCount` 统计变量与日志字符串。
+> 保持该包装器原有的返回结构与字段（`_ColorVoteResult`）。若它内部还做别的转换，只插入
+> "过滤+反漂移"到传给 `ColorClassifier.classify` 的参数上，其余不动。
+
+3. **不要**改动采样循环（quad 路径的 `HSVColor.fromRgb`、`_collectPixelsInRect`/`_kMeansPixelRgb2`）、
+   `_isGlare`、`glarePixelCount`、`textHSV`/`bgHSV` 的构建与任何日志字符串。分离与聚类保持基线。
+
+4. 说明：`_classifyColors` 被 quad 路径与 k-means 兜底路径共同调用 → 一处改动覆盖两条路径；
+   分类输入已是近似 D65，`ColorClassifier` 原色带阈值语义不变。
 
 - [ ] **Step 3: 回归 + 完成测试**
 
-`flutter test test/color_detector_quad_test.dart test/color_classifier_test.dart test/color_drift_detector_test.dart && flutter test`
-预期：新测试绿；既有 132 全绿（反漂移参数来自 Task 1 实测；若现有颜色测试出现断言漂移，把漂移记录进报告并核实是"行为变对"还是"误伤"，不得悄悄改断言）。
+`flutter test test/color_bg_text_swap_test.dart test/color_detector_quad_test.dart test/color_classifier_test.dart test/color_drift_detector_test.dart && flutter test`
+预期：新测试绿；既有全绿——**尤其 `color_bg_text_swap_test.dart` 必须保持基线通过**（分离未改）。
+若个别既有颜色测试的命名断言随反漂移变化，逐条核实是"命名变对"还是"误伤"并记录在报告，不得悄悄改断言。
 
 - [ ] **Step 4: 提交**
 
 ```bash
 git -C "D:\junqi_referee" add lib/services/color_detector.dart test/color_drift_detector_test.dart
-git -C "D:\junqi_referee" commit -m "feat: analyzeColor 采样链接入反漂移"
+git -C "D:\junqi_referee" commit -m "feat: 颜色分类收口处接入反漂移（不改底/字分离）"
 ```
 
 ---
