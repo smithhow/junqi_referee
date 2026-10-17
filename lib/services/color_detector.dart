@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' show sqrt, cos, sin, pi, min, max, atan2;
 import 'dart:ui';
@@ -197,6 +197,7 @@ class ColorDetector {
     Offset? charCenter2,
     double? splitX,
     SeamLine? seamLine,
+    bool trustedTightQuad = false,
   }) async {
     debugPrint('ColorDetector: analyzing $imagePath at $textRegion');
     try {
@@ -692,8 +693,40 @@ class ColorDetector {
       //     有条件接管(试过，弃用)  底色 72% 字色 76% 全对 72%
       //     无条件接管(采用)        底色 88% 字色 92% 全对 88%
       // 曾试过"只在 primary 不自洽时接管"，结果反而更差并让 4 张已认对的图回归。
-      final recovered =
-          _recoverByHue(buffer, width, height, hueRegion,
+      // A locator-supplied tight quad is already the physical piece boundary.
+      // Read bg/text straight from that oriented quad and bypass the whole-bbox
+      // hue override, which is tuned for inflated OCR boxes.
+      var directQuadRead = false;
+      if (trustedTightQuad && cornerPoints != null && cornerPoints.length >= 4) {
+        final direct = _cutedgeRead(
+            buffer, width, height, cornerPoints.sublist(0, 4));
+        if (direct != null) {
+          textColor = direct.textColor;
+          bgColor = direct.bgColor;
+          textHSV
+            ..clear()
+            ..addAll(direct.text);
+          bgHSV
+            ..clear()
+            ..addAll(direct.bg);
+          directQuadRead = true;
+          if (debugSink != null) {
+            final bm = _medianRgbOf(direct.bg);
+            final tm = _medianRgbOf(direct.text);
+            _diag('directquad|trigger=true|bg=${direct.bgColor.name}'
+                '|text=${direct.textColor.name}'
+                '|bgMed=${bm.$1},${bm.$2},${bm.$3}'
+                '|textMed=${tm.$1},${tm.$2},${tm.$3}'
+                '|bandN=${direct.bg.length}|textN=${direct.text.length}');
+          }
+        } else if (debugSink != null) {
+          _diag('directquad|trigger=true|result=null');
+        }
+      }
+
+      final recovered = directQuadRead
+          ? null
+          : _recoverByHue(buffer, width, height, hueRegion,
               whiteMassIsText: coloredOwnsBorder, siblingQuads: siblingQuads);
       if (recovered != null) {
         textColor = recovered.textColor;
@@ -758,7 +791,7 @@ class ColorDetector {
       // 换用"认准"法：底色 = 可见面内环带中位；文字 = 中心区去眩光后的
       // 色相异于底色 ∪ 近中性亮 ∪ 暗于底色 三路并集中位（宿主已验证 10/10）。
       // 仅当 cornerPoints 存在且接触画面边界时生效；画面内棋子完全不受影响。
-      if (cornerPoints != null && cornerPoints.length >= 4) {
+      if (!directQuadRead && cornerPoints != null && cornerPoints.length >= 4) {
         var cutQuad = cornerPoints.sublist(0, 4);
         var borderTouched = _quadTouchesImageBorder(cutQuad, width, height);
         // 定位框可能停在画面边界内侧（真实棋子却探出画面）：若**棋子面色**
@@ -2023,7 +2056,6 @@ class ColorDetector {
     final x1 = qx1.round().clamp(0, width - 1);
     final y1 = qy1.round().clamp(0, height - 1);
 
-    // 被画面截断的边（该侧不是棋子真实轮廓）
     bool sideTouched(double v, double limit) => v <= 1.0 || v >= limit - 1.0;
     final leftTouch = sideTouched(qx0, width.toDouble());
     final rightTouch = sideTouched(qx1, width.toDouble());
@@ -2052,22 +2084,38 @@ class ColorDetector {
     final bgColor = _classifyColors([bgHsv]).winner;
     if (bgColor == PieceColor.unknown) return null;
 
-    // 文字：中心 60% 区域（含字迹像素，不要用去字后的面掩码）
-    final cx = (qx0 + qx1) / 2, cy = (qy0 + qy1) / 2;
-    final hw = (qx1 - qx0) * 0.3, hh = (qy1 - qy0) * 0.3;
-    final tx0 = (cx - hw).round().clamp(0, width - 1);
-    final ty0 = (cy - hh).round().clamp(0, height - 1);
-    final tx1 = (cx + hw).round().clamp(0, width - 1);
-    final ty1 = (cy + hh).round().clamp(0, height - 1);
+    // Text: oriented central 60% of the quad (glyph pixels included).
+    final uDir = _quadDirection(quad);
+    final vDir = Offset(-uDir.dy, uDir.dx);
+    var cx = 0.0, cy = 0.0;
+    for (final p in quad) { cx += p.dx; cy += p.dy; }
+    cx /= quad.length; cy /= quad.length;
+    var uMin = double.infinity, uMax = double.negativeInfinity;
+    var vMin = double.infinity, vMax = double.negativeInfinity;
+    for (final p in quad) {
+      final du = (p.dx - cx) * uDir.dx + (p.dy - cy) * uDir.dy;
+      final dv = (p.dx - cx) * vDir.dx + (p.dy - cy) * vDir.dy;
+      if (du < uMin) uMin = du; if (du > uMax) uMax = du;
+      if (dv < vMin) vMin = dv; if (dv > vMax) vMax = dv;
+    }
+    final uMid = (uMin + uMax) / 2, vMid = (vMin + vMax) / 2;
+    final uHalf = (uMax - uMin) * 0.3, vHalf = (vMax - vMin) * 0.3;
+
     final text = <HSVColor>[];
-    for (int py = ty0; py <= ty1; py += 2) {
-      for (int px = tx0; px <= tx1; px += 2) {
+    for (int py = y0; py <= y1; py += 2) {
+      for (int px = x0; px <= x1; px += 2) {
+        final p = Offset(px.toDouble(), py.toDouble());
+        if (!_pointInQuad(p, quad)) continue;
+        final du = (p.dx - cx) * uDir.dx + (p.dy - cy) * uDir.dy;
+        final dv = (p.dx - cx) * vDir.dx + (p.dy - cy) * vDir.dy;
+        if ((du - uMid).abs() > uHalf || (dv - vMid).abs() > vHalf) continue;
         final idx = (py * width + px) * 4;
         if (idx + 2 >= buffer.length) continue;
         final hsv = HSVColor.fromRgb(buffer[idx], buffer[idx + 1], buffer[idx + 2]);
-        // 去镜面眩光
-        if (hsv.v > 0.85 && hsv.s < 0.30) continue;
-        final hueHit = ColorClassifier.hueDistance(hsv.h, bgHsv.h) > 40.0;
+        final glare = hsv.v > 0.85 && hsv.s < 0.30;
+        final hueHit = !glare &&
+            hsv.s > 0.25 &&
+            ColorClassifier.hueDistance(hsv.h, bgHsv.h) > 40.0;
         final brightNeutral = hsv.s < 0.18 && hsv.v > 0.6;
         final darker = hsv.v < bgHsv.v - 0.15 && hsv.s > 0.2;
         if (hueHit || brightNeutral || darker) text.add(hsv);
@@ -2075,16 +2123,17 @@ class ColorDetector {
     }
     if (text.length < 8) return null;
     final txMed = _medianRgbOf(text);
-    final textColor =
-        _classifyColors([HSVColor.fromRgb(txMed.$1, txMed.$2, txMed.$3)]).winner;
-    if (textColor == PieceColor.unknown) return null;
-    // 物理不变量：文字与底色必然不同色（可读性设计）。相等 = 采样失真
-    // （例如把定位器误检出的"跨子大框"当棋子），退回原路径。
-    if (textColor == bgColor &&
-        bgColor != PieceColor.white &&
-        bgColor != PieceColor.black) {
-      return null;
+    final txHsv = HSVColor.fromRgb(txMed.$1, txMed.$2, txMed.$3);
+    var textColor = _classifyColors([txHsv]).winner;
+    // White glyphs on glossy blue faces land just below the global white
+    // threshold after glare is removed; the low-saturation median is white.
+    if ((textColor == PieceColor.unknown || textColor == PieceColor.red) &&
+        txHsv.s < 0.25 &&
+        txHsv.v >= 0.55) {
+      textColor = PieceColor.white;
     }
+    if (textColor == PieceColor.unknown) return null;
+    if (textColor == bgColor) return null;
     return (text: text, bg: band, textColor: textColor, bgColor: bgColor);
   }
 

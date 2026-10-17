@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -92,19 +93,40 @@ Future<(int, int, Gradients)> loadGradients(String imagePath) async {
   return (w, h, sobelGradientsColor(bd!.buffer.asUint8List(), w, h));
 }
 
+Future<(int, int, Uint8List)> loadRgba(String imagePath) async {
+  final bytes = await File(imagePath).readAsBytes();
+  final codec = await instantiateImageCodec(bytes);
+  final frame0 = await codec.getNextFrame();
+  final origW = frame0.image.width, origH = frame0.image.height;
+  final origLong = origW > origH ? origW : origH;
+  const target = 480;
+  final k = target / origLong;
+  final w = (origW * k).round(), h = (origH * k).round();
+  final frame = await (await instantiateImageCodec(
+    bytes,
+    targetWidth: w,
+    targetHeight: h,
+  )).getNextFrame();
+  final bd = await frame.image.toByteData(format: ImageByteFormat.rawRgba);
+  return (w, h, bd!.buffer.asUint8List());
+}
+
 List<RectCandidate> locatorTopCandidates(
   List<LineSegment> lines,
   Gradients grad,
   int w,
   int h,
+  Uint8List rgba,
 ) {
   final minSide = w * 0.04, maxSide = w * 0.60;
-  var rs = candidateRects(
+  final all = candidateRects(
     selectLinesForRects(lines),
     minSidePx: minSide,
     maxSidePx: maxSide,
   ).map((r) => scoreRect(r, grad, w, h)).where((r) => r.score >= 0.35).toList();
-  rs = suppressCompositeRects(rs);
+  final selected = selectTightPieceCandidates(all, rgba, w, h);
+  if (selected.isNotEmpty) return selected;
+  var rs = suppressCompositeRects(all);
   rs = suppressOverlaps(rs)..sort((a, b) => b.score.compareTo(a.score));
   return rs.take(12).toList();
 }
@@ -180,14 +202,19 @@ void main() {
       final (w, h, grad) = await loadGradients(
         r'D:\junqi_referee\junqi_refereeimages\CAP794010058739014263.jpg',
       );
-      final top = locatorTopCandidates(detectLines(grad, w, h), grad, w, h);
+      final (_, _, rgba) = await loadRgba(
+        r'D:\junqi_referee\junqi_refereeimages\CAP794010058739014263.jpg',
+      );
+      final top =
+          locatorTopCandidates(detectLines(grad, w, h), grad, w, h, rgba);
+      expect(top.length, 2, reason: 'tight selection must return two pieces');
       expect(
-        top.any((r) => nearPiece(r, 118.9, 256.7, 78, 112.7)),
+        top.any((r) => nearPiece(r, 118.9, 256.7, 78, 112.7, sideTol: 0.10)),
         isTrue,
         reason: '缺蓝色紧四边形，实际 ${top.map((e) => e.toString()).toList()}',
       );
       expect(
-        top.any((r) => nearPiece(r, 59.0, 203.5, 82.8, 112.6)),
+        top.any((r) => nearPiece(r, 59.0, 203.5, 82.8, 112.6, sideTol: 0.10)),
         isTrue,
         reason: '缺黄色紧四边形，实际 ${top.map((e) => e.toString()).toList()}',
       );
@@ -207,14 +234,19 @@ void main() {
       final (w, h, grad) = await loadGradients(
         r'D:\junqi_referee\junqi_refereeimages\CAP5477317465201779180.jpg',
       );
-      final top = locatorTopCandidates(detectLines(grad, w, h), grad, w, h);
+      final (_, _, rgba) = await loadRgba(
+        r'D:\junqi_referee\junqi_refereeimages\CAP5477317465201779180.jpg',
+      );
+      final top =
+          locatorTopCandidates(detectLines(grad, w, h), grad, w, h, rgba);
+      expect(top.length, 2, reason: 'tight selection must return two pieces');
       expect(
-        top.any((r) => nearPiece(r, 143.4, 280.0, 75.5, 108.7)),
+        top.any((r) => nearPiece(r, 143.4, 280.0, 75.5, 108.7, sideTol: 0.10)),
         isTrue,
         reason: '缺蓝色紧四边形，实际 ${top.map((e) => e.toString()).toList()}',
       );
       expect(
-        top.any((r) => nearPiece(r, 88.4, 229.9, 74.0, 105.6)),
+        top.any((r) => nearPiece(r, 88.4, 229.9, 74.0, 105.6, sideTol: 0.10)),
         isTrue,
         reason: '缺黄色紧四边形，实际 ${top.map((e) => e.toString()).toList()}',
       );
@@ -224,6 +256,38 @@ void main() {
               r.area > 15000 &&
               containsPoint(r, 143.4, 280.0) &&
               containsPoint(r, 88.4, 229.9),
+        ),
+        isEmpty,
+        reason: 'no union box over both pieces',
+      );
+    }, timeout: const Timeout(Duration(minutes: 5)));
+
+    test('CAP3699 top candidates contain two tight quads and no union', () async {
+      final (w, h, grad) = await loadGradients(
+        r'D:\junqi_referee\junqi_refereeimages\CAP3699463380476713360.jpg',
+      );
+      final (_, _, rgba) = await loadRgba(
+        r'D:\junqi_referee\junqi_refereeimages\CAP3699463380476713360.jpg',
+      );
+      final top =
+          locatorTopCandidates(detectLines(grad, w, h), grad, w, h, rgba);
+      expect(top.length, 2, reason: 'tight selection must return two pieces');
+      expect(
+        top.any((r) => nearPiece(r, 99.2, 267.6, 81.8, 115.4, sideTol: 0.10)),
+        isTrue,
+        reason: '缺蓝色紧四边形，实际 ${top.map((e) => e.toString()).toList()}',
+      );
+      expect(
+        top.any((r) => nearPiece(r, 40.7, 210.3, 82.0, 114.5, sideTol: 0.10)),
+        isTrue,
+        reason: '缺黄色紧四边形，实际 ${top.map((e) => e.toString()).toList()}',
+      );
+      expect(
+        top.where(
+          (r) =>
+              r.area > 15000 &&
+              containsPoint(r, 99.2, 267.6) &&
+              containsPoint(r, 40.7, 210.3),
         ),
         isEmpty,
         reason: '不应把同时包住两颗棋子的并集留在顶部候选',

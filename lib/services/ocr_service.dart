@@ -8,6 +8,7 @@ import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart
 import 'package:path_provider/path_provider.dart';
 import '../utils/char_knowledge.dart';
 import '../utils/image_processor.dart';
+import 'color_classifier.dart';
 import 'ocr_rotation.dart';
 
 /// Result from OCR recognition
@@ -406,6 +407,273 @@ class OcrService {
   /// **多通道预处理**：旋转后再跑与原图裁剪同款的"红通道 + gamma0.4"通道。
   /// 实测斜排的**浅字蓝底**（白字蓝底）在裸旋转图上 ML Kit 一行都召不回
   /// （低对比 + 旋转插值），而红通道把蓝压暗、白字保亮，gamma 提对比后可读。
+  /// OCR one oriented piece quad.
+  ///
+  /// For a rotated piece the axis-aligned bbox also contains the neighbouring
+  /// piece, so ML Kit merges the two ranks ("排长排长") and no valid rank is
+  /// returned. Crop the bbox, paint everything outside the quad black, and OCR
+  /// the isolated piece. Rotations (if requested) are applied to the masked
+  /// crop, so the neighbour cannot re-enter.
+  /// OCR one oriented piece quad by rectifying it to an upright rectangle.
+  ///
+  /// The axis-aligned bbox of a rotated piece also contains the neighbouring
+  /// piece, so ML Kit merges the two ranks ("排长排长"). Rectifying the quad
+  /// isolates the piece and puts the rank text along the long side, i.e.
+  /// horizontal. Both 0 and 180 degree orientations are tried.
+  Future<List<RecognizedText>> processQuadRegion(
+    String imagePath,
+    List<Offset> quad,
+  ) async {
+    try {
+      final file = File(imagePath);
+      if (!await file.exists()) return [];
+      final rawBytes = await file.readAsBytes();
+      final codec = await instantiateImageCodec(rawBytes);
+      final frame = await codec.getNextFrame();
+      final image = frame.image;
+      final fullWidth = image.width;
+      final fullHeight = image.height;
+      final byteData = await image.toByteData(format: ImageByteFormat.rawRgba);
+      if (byteData == null || quad.length < 4) return [];
+      final full = byteData.buffer.asUint8List();
+
+      double dist(Offset a, Offset b) {
+        final dx = a.dx - b.dx, dy = a.dy - b.dy;
+        return math.sqrt(dx * dx + dy * dy);
+      }
+
+      final aLen = dist(quad[0], quad[1]);
+      final bLen = dist(quad[1], quad[2]);
+      final longLen = math.max(aLen, bLen);
+      final shortLen = math.min(aLen, bLen);
+      if (longLen < 20 || shortLen < 12) return [];
+      final outW = longLen.round().clamp(16, 1600);
+      final outH = shortLen.round().clamp(16, 1600);
+
+      final rects = <({Uint8List data, int w, int h})>[];
+      final vW = shortLen.round().clamp(16, 1600);
+      final vH = longLen.round().clamp(16, 1600);
+      if (bLen >= aLen) {
+        // Natural vertical orientation first (glyphs upright).
+        rects.add((
+          data: _rectifyQuad(full, fullWidth, fullHeight,
+              quad[0], quad[1] - quad[0], quad[3] - quad[0], vW, vH),
+          w: vW,
+          h: vH,
+        ));
+        // Long side horizontal (0 and 180).
+        rects.add((
+          data: _rectifyQuad(full, fullWidth, fullHeight,
+              quad[1], quad[2] - quad[1], quad[0] - quad[1], outW, outH),
+          w: outW,
+          h: outH,
+        ));
+        rects.add((
+          data: _rectifyQuad(full, fullWidth, fullHeight,
+              quad[2], quad[1] - quad[2], quad[3] - quad[2], outW, outH),
+          w: outW,
+          h: outH,
+        ));
+      } else {
+        rects.add((
+          data: _rectifyQuad(full, fullWidth, fullHeight,
+              quad[1], quad[2] - quad[1], quad[0] - quad[1], vW, vH),
+          w: vW,
+          h: vH,
+        ));
+        rects.add((
+          data: _rectifyQuad(full, fullWidth, fullHeight,
+              quad[0], quad[1] - quad[0], quad[3] - quad[0], outW, outH),
+          w: outW,
+          h: outH,
+        ));
+        rects.add((
+          data: _rectifyQuad(full, fullWidth, fullHeight,
+              quad[1], quad[0] - quad[1], quad[2] - quad[1], outW, outH),
+          w: outW,
+          h: outH,
+        ));
+      }
+
+      bool hasRankText(List<RecognizedText> rs) => rs.any((r) {
+            final cleaned = CharDeduction.filterToKnownChars(r.text);
+            return cleaned.isNotEmpty &&
+                CharDeduction.isValidTextForAnyRank(cleaned);
+          });
+
+      var merged = <RecognizedText>[];
+      for (final rect in rects) {
+        final part = await _runCropOcr(rect.data, rect.w, rect.h);
+        if (part.isNotEmpty) merged = _mergeResults(merged, part);
+        if (hasRankText(merged)) break;
+      }
+
+      // Vertical ranks can be read one character at a time. Split the upright
+      // crop into top/bottom halves with a small overlap and OCR each; the
+      // caller combines single characters into a rank.
+      if (!hasRankText(merged) && rects.isNotEmpty) {
+        final v = rects.first;
+        final half = v.h ~/ 2;
+        final pad = (v.h * 0.08).round();
+        final bands = <({int y0, int y1})>[
+          (y0: 0, y1: (half + pad).clamp(1, v.h)),
+          (y0: (half - pad).clamp(0, v.h - 1), y1: v.h),
+        ];
+        for (final band in bands) {
+          final bh = band.y1 - band.y0;
+          if (bh < 16) continue;
+          final slice = _sliceRows(v.data, v.w, band.y0, band.y1);
+          final part = await _runCropOcr(slice, v.w, bh);
+          if (part.isNotEmpty) merged = _mergeResults(merged, part);
+        }
+      }
+
+      final box = _quadBounds(quad);
+      return merged.map((r) => RecognizedText(
+        text: r.text,
+        boundingBox: box,
+        cornerPoints: quad,
+        confidence: r.confidence,
+      )).toList();
+    } catch (e, st) {
+      debugPrint('OcrService.processQuadRegion error: $e\n$st');
+      return [];
+    }
+  }
+
+  Uint8List _rectifyQuad(Uint8List full, int fullW, int fullH,
+      Offset origin, Offset uVec, Offset vVec, int outW, int outH) {
+    final out = Uint8List(outW * outH * 4);
+    for (var y = 0; y < outH; y++) {
+      final v = outH <= 1 ? 0.0 : y / (outH - 1);
+      for (var x = 0; x < outW; x++) {
+        final u = outW <= 1 ? 0.0 : x / (outW - 1);
+        final sx = origin.dx + u * uVec.dx + v * vVec.dx;
+        final sy = origin.dy + u * uVec.dy + v * vVec.dy;
+        final ix = sx.round();
+        final iy = sy.round();
+        final dst = (y * outW + x) * 4;
+        if (ix < 0 || iy < 0 || ix >= fullW || iy >= fullH) {
+          out[dst + 3] = 255;
+          continue;
+        }
+        final src = (iy * fullW + ix) * 4;
+        out[dst] = full[src];
+        out[dst + 1] = full[src + 1];
+        out[dst + 2] = full[src + 2];
+        out[dst + 3] = full[src + 3];
+      }
+    }
+    return out;
+  }
+
+  Uint8List _sliceRows(Uint8List src, int w, int y0, int y1) {
+    final h = y1 - y0;
+    final out = Uint8List(w * h * 4);
+    for (var y = 0; y < h; y++) {
+      final srcRow = ((y0 + y) * w) * 4;
+      final dstRow = (y * w) * 4;
+      out.setRange(dstRow, dstRow + w * 4, src, srcRow);
+    }
+    return out;
+  }
+
+  Rect _quadBounds(List<Offset> quad) {
+    var x0 = quad[0].dx, x1 = quad[0].dx;
+    var y0 = quad[0].dy, y1 = quad[0].dy;
+    for (final p in quad) {
+      if (p.dx < x0) x0 = p.dx;
+      if (p.dx > x1) x1 = p.dx;
+      if (p.dy < y0) y0 = p.dy;
+      if (p.dy > y1) y1 = p.dy;
+    }
+    return Rect.fromLTRB(x0, y0, x1, y1);
+  }
+  Future<List<RecognizedText>> _runCropOcr(
+      Uint8List cropped, int rw, int rh) async {
+    final input = InputImage.fromBitmap(
+      bitmap: cropped,
+      width: rw,
+      height: rh,
+    );
+    var merged = await _extractResults(input);
+    Uint8List? processedRed;
+    Uint8List? processedGamma;
+    try {
+      final preprocResults = await Future.wait([
+        Future(() => ImageProcessor.fullPreprocessRed(cropped, rw, rh)),
+        Future(() => ImageProcessor.fullPreprocessGamma(cropped, rw, rh, gamma: 0.4)),
+      ]);
+      processedRed = preprocResults[0];
+      processedGamma = preprocResults[1];
+    } catch (e) {
+      debugPrint('OcrService._runCropOcr preproc failed: $e');
+    }
+    if (processedRed != null) {
+      merged = _mergeResults(
+          merged,
+          await _extractResults(InputImage.fromBitmap(
+            bitmap: processedRed,
+            width: rw,
+            height: rh,
+          )));
+    }
+    if (processedGamma != null) {
+      merged = _mergeResults(
+          merged,
+          await _extractResults(InputImage.fromBitmap(
+            bitmap: processedGamma,
+            width: rw,
+            height: rh,
+          )));
+    }
+    // High-contrast glyph mask: dominant background -> white, glyph pixels ->
+    // black. Embossed white-on-blue ranks are often too low-contrast for the
+    // raw crop but read cleanly as black-on-white.
+    final binary = _binarizeByBg(cropped, rw, rh);
+    merged = _mergeResults(
+        merged,
+        await _extractResults(InputImage.fromBitmap(
+          bitmap: binary,
+          width: rw,
+          height: rh,
+        )));
+    return merged;
+  }
+
+  Uint8List _binarizeByBg(Uint8List rgba, int w, int h) {
+    final rs = <int>[], gs = <int>[], bs = <int>[];
+    for (var i = 0; i < w * h; i += 4) {
+      final o = i * 4;
+      rs.add(rgba[o]);
+      gs.add(rgba[o + 1]);
+      bs.add(rgba[o + 2]);
+    }
+    if (rs.isEmpty) return rgba;
+    rs.sort();
+    gs.sort();
+    bs.sort();
+    final m = rs.length ~/ 2;
+    final bg = HSVColor.fromRgb(rs[m], gs[m], bs[m]);
+    final out = Uint8List(w * h * 4);
+    for (var i = 0; i < w * h; i++) {
+      final o = i * 4;
+      final c = HSVColor.fromRgb(rgba[o], rgba[o + 1], rgba[o + 2]);
+      final hueDist = ColorClassifier.hueDistance(c.h, bg.h);
+      final isGlare = c.v > 0.85 && c.s < 0.30;
+      final isBg = isGlare ||
+          (hueDist < 30 &&
+              (c.s - bg.s).abs() < 0.28 &&
+              (c.v - bg.v).abs() < 0.25);
+      final v = isBg ? 255 : 0;
+      out[o] = v;
+      out[o + 1] = v;
+      out[o + 2] = v;
+      out[o + 3] = 255;
+    }
+    return out;
+  }
+
   Future<List<RecognizedText>> _regionRotatedPass(
       ui.Image image, int x0, int y0, int rw, int rh, double angleDeg) async {
     try {

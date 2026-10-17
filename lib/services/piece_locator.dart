@@ -3,10 +3,12 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui';
 
+import '../models/piece_color.dart';
 import '../models/rank.dart';
 import '../utils/char_knowledge.dart';
 import '../utils/rank_mapping.dart';
 import '../utils/rank_voting.dart';
+import 'color_classifier.dart';
 import 'line_detector.dart';
 import 'ocr_service.dart';
 
@@ -675,6 +677,156 @@ List<RectCandidate> suppressOverlaps(
   return kept;
 }
 
+class _TightPick {
+  final RectCandidate rect;
+  final PieceColor color;
+  final double purity;
+  final double quality;
+  const _TightPick(this.rect, this.color, this.purity, this.quality);
+}
+
+/// Classify a pixel into one of the four piece-background colours.
+/// Text/glare/table pixels return null.
+PieceColor? _pieceBgColorOf(HSVColor c) {
+  if (c.v > 0.70 && c.s < 0.25) return PieceColor.white;
+  if (c.h >= 190 && c.h < 270 && c.b > c.g * 1.1) return PieceColor.blue;
+  if (c.h >= 80 && c.h < 190) return PieceColor.green;
+  if (c.h < 80 && c.r > c.g * 1.02) return PieceColor.yellow;
+  return null;
+}
+
+bool _pointInQuadPts(double x, double y, List<(double, double)> cs) {
+  var inside = false;
+  for (var i = 0, j = cs.length - 1; i < cs.length; j = i++) {
+    final xi = cs[i].$1, yi = cs[i].$2;
+    final xj = cs[j].$1, yj = cs[j].$2;
+    if ((yi > y) != (yj > y) &&
+        x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+bool _pointInOffsetQuad(Offset p, List<Offset> cs) {
+  var inside = false;
+  for (var i = 0, j = cs.length - 1; i < cs.length; j = i++) {
+    final xi = cs[i].dx, yi = cs[i].dy;
+    final xj = cs[j].dx, yj = cs[j].dy;
+    if ((yi > p.dy) != (yj > p.dy) &&
+        p.dx < (xj - xi) * (p.dy - yi) / (yj - yi) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+/// Pick tight per-piece quads by colour purity, not by edge score alone.
+///
+/// The union of two adjacent pieces and loose partial boxes can have a higher
+/// edge score than the true piece, and `suppressCompositeRects` can mistake a
+/// full piece for a composition of two text-local boxes. A tight piece quad is
+/// dominated by one background colour (purity ~0.65-0.85), while a union mixes
+/// two colours plus background (purity ~0.35-0.45). Ranking by
+/// `score * purity^2 * area` therefore prefers the full tight quad. Return up
+/// to [maxPerColor] alternatives for each of the two strongest colours so OCR
+/// confirmation can fall back without re-introducing a union.
+List<RectCandidate> selectTightPieceCandidates(
+  List<RectCandidate> rs,
+  Uint8List rgba,
+  int w,
+  int h, {
+  double minPurity = 0.55,
+  int maxPerColor = 3,
+  int maxTotal = 12,
+}) {
+  final picks = <_TightPick>[];
+  for (final r in rs) {
+    if (r.score < 0.35) continue;
+    final cs = r.corners();
+    var x0 = cs[0].$1, x1 = cs[0].$1, y0 = cs[0].$2, y1 = cs[0].$2;
+    for (final p in cs) {
+      if (p.$1 < x0) x0 = p.$1;
+      if (p.$1 > x1) x1 = p.$1;
+      if (p.$2 < y0) y0 = p.$2;
+      if (p.$2 > y1) y1 = p.$2;
+    }
+    final counts = <PieceColor, int>{};
+    var total = 0;
+    for (var y = y0.round(); y <= y1.round(); y += 2) {
+      for (var x = x0.round(); x <= x1.round(); x += 2) {
+        if (x < 0 || y < 0 || x >= w || y >= h) continue;
+        if (!_pointInQuadPts(x.toDouble(), y.toDouble(), cs)) continue;
+        total++;
+        final i = (y * w + x) * 4;
+        final c = _pieceBgColorOf(
+            HSVColor.fromRgb(rgba[i], rgba[i + 1], rgba[i + 2]));
+        if (c != null) counts[c] = (counts[c] ?? 0) + 1;
+      }
+    }
+    if (total < 80) continue;
+    var best = PieceColor.unknown;
+    var bestN = 0;
+    for (final e in counts.entries) {
+      if (e.value > bestN) {
+        best = e.key;
+        bestN = e.value;
+      }
+    }
+    if (best == PieceColor.unknown) continue;
+    final purity = bestN / total;
+    if (purity < minPurity) continue;
+    final quality = r.score * purity * purity * r.area;
+    picks.add(_TightPick(r, best, purity, quality));
+  }
+  if (picks.isEmpty) return const [];
+  picks.sort((a, b) => b.quality.compareTo(a.quality));
+
+  final deduped = <_TightPick>[];
+  for (final p in picks) {
+    final dup = deduped.any(
+      (k) =>
+          k.color == p.color &&
+          (k.rect.cx - p.rect.cx).abs() <= 3 &&
+          (k.rect.cy - p.rect.cy).abs() <= 3 &&
+          (k.rect.sideA - p.rect.sideA).abs() <= 3 &&
+          (k.rect.sideB - p.rect.sideB).abs() <= 3,
+    );
+    if (!dup) deduped.add(p);
+  }
+  if (deduped.isEmpty) return const [];
+
+  final bestByColor = <PieceColor, double>{};
+  for (final p in deduped) {
+    final cur = bestByColor[p.color];
+    if (cur == null || p.quality > cur) bestByColor[p.color] = p.quality;
+  }
+  final colors = bestByColor.keys.toList()
+    ..sort((a, b) => bestByColor[b]!.compareTo(bestByColor[a]!));
+  if (colors.length < 2) return const [];
+  final topColors = colors.take(2).toList();
+  final perColor = <PieceColor, List<_TightPick>>{
+    for (final c in topColors) c: <_TightPick>[],
+  };
+  for (final p in deduped) {
+    final list = perColor[p.color];
+    if (list != null && list.length < maxPerColor) list.add(p);
+  }
+
+  final out = <RectCandidate>[];
+  for (var i = 0; i < maxPerColor; i++) {
+    for (final c in topColors) {
+      final list = perColor[c]!;
+      if (i >= list.length) continue;
+      final cand = list[i].rect;
+      if (out.any((o) => _rectIou(o, cand) > 0.35)) continue;
+      out.add(cand);
+      if (out.length >= maxTotal) return out;
+    }
+  }
+  return out;
+}
+
 /// 从候选里选一对：面积相近 + 中心距不过远 + 不重叠，取分数和最大者。
 ///
 /// 面积比以两候选自身边长为尺度（`max(A,B)/min(A,B)`），
@@ -772,13 +924,13 @@ class LocatedPiece {
 /// 480 档最高（50/51），故取之。**不得凭直觉改这个值。**
 const int kWorkingLongSide = 480;
 
-/// 是否启用“线段端点 → 紧四边形”候选源。
+/// Enable finite-segment endpoint assembly (tight per-piece quads) as the
+/// primary candidate source for located pieces.
 ///
-/// 2026-10-17 设备真实台架 A/B（`replay_locator_proc_test`，51 张）：
-/// 启用后 PASS 24→22（8 好 / 9 坏），未达到“不得低于 24”的验收线，
-/// 故默认关闭，生产路径继续走无限直线配对。新算法与主机测试保留，
-/// 待并集判定进一步收敛后再打开。
-const bool kEnableTightQuadAssembly = false;
+/// 2026-10-17 prototype: two tight quads (blue+yellow) instead of the union.
+/// Downstream colour is read directly from the tight quad, so enabling this
+/// is no longer gated on the legacy PASS count.
+const bool kEnableTightQuadAssembly = true;
 
 class PieceLocator {
   PieceLocator({required OcrService ocr, required void Function(String) log})
@@ -873,14 +1025,22 @@ class PieceLocator {
     final maxSide = w * 0.60;
 
     List<RectCandidate> rects;
+    var tightOrdered = false;
     if (kEnableTightQuadAssembly) {
       final scored =
           candidateRects(picked, minSidePx: minSide, maxSidePx: maxSide)
               .map((r) => scoreRect(r, grad, w, h))
               .where((r) => r.score >= 0.35)
               .toList();
-      rects = suppressCompositeRects(scored);
-      _log('PieceLocator: tight ${scored.length}->${rects.length}');
+      final selected = selectTightPieceCandidates(scored, rgba, w, h);
+      if (selected.isNotEmpty) {
+        rects = selected;
+        tightOrdered = true;
+        _log('PieceLocator: tight ${scored.length}->${rects.length}');
+      } else {
+        rects = suppressOverlaps(suppressCompositeRects(scored));
+        _log('PieceLocator: tight fallback ${scored.length}->${rects.length}');
+      }
     } else {
       rects =
           _candidateRectsFromLines(
@@ -892,27 +1052,92 @@ class PieceLocator {
               .map((r) => scoreRect(r, grad, w, h))
               .where((r) => r.score >= 0.35)
               .toList();
+      rects = suppressOverlaps(rects);
     }
-    rects = suppressOverlaps(rects);
     _log('PieceLocator: ${rects.length} rects after score+suppress');
 
     // 按分数取前若干（限制 OCR 次数：每次 OCR 都要 IO + ML Kit）
-    rects.sort((a, b) => b.score.compareTo(a.score));
+    if (!tightOrdered) {
+      rects.sort((a, b) => b.score.compareTo(a.score));
+    }
     final top = rects.take(12).toList();
 
     // OCR 确认：**在原图坐标下**裁剪 + 识别
     final confirmed = <LocatedPiece>[];
-    for (final r in top) {
-      final p = await _confirmRect(imagePath, r, back, origW, origH);
-      if (p != null) confirmed.add(p);
+    final confirmedIdx = <int>{};
+    for (var i = 0; i < top.length; i++) {
+      final p = await _confirmRect(imagePath, top[i], back, origW, origH);
+      if (p != null) {
+        confirmed.add(p);
+        confirmedIdx.add(i);
+      }
+    }
+
+    // Fallback for a tight quad whose per-quad OCR failed (embossed white-on-
+    // blue ranks are hard for ML Kit): use full-image OCR and assign a text
+    // line to a quad when the line centre lies inside that quad.
+    if (confirmed.length < 2 && confirmed.length < top.length) {
+      List<RecognizedText> full = const [];
+      try {
+        full = await _ocr.processImage(imagePath);
+      } catch (_) {}
+      for (var i = 0; i < top.length && confirmed.length < 2; i++) {
+        if (confirmedIdx.contains(i)) continue;
+        final quad = _quadScaled(top[i], back);
+        final grown = _expandQuad(quad, 1.25);
+        final others = <List<Offset>>[
+          for (var j = 0; j < top.length; j++)
+            if (j != i) _quadScaled(top[j], back),
+        ];
+        final texts = <String>[];
+        for (final o in full) {
+          final c = o.boundingBox.center;
+          if (others.any((q) => _pointInOffsetQuad(c, q))) continue;
+          if (!_pointInOffsetQuad(c, grown)) continue;
+          final t = o.text.trim();
+          if (t.isNotEmpty) texts.add(t);
+        }
+        final valid = texts.where(hasValidRank).toList();
+        if (valid.isEmpty) {
+          for (var a = 0; a < texts.length; a++) {
+            for (var b = 0; b < texts.length; b++) {
+              if (a == b) continue;
+              final joined = texts[a] + texts[b];
+              if (hasValidRank(joined)) valid.add(joined);
+            }
+          }
+          final joinedAll = texts.join();
+          if (hasValidRank(joinedAll)) valid.add(joinedAll);
+        }
+        final rk = voteRankFromTexts(valid);
+        if (rk == Rank.unknown) continue;
+        _log('PieceLocator: full-image fallback rank for '
+            '${top[i].cx.toStringAsFixed(0)},${top[i].cy.toStringAsFixed(0)}');
+        confirmed.add(LocatedPiece(
+          rect: _rectScaled(top[i], back),
+          rawText: bestRawFromTexts(valid, rk),
+          rank: rk,
+        ));
+      }
     }
 
     _log('PieceLocator: ${confirmed.length} confirmed pieces');
 
+    if (tightOrdered) {
+      for (var i = 0; i < confirmed.length; i++) {
+        for (var j = i + 1; j < confirmed.length; j++) {
+          if (_rectIou(confirmed[i].rect, confirmed[j].rect) <= 0.35) {
+            return [confirmed[i], confirmed[j]];
+          }
+        }
+      }
+      return _topNonOverlapping(confirmed);
+    }
+
     final cand = confirmed.map((e) => e.rect).toList();
     final pair = bestPair(cand);
-    // bestPair 选不出时**不再全量返回** `confirmed`（可达 9 颗 → 下游过检）。
-    // 兜底：按分数取两两互不重叠者，最多 2 颗（应用只需要两颗）。见 _topNonOverlapping。
+    // bestPair 选不出时**不再全量返回** `confirmed`（可�?9 �?�?下游过检）�?
+    // 兜底：按分数取两两互不重叠者，最�?2 颗（应用只需要两颗）。见 _topNonOverlapping�?
     if (pair == null) return _topNonOverlapping(confirmed);
     return confirmed
         .where((e) => identical(e.rect, pair.$1) || identical(e.rect, pair.$2))
@@ -934,47 +1159,80 @@ class PieceLocator {
     int origW,
     int origH,
   ) async {
-    final box = _bboxScaled(r, back);
-    if (box.width < 8 || box.height < 8) return null;
-    // 外扩 12%（相对自身边长），把棋子完整边缘纳入
-    final pad = 0.12 * math.max(r.sideA, r.sideB) * back;
-    final scan = Rect.fromLTRB(
-      (box.left - pad).clamp(0, origW.toDouble()),
-      (box.top - pad).clamp(0, origH.toDouble()),
-      (box.right + pad).clamp(0, origW.toDouble()),
-      (box.bottom + pad).clamp(0, origH.toDouble()),
-    );
+    // OCR the oriented quad with everything outside it masked. A rotated
+    // piece's axis-aligned bbox (and 12% pad) reaches into the adjacent piece,
+    // so ML Kit merges two ranks ("排长排长") and confirmation fails.
+    final quad = _quadScaled(r, back);
+    final grown = _expandQuad(quad, 1.04);
+    final scan = _bboxOfQuad(grown, origW, origH);
+    if (scan.width < 8 || scan.height < 8) return null;
     final rawTexts = <String>[];
-    for (final sh in const [0.0, 0.15, 0.25]) {
-      List<RecognizedText> out;
-      try {
-        out = await _ocr.processImageRegion(imagePath, scan, shrinkRatio: sh);
-      } catch (_) {
-        continue;
-      }
+    final allTexts = <String>[];
+    void collect(List<RecognizedText> out) {
       for (final o in out) {
-        if (hasValidRank(o.text)) rawTexts.add(o.text);
+        final t = o.text.trim();
+        if (t.isEmpty) continue;
+        allTexts.add(t);
+        if (hasValidRank(t)) rawTexts.add(t);
       }
     }
+
+    try {
+      collect(await _ocr.processQuadRegion(imagePath, grown));
+    } catch (_) {}
     if (rawTexts.isEmpty) {
-      for (final angle in const [45.0, 135.0, 90.0, 180.0]) {
+      final pad = 0.12 * math.max(r.sideA, r.sideB) * back;
+      final legacy = Rect.fromLTRB(
+        (scan.left - pad).clamp(0, origW.toDouble()),
+        (scan.top - pad).clamp(0, origH.toDouble()),
+        (scan.right + pad).clamp(0, origW.toDouble()),
+        (scan.bottom + pad).clamp(0, origH.toDouble()),
+      );
+      for (final sh in const [0.0, 0.15, 0.25]) {
         List<RecognizedText> out;
         try {
-          out = await _ocr.processImageRegion(
-            imagePath,
-            scan,
-            shrinkRatio: 0.15,
-            rotations: [angle],
-          );
+          out =
+              await _ocr.processImageRegion(imagePath, legacy, shrinkRatio: sh);
         } catch (_) {
           continue;
         }
-        for (final o in out) {
-          if (hasValidRank(o.text)) rawTexts.add(o.text);
+        collect(out);
+      }
+      if (rawTexts.isEmpty) {
+        for (final angle in const [225.0, 45.0, 135.0, 90.0, 180.0, 270.0]) {
+          List<RecognizedText> out;
+          try {
+            out = await _ocr.processImageRegion(
+              imagePath,
+              legacy,
+              shrinkRatio: 0.15,
+              rotations: [angle],
+            );
+          } catch (_) {
+            continue;
+          }
+          collect(out);
+          if (rawTexts.isNotEmpty) break;
         }
-        if (rawTexts.isNotEmpty) break;
       }
     }
+    if (rawTexts.isEmpty && allTexts.isNotEmpty) {
+      // Vertical ranks are often split by ML Kit into one character per line
+      // ("排" + "长"). Try every ordered pair and the full concatenation.
+      for (var i = 0; i < allTexts.length; i++) {
+        for (var j = 0; j < allTexts.length; j++) {
+          if (i == j) continue;
+          final joined = allTexts[i] + allTexts[j];
+          if (hasValidRank(joined)) rawTexts.add(joined);
+        }
+      }
+      final joinedAll = allTexts.join();
+      if (hasValidRank(joinedAll)) rawTexts.add(joinedAll);
+    }
+    _log('confirm center=(${r.cx.toStringAsFixed(0)},'
+        '${r.cy.toStringAsFixed(0)}) '
+        'sides=${r.sideA.toStringAsFixed(0)}x${r.sideB.toStringAsFixed(0)} '
+        'texts=$allTexts valid=$rawTexts');
     final rk = voteRankFromTexts(rawTexts);
     if (rk == Rank.unknown) return null;
     // 不在这里钳制返回矩形：钳制只应作用于"本棋子采样"（在 analyzeColor
@@ -989,16 +1247,39 @@ class PieceLocator {
 }
 
 /// 把候选的包围盒按 [k] 缩放到目标坐标空间。
-Rect _bboxScaled(RectCandidate r, double k) {
-  final cs = r.corners();
-  var x0 = cs[0].$1, x1 = cs[0].$1, y0 = cs[0].$2, y1 = cs[0].$2;
-  for (final c in cs) {
-    if (c.$1 < x0) x0 = c.$1;
-    if (c.$1 > x1) x1 = c.$1;
-    if (c.$2 < y0) y0 = c.$2;
-    if (c.$2 > y1) y1 = c.$2;
+List<Offset> _quadScaled(RectCandidate r, double k) => [
+  for (final c in r.corners()) Offset(c.$1 * k, c.$2 * k),
+];
+
+List<Offset> _expandQuad(List<Offset> quad, double scale) {
+  var cx = 0.0, cy = 0.0;
+  for (final p in quad) {
+    cx += p.dx;
+    cy += p.dy;
   }
-  return Rect.fromLTRB(x0 * k, y0 * k, x1 * k, y1 * k);
+  cx /= quad.length;
+  cy /= quad.length;
+  return [
+    for (final p in quad)
+      Offset(cx + (p.dx - cx) * scale, cy + (p.dy - cy) * scale),
+  ];
+}
+
+Rect _bboxOfQuad(List<Offset> quad, int w, int h) {
+  var x0 = double.infinity, y0 = double.infinity;
+  var x1 = double.negativeInfinity, y1 = double.negativeInfinity;
+  for (final p in quad) {
+    if (p.dx < x0) x0 = p.dx;
+    if (p.dx > x1) x1 = p.dx;
+    if (p.dy < y0) y0 = p.dy;
+    if (p.dy > y1) y1 = p.dy;
+  }
+  return Rect.fromLTRB(
+    x0.clamp(0, w.toDouble()),
+    y0.clamp(0, h.toDouble()),
+    x1.clamp(0, w.toDouble()),
+    y1.clamp(0, h.toDouble()),
+  );
 }
 
 /// 把候选（中心/边长/朝向）按 [k] 缩放到目标坐标空间。

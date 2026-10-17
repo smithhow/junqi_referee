@@ -1,6 +1,6 @@
 import 'dart:io';
 import 'dart:ui' as ui;
-import 'dart:ui' show Rect;
+import 'dart:ui' show Offset, Rect;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:junqi_referee/services/ocr_service.dart';
@@ -15,6 +15,14 @@ class _FakeOcr extends OcrService {
   final _FakeMode mode;
   final List<Rect> scans = [];
   final List<List<double>> rotationRequests = [];
+
+  @override
+  Future<List<RecognizedText>> processQuadRegion(
+    String imagePath,
+    List<Offset> quad,
+  ) async {
+    return const [];
+  }
 
   @override
   Future<List<RecognizedText>> processImageRegion(
@@ -89,7 +97,7 @@ void main() {
     final rotated = ocr.rotationRequests.where((r) => r.isNotEmpty).toList();
     expect(rotated.length, lessThanOrEqualTo(48));
     for (final angles in rotated) {
-      expect(angles, everyElement(isIn([45.0, 90.0, 135.0, 180.0])));
+      expect(angles, everyElement(isIn([45.0, 90.0, 135.0, 180.0, 225.0, 270.0])));
     }
   });
 
@@ -127,7 +135,7 @@ void main() {
     // 每候选最多 4 个角度；命中首个 45° 后即停，不再试后续角度。
     expect(rotated.length, lessThanOrEqualTo(12));
     for (final angles in rotated) {
-      expect(angles, [45.0]);
+      expect(angles, [225.0]);
     }
     expect(ocr.scans.length, lessThanOrEqualTo(48));
   });

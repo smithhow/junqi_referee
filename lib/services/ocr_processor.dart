@@ -962,6 +962,7 @@ class OcrProcessor {
           final colorAnalysis = await _colorDetector.analyzeColor(
             imagePath, tightBox,
             cornerPoints: cornerPoints,
+            trustedTightQuad: locatorMode,
             siblingTextRegions: siblingRects.isNotEmpty ? siblingRects : null,
             adjacentPieceCenter: adjCenter,
             thisPieceCenter: myCenter,
