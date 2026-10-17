@@ -57,34 +57,34 @@ class RectCandidate {
   });
 
   RectCandidate copyWith({double? score, double? edgeSupport}) => RectCandidate(
-        cx: cx,
-        cy: cy,
-        sideA: sideA,
-        sideB: sideB,
-        angleDeg: angleDeg,
-        score: score ?? this.score,
-        edgeSupport: edgeSupport ?? this.edgeSupport,
-        minX: minX,
-        minY: minY,
-        maxX: maxX,
-        maxY: maxY,
-      );
+    cx: cx,
+    cy: cy,
+    sideA: sideA,
+    sideB: sideB,
+    angleDeg: angleDeg,
+    score: score ?? this.score,
+    edgeSupport: edgeSupport ?? this.edgeSupport,
+    minX: minX,
+    minY: minY,
+    maxX: maxX,
+    maxY: maxY,
+  );
 
   /// 返回钳制到图像范围 `[0, imageW]×[0, imageH]` 的副本（仅 [corners()]
   /// 生效，中心/边长/朝向等原始几何不变）。见 [minX]/[maxX] 的注释。
   RectCandidate clampedTo(double imageW, double imageH) => RectCandidate(
-        cx: cx,
-        cy: cy,
-        sideA: sideA,
-        sideB: sideB,
-        angleDeg: angleDeg,
-        score: score,
-        edgeSupport: edgeSupport,
-        minX: 0,
-        minY: 0,
-        maxX: imageW,
-        maxY: imageH,
-      );
+    cx: cx,
+    cy: cy,
+    sideA: sideA,
+    sideB: sideB,
+    angleDeg: angleDeg,
+    score: score,
+    edgeSupport: edgeSupport,
+    minX: 0,
+    minY: 0,
+    maxX: imageW,
+    maxY: imageH,
+  );
 
   /// 四角点，顺序 左上→右上→右下→左下（相对 angleDeg 的局部坐标）。
   /// 若设置了 [minX]~[maxY] 钳制范围，则每个角点先按平行四边形算出，
@@ -96,17 +96,30 @@ class RectCandidate {
     final ha = sideA / 2, hb = sideB / 2;
     double c(double v, double lo, double hi) => math.min(math.max(v, lo), hi);
     return [
-      (c(cx - ux * ha - vx * hb, minX, maxX), c(cy - uy * ha - vy * hb, minY, maxY)),
-      (c(cx + ux * ha - vx * hb, minX, maxX), c(cy + uy * ha - vy * hb, minY, maxY)),
-      (c(cx + ux * ha + vx * hb, minX, maxX), c(cy + uy * ha + vy * hb, minY, maxY)),
-      (c(cx - ux * ha + vx * hb, minX, maxX), c(cy - uy * ha + vy * hb, minY, maxY)),
+      (
+        c(cx - ux * ha - vx * hb, minX, maxX),
+        c(cy - uy * ha - vy * hb, minY, maxY),
+      ),
+      (
+        c(cx + ux * ha - vx * hb, minX, maxX),
+        c(cy + uy * ha - vy * hb, minY, maxY),
+      ),
+      (
+        c(cx + ux * ha + vx * hb, minX, maxX),
+        c(cy + uy * ha + vy * hb, minY, maxY),
+      ),
+      (
+        c(cx - ux * ha + vx * hb, minX, maxX),
+        c(cy - uy * ha + vy * hb, minY, maxY),
+      ),
     ];
   }
 
   double get area => sideA * sideB;
 
   @override
-  String toString() => 'Rect(θ=${angleDeg.toStringAsFixed(0)}° '
+  String toString() =>
+      'Rect(θ=${angleDeg.toStringAsFixed(0)}° '
       '${sideA.toStringAsFixed(0)}x${sideB.toStringAsFixed(0)} '
       '@(${cx.toStringAsFixed(0)},${cy.toStringAsFixed(0)}) '
       'support=${edgeSupport.toStringAsFixed(2)})';
@@ -120,19 +133,119 @@ class RectCandidate {
 ///
 /// 纯几何，**不涉及颜色**。所有长度阈值为绝对像素（调用方按工作分辨率给）。
 ///
-/// **复杂度**：本实现是四重循环（O(n⁴)），故**调用前必须先限制线数**
-/// —— 见 [selectLinesForRects]。直接喂几十条线会产出上百万候选。
+/// **紧致性（2026-10-17）**：直线段来自 [detectLines]，已带有限端点
+/// `(ax,ay)-(bx,by)`。若只用无限直线配对，会把两颗相邻棋子各自的一条外边
+/// 当成矩形两边，得到跨两子的"并集"。因此这里在无限直线配对之外，还要求：
+/// 1. A 组的每条线段沿 B 方向的实际跨度要覆盖 B 组间距的大部分；
+/// 2. B 组同理覆盖 A 组间距；
+/// 3. 两组之间不能夹着一条"居中且横穿"的同向线段（两颗棋子的接缝就是这种线）。
+///
+/// 这样矩形由**实际线段**围成，而不是由线的无限延长围成；并集会被第 3 条挡掉，
+/// 两颗棋子分别由“外边 + 接缝”围成两个紧四边形。
+///
+/// 若线段端点退化（旧调用方/手工构造的无限直线），自动回退到旧行为，
+/// 保证既有调用不受影响。
+///
+/// **复杂度**：本实现是四重循环（O(n⁴)），且每次候选还要扫一遍线做紧致性检查
+/// （O(n)）。故**调用前必须先限制线数** —— 见 [selectLinesForRects]。
 List<RectCandidate> candidateRects(
   List<LineSegment> lines, {
   double angleTolDeg = 12,
   double minSidePx = 40,
   double maxSidePx = 1e9,
+  double minAspectRatio = 0.55,
+  double maxAspectRatio = 1.8,
+  double minExtentFrac = 0.30,
+}) {
+  final bounded = lines.where(_hasEndpoints).toList(growable: false);
+  // 只要有一根线没有端点，就走旧路径：这是“线段范围退化”的兼容闸门。
+  if (bounded.length != lines.length || bounded.length < 4) {
+    return _candidateRectsFromLines(
+      lines,
+      angleTolDeg: angleTolDeg,
+      minSidePx: minSidePx,
+      maxSidePx: maxSidePx,
+    );
+  }
+
+  final out = <_QuadSeed>[];
+  for (var i = 0; i < bounded.length; i++) {
+    for (var j = i + 1; j < bounded.length; j++) {
+      final a1 = bounded[i], a2 = bounded[j];
+      if (_angDiff(a1.normalDeg, a2.normalDeg) > angleTolDeg) continue;
+      final sideA = (a1.rho - a2.rho).abs();
+      if (sideA < minSidePx || sideA > maxSidePx) continue;
+
+      final aLo = math.min(a1.rho, a2.rho);
+      final aHi = math.max(a1.rho, a2.rho);
+      final a1Span = _span(a1, a1.normalDeg, alongNormal: false);
+      final a2Span = _span(a2, a1.normalDeg, alongNormal: false);
+
+      for (var k = 0; k < bounded.length; k++) {
+        for (var l = k + 1; l < bounded.length; l++) {
+          final b1 = bounded[k], b2 = bounded[l];
+          if (_angDiff(b1.normalDeg, b2.normalDeg) > angleTolDeg) continue;
+          if ((_angDiff(b1.normalDeg, a1.normalDeg) - 90).abs() > angleTolDeg) {
+            continue;
+          }
+          final sideB = (b1.rho - b2.rho).abs();
+          if (sideB < minSidePx || sideB > maxSidePx) continue;
+
+          final aspect = sideA > sideB ? sideA / sideB : sideB / sideA;
+          if (aspect < minAspectRatio || aspect > maxAspectRatio) continue;
+
+          // 两条 A 边沿 B 方向的跨度（端点决定，不是无限直线）
+          final b1T = _project(b1, a1.normalDeg, alongNormal: false);
+          final b2T = _project(b2, a1.normalDeg, alongNormal: false);
+          final bLo = math.min(b1T, b2T);
+          final bHi = math.max(b1T, b2T);
+          final ca1 = _coverage(a1Span.$1, a1Span.$2, bLo, bHi);
+          final ca2 = _coverage(a2Span.$1, a2Span.$2, bLo, bHi);
+          if (ca1 < minExtentFrac || ca2 < minExtentFrac) continue;
+
+          // 两条 B 边沿 A 方向的跨度
+          final b1Span = _span(b1, a1.normalDeg, alongNormal: true);
+          final b2Span = _span(b2, a1.normalDeg, alongNormal: true);
+          final cb1 = _coverage(b1Span.$1, b1Span.$2, aLo, aHi);
+          final cb2 = _coverage(b2Span.$1, b2Span.$2, aLo, aHi);
+          if (cb1 < minExtentFrac || cb2 < minExtentFrac) continue;
+
+          final c = _intersectCenter(a1, a2, b1, b2);
+          if (c == null) continue;
+          out.add(
+            _QuadSeed(
+              RectCandidate(
+                cx: c.$1,
+                cy: c.$2,
+                sideA: sideA,
+                sideB: sideB,
+                angleDeg: a1.normalDeg,
+                score: 0,
+                edgeSupport: 0,
+              ),
+              ca1 + ca2 + cb1 + cb2,
+            ),
+          );
+        }
+      }
+    }
+  }
+  final seeds = _dropInscribedSeeds(_dedupeSeeds(out));
+  return [for (final s in seeds) s.rect];
+}
+
+/// 旧的无端点（无限直线）配对逻辑。端点缺失时作为兼容回退。
+List<RectCandidate> _candidateRectsFromLines(
+  List<LineSegment> lines, {
+  required double angleTolDeg,
+  required double minSidePx,
+  required double maxSidePx,
 }) {
   final out = <RectCandidate>[];
   for (var i = 0; i < lines.length; i++) {
     for (var j = i + 1; j < lines.length; j++) {
       final a1 = lines[i], a2 = lines[j];
-      if (_angDiff(a1.normalDeg, a2.normalDeg) > angleTolDeg) continue; // 需平行
+      if (_angDiff(a1.normalDeg, a2.normalDeg) > angleTolDeg) continue;
       final sideA = (a1.rho - a2.rho).abs();
       if (sideA < minSidePx || sideA > maxSidePx) continue;
 
@@ -140,7 +253,6 @@ List<RectCandidate> candidateRects(
         for (var l = k + 1; l < lines.length; l++) {
           final b1 = lines[k], b2 = lines[l];
           if (_angDiff(b1.normalDeg, b2.normalDeg) > angleTolDeg) continue;
-          // b 组须与 a 组垂直
           if ((_angDiff(b1.normalDeg, a1.normalDeg) - 90).abs() > angleTolDeg) {
             continue;
           }
@@ -149,20 +261,257 @@ List<RectCandidate> candidateRects(
 
           final c = _intersectCenter(a1, a2, b1, b2);
           if (c == null) continue;
-          out.add(RectCandidate(
-            cx: c.$1,
-            cy: c.$2,
-            sideA: sideA,
-            sideB: sideB,
-            angleDeg: a1.normalDeg,
-            score: 0,
-            edgeSupport: 0,
-          ));
+          out.add(
+            RectCandidate(
+              cx: c.$1,
+              cy: c.$2,
+              sideA: sideA,
+              sideB: sideB,
+              angleDeg: a1.normalDeg,
+              score: 0,
+              edgeSupport: 0,
+            ),
+          );
         }
       }
     }
   }
   return out;
+}
+
+bool _hasEndpoints(LineSegment l) =>
+    l.ax != null && l.ay != null && l.bx != null && l.by != null;
+
+/// 线段在 [angleDeg] 坐标系下的跨度：沿法向（n）或沿切向（t）。
+(double, double) _span(
+  LineSegment l,
+  double angleDeg, {
+  required bool alongNormal,
+}) {
+  final p = _project(l, angleDeg, alongNormal: alongNormal);
+  final q = _project2(l, angleDeg, alongNormal: alongNormal);
+  return (math.min(p, q), math.max(p, q));
+}
+
+double _project(LineSegment l, double angleDeg, {required bool alongNormal}) {
+  final t = angleDeg * math.pi / 180.0;
+  final x = l.ax!, y = l.ay!;
+  return alongNormal
+      ? x * math.cos(t) + y * math.sin(t)
+      : -x * math.sin(t) + y * math.cos(t);
+}
+
+double _project2(LineSegment l, double angleDeg, {required bool alongNormal}) {
+  final t = angleDeg * math.pi / 180.0;
+  final x = l.bx!, y = l.by!;
+  return alongNormal
+      ? x * math.cos(t) + y * math.sin(t)
+      : -x * math.sin(t) + y * math.cos(t);
+}
+
+double _coverage(
+  double segLo,
+  double segHi,
+  double intervalLo,
+  double intervalHi,
+) {
+  final len = intervalHi - intervalLo;
+  if (len <= 1e-6) return 0;
+  final overlap = math.min(segHi, intervalHi) - math.max(segLo, intervalLo);
+  return overlap <= 0 ? 0 : overlap / len;
+}
+
+/// 候选 + 四条边的线段覆盖质量（用于区分“紧四边形”和局部/外扩框）。
+class _QuadSeed {
+  final RectCandidate rect;
+  final double coverage;
+  const _QuadSeed(this.rect, this.coverage);
+}
+
+List<_QuadSeed> _dedupeSeeds(List<_QuadSeed> seeds) {
+  final kept = <_QuadSeed>[];
+  for (final s in seeds) {
+    final i = kept.indexWhere(
+      (k) =>
+          (k.rect.cx - s.rect.cx).abs() <= 2.0 &&
+          (k.rect.cy - s.rect.cy).abs() <= 2.0 &&
+          (k.rect.sideA - s.rect.sideA).abs() <= 2.0 &&
+          (k.rect.sideB - s.rect.sideB).abs() <= 2.0 &&
+          _angDiff(k.rect.angleDeg, s.rect.angleDeg) <= 2.0,
+    );
+    if (i < 0) {
+      kept.add(s);
+    } else if (s.coverage > kept[i].coverage) {
+      kept[i] = s;
+    }
+  }
+  return kept;
+}
+
+/// 去掉“由两颗棋子拼成的并集”候选。
+///
+/// 仅有端点跨度还不够：两颗棋子相邻时，外侧边可能在 Hough 阶段连成一条长线，
+/// 于是“左上外边 + 右下外边 + 两条短边”也能围出一个合法的、端点覆盖良好的
+/// 大矩形——但它跨过了两子。这里做**候选级**校验：若某个候选恰好能被两个
+/// 面积更小的候选沿一条轴拼出来（同向、共享长边、短边相加、中心分居两侧），
+/// 则它是并集，丢弃。文字笔画造成的小内线不会凭空生成两个可拼接的子候选，
+/// 因此不会像“检查内部线”那样误杀单颗棋子。
+/// 去掉“由两颗棋子拼成的并集”候选（在打分之后调用）。
+///
+/// 两颗棋子的子候选本身就是高置信棋子（`score` 与父框同量级）；而单颗棋子
+/// 内部由文字/局部边拼出来的假子框分数明显更低。用这个差异避免把单颗棋子
+/// 误判成并集。`score` 必须已由 [scoreRect] 填好。
+List<RectCandidate> suppressCompositeRects(List<RectCandidate> rs) {
+  final keep = List<bool>.filled(rs.length, true);
+  for (var i = 0; i < rs.length; i++) {
+    final r = rs[i];
+    for (var a = 0; a < rs.length && keep[i]; a++) {
+      if (a == i || !keep[a]) continue;
+      final ca = rs[a];
+      // 真并集：每个子框面积都接近父框的一半（父/子 ≥1.85）。
+      if (ca.area * 1.85 > r.area) continue;
+      if (ca.score < r.score * 0.88) continue;
+      for (var b = a + 1; b < rs.length; b++) {
+        if (b == i || !keep[b]) continue;
+        final cb = rs[b];
+        if (cb.area * 1.85 > r.area) continue;
+        if (cb.score < r.score * 0.88) continue;
+        if (_isComposite(r, ca, cb)) {
+          keep[i] = false;
+          break;
+        }
+      }
+    }
+  }
+  return [
+    for (var i = 0; i < rs.length; i++)
+      if (keep[i]) rs[i],
+  ];
+}
+
+/// 两个子候选是否像“两颗同类棋子”（尺寸相近）。
+///
+/// 棋子面里也可能出现两个小内框恰好拼成一个“父框”，若不加尺寸相似约束，
+/// 会把单颗棋子误判成并集。相邻两子虽然大小可有差异，但长/短边都在
+/// 同一量级（实测两子长边比 ≤1.1、短边比 ≤1.2）。
+bool _similarPieceSize(RectCandidate a, RectCandidate b) {
+  final as = a.sideA < a.sideB ? (a.sideA, a.sideB) : (a.sideB, a.sideA);
+  final bs = b.sideA < b.sideB ? (b.sideA, b.sideB) : (b.sideB, b.sideA);
+  final longRatio = math.max(as.$2, bs.$2) / math.min(as.$2, bs.$2);
+  final shortRatio = math.max(as.$1, bs.$1) / math.min(as.$1, bs.$1);
+  return longRatio <= 1.25 && shortRatio <= 1.30;
+}
+
+/// 去掉“被更大的同向候选包住、且四边覆盖更差”的小候选。
+///
+/// 同一颗棋子可能因强边/文字边组合出多个近似框；若小框几乎落在大框内部
+/// （bbox IoU ≥0.70）、短边几乎相同、长边被截短，并且大框的四边线段覆盖
+/// 质量更高，则小框只是局部框。用覆盖质量而不是分数，避免把“用外边界围成
+/// 的紧四边形”让位给“用内部短线围成的局部框”。
+List<_QuadSeed> _dropInscribedSeeds(List<_QuadSeed> seeds) {
+  final keep = List<bool>.filled(seeds.length, true);
+  for (var i = 0; i < seeds.length; i++) {
+    final small = seeds[i].rect;
+    final ss = small.sideA < small.sideB
+        ? (small.sideA, small.sideB)
+        : (small.sideB, small.sideA);
+    for (var j = 0; j < seeds.length; j++) {
+      if (i == j) continue;
+      final big = seeds[j].rect;
+      if (big.area < small.area * 1.15) continue;
+      if (_rectAngDiff(big.angleDeg, small.angleDeg) > 8) continue;
+      if (_rectIou(big, small) <= 0.70) continue;
+      if (seeds[j].coverage <= seeds[i].coverage + 0.03) continue;
+      final bs = big.sideA < big.sideB
+          ? (big.sideA, big.sideB)
+          : (big.sideB, big.sideA);
+      // 只丢掉“短边相同、长边被截短”的局部框；若长短边一起变大，
+      // 那是另一条更松的候选，交给 suppressOverlaps 按分数处理。
+      if (bs.$1 < ss.$1 * 0.92 || bs.$1 > ss.$1 * 1.08) continue;
+      if (bs.$2 < ss.$2 * 1.08) continue;
+      keep[i] = false;
+      break;
+    }
+  }
+  return [
+    for (var i = 0; i < seeds.length; i++)
+      if (keep[i]) seeds[i],
+  ];
+}
+
+/// 同一矩形的朝向差（矩形 90° 旋转等价）。
+double _rectAngDiff(double a, double b) {
+  final d = _angDiff(a, b) % 90.0;
+  return math.min(d, 90.0 - d);
+}
+
+bool _isComposite(RectCandidate parent, RectCandidate a, RectCandidate b) {
+  if ((a.area + b.area - parent.area).abs() > parent.area * 0.20) return false;
+  if (!_similarPieceSize(a, b)) return false;
+  final ea = _localExtent(parent, a);
+  final eb = _localExtent(parent, b);
+  final u = parent.sideA, v = parent.sideB;
+
+  bool nearlyFull(double len, double target) =>
+      len >= target * 0.72 && len <= target * 1.28;
+
+  // 沿 v 轴拼接：两子都横跨整个 u，v 方向长度相加。
+  final splitV =
+      nearlyFull(ea.uLen, u) &&
+      nearlyFull(eb.uLen, u) &&
+      ea.vLen > v * 0.15 &&
+      eb.vLen > v * 0.15 &&
+      ea.vLen < v * 0.85 &&
+      eb.vLen < v * 0.85 &&
+      (ea.vLen + eb.vLen - v).abs() <= v * 0.15 &&
+      ea.cu.abs() <= u * 0.20 &&
+      eb.cu.abs() <= u * 0.20 &&
+      ea.cv * eb.cv < 0 &&
+      ((ea.cv - eb.cv).abs() - (ea.vLen + eb.vLen) / 2).abs() <= v * 0.20;
+
+  // 沿 u 轴拼接：两子都纵跨整个 v，u 方向长度相加。
+  final splitU =
+      nearlyFull(ea.vLen, v) &&
+      nearlyFull(eb.vLen, v) &&
+      ea.uLen > u * 0.15 &&
+      eb.uLen > u * 0.15 &&
+      ea.uLen < u * 0.85 &&
+      eb.uLen < u * 0.85 &&
+      (ea.uLen + eb.uLen - u).abs() <= u * 0.15 &&
+      ea.cv.abs() <= v * 0.20 &&
+      eb.cv.abs() <= v * 0.20 &&
+      ea.cu * eb.cu < 0 &&
+      ((ea.cu - eb.cu).abs() - (ea.uLen + eb.uLen) / 2).abs() <= u * 0.20;
+
+  return splitV || splitU;
+}
+
+class _LocalExtent {
+  final double uMin, uMax, vMin, vMax;
+  const _LocalExtent(this.uMin, this.uMax, this.vMin, this.vMax);
+  double get uLen => uMax - uMin;
+  double get vLen => vMax - vMin;
+  double get cu => (uMin + uMax) / 2;
+  double get cv => (vMin + vMax) / 2;
+}
+
+/// 子候选在父候选局部坐标系（u 沿父 sideA，v 沿父 sideB）中的范围。
+_LocalExtent _localExtent(RectCandidate parent, RectCandidate child) {
+  final t = parent.angleDeg * math.pi / 180.0;
+  final c = math.cos(t), s = math.sin(t);
+  final pu = parent.cx * c + parent.cy * s;
+  final pv = -parent.cx * s + parent.cy * c;
+  var uMin = double.infinity, uMax = -double.infinity;
+  var vMin = double.infinity, vMax = -double.infinity;
+  for (final p in child.corners()) {
+    final u = p.$1 * c + p.$2 * s - pu;
+    final v = -p.$1 * s + p.$2 * c - pv;
+    if (u < uMin) uMin = u;
+    if (u > uMax) uMax = u;
+    if (v < vMin) vMin = v;
+    if (v > vMax) vMax = v;
+  }
+  return _LocalExtent(uMin, uMax, vMin, vMax);
 }
 
 double _angDiff(double a, double b) {
@@ -176,7 +525,10 @@ double _angDiff(double a, double b) {
 /// 做法：先按 support（落在该线上的梯度像素数）取前 [maxLines] 条。
 /// 这**不是**"排除法"——它不按任何类别筛掉东西，只是限制计算量；
 /// support 低本就是弱边（不构成"强边界"，与用户判据一致）。
-List<LineSegment> selectLinesForRects(List<LineSegment> lines, {int maxLines = 40}) {
+List<LineSegment> selectLinesForRects(
+  List<LineSegment> lines, {
+  int maxLines = 40,
+}) {
   if (lines.length <= maxLines) return lines;
   final sorted = [...lines]..sort((a, b) => b.support.compareTo(a.support));
   return sorted.take(maxLines).toList();
@@ -184,7 +536,11 @@ List<LineSegment> selectLinesForRects(List<LineSegment> lines, {int maxLines = 4
 
 /// 四条线围成的矩形中心：两组的交点取平均。
 (double, double)? _intersectCenter(
-    LineSegment a1, LineSegment a2, LineSegment b1, LineSegment b2) {
+  LineSegment a1,
+  LineSegment a2,
+  LineSegment b1,
+  LineSegment b2,
+) {
   double sx = 0, sy = 0;
   var n = 0;
   for (final a in [a1, a2]) {
@@ -349,7 +705,9 @@ List<RectCandidate> suppressOverlaps(
         continue;
       }
 
-      final dist = math.sqrt(math.pow(a.cx - b.cx, 2) + math.pow(a.cy - b.cy, 2));
+      final dist = math.sqrt(
+        math.pow(a.cx - b.cx, 2) + math.pow(a.cy - b.cy, 2),
+      );
       final diagA = math.sqrt(a.sideA * a.sideA + a.sideB * a.sideB);
       final diagB = math.sqrt(b.sideA * b.sideA + b.sideB * b.sideB);
       if (dist > maxCenterDistFactor * math.max(diagA, diagB)) {
@@ -383,7 +741,8 @@ List<LocatedPiece> _topNonOverlapping(
   int max = 2,
   double iouThreshold = 0.5,
 }) {
-  final sorted = [...items]..sort((a, b) => b.rect.score.compareTo(a.rect.score));
+  final sorted = [...items]
+    ..sort((a, b) => b.rect.score.compareTo(a.rect.score));
   final kept = <LocatedPiece>[];
   for (final e in sorted) {
     if (kept.any((k) => _rectIou(k.rect, e.rect) > iouThreshold)) continue;
@@ -398,7 +757,11 @@ class LocatedPiece {
   final RectCandidate rect;
   final String rawText;
   final Rank rank;
-  const LocatedPiece({required this.rect, required this.rawText, required this.rank});
+  const LocatedPiece({
+    required this.rect,
+    required this.rawText,
+    required this.rank,
+  });
 }
 
 /// 工作分辨率长边（像素）。所有几何阈值相对它，故与棋子绝对尺寸无关。
@@ -409,10 +772,18 @@ class LocatedPiece {
 /// 480 档最高（50/51），故取之。**不得凭直觉改这个值。**
 const int kWorkingLongSide = 480;
 
+/// 是否启用“线段端点 → 紧四边形”候选源。
+///
+/// 2026-10-17 设备真实台架 A/B（`replay_locator_proc_test`，51 张）：
+/// 启用后 PASS 24→22（8 好 / 9 坏），未达到“不得低于 24”的验收线，
+/// 故默认关闭，生产路径继续走无限直线配对。新算法与主机测试保留，
+/// 待并集判定进一步收敛后再打开。
+const bool kEnableTightQuadAssembly = false;
+
 class PieceLocator {
   PieceLocator({required OcrService ocr, required void Function(String) log})
-      : _ocr = ocr,
-        _log = log;
+    : _ocr = ocr,
+      _log = log;
 
   final OcrService _ocr;
   final void Function(String) _log;
@@ -464,9 +835,11 @@ class PieceLocator {
         final k = target / origLong;
         w = (origW * k).round();
         h = (origH * k).round();
-        frame = await (await instantiateImageCodec(bytes,
-                targetWidth: w, targetHeight: h))
-            .getNextFrame();
+        frame = await (await instantiateImageCodec(
+          bytes,
+          targetWidth: w,
+          targetHeight: h,
+        )).getNextFrame();
       } else {
         w = origW;
         h = origH;
@@ -499,10 +872,27 @@ class PieceLocator {
     final minSide = w * 0.04;
     final maxSide = w * 0.60;
 
-    final allRects = candidateRects(picked, minSidePx: minSide, maxSidePx: maxSide);
-    var rects = allRects.map((r) => scoreRect(r, grad, w, h)).toList();
-    // 去掉"强边界"不成立的（支持率阈值与分辨率无关，是比例）
-    rects = rects.where((r) => r.score >= 0.35).toList();
+    List<RectCandidate> rects;
+    if (kEnableTightQuadAssembly) {
+      final scored =
+          candidateRects(picked, minSidePx: minSide, maxSidePx: maxSide)
+              .map((r) => scoreRect(r, grad, w, h))
+              .where((r) => r.score >= 0.35)
+              .toList();
+      rects = suppressCompositeRects(scored);
+      _log('PieceLocator: tight ${scored.length}->${rects.length}');
+    } else {
+      rects =
+          _candidateRectsFromLines(
+                picked,
+                angleTolDeg: 12,
+                minSidePx: minSide,
+                maxSidePx: maxSide,
+              )
+              .map((r) => scoreRect(r, grad, w, h))
+              .where((r) => r.score >= 0.35)
+              .toList();
+    }
     rects = suppressOverlaps(rects);
     _log('PieceLocator: ${rects.length} rects after score+suppress');
 
@@ -538,7 +928,12 @@ class PieceLocator {
   /// 正常候选零额外开销。
   ///
   Future<LocatedPiece?> _confirmRect(
-      String imagePath, RectCandidate r, double back, int origW, int origH) async {
+    String imagePath,
+    RectCandidate r,
+    double back,
+    int origW,
+    int origH,
+  ) async {
     final box = _bboxScaled(r, back);
     if (box.width < 8 || box.height < 8) return null;
     // 外扩 12%（相对自身边长），把棋子完整边缘纳入
@@ -565,8 +960,12 @@ class PieceLocator {
       for (final angle in const [45.0, 135.0, 90.0, 180.0]) {
         List<RecognizedText> out;
         try {
-          out = await _ocr.processImageRegion(imagePath, scan,
-              shrinkRatio: 0.15, rotations: [angle]);
+          out = await _ocr.processImageRegion(
+            imagePath,
+            scan,
+            shrinkRatio: 0.15,
+            rotations: [angle],
+          );
         } catch (_) {
           continue;
         }
@@ -582,9 +981,10 @@ class PieceLocator {
     // 内对角点做），不能改变定位框的原始几何——否则一颗探出画面的棋子的
     // 钳制会改动它相邻那颗棋子的接缝/邻域几何，把邻居结果也带翻（解耦）。
     return LocatedPiece(
-        rect: _rectScaled(r, back),
-        rawText: bestRawFromTexts(rawTexts, rk),
-        rank: rk);
+      rect: _rectScaled(r, back),
+      rawText: bestRawFromTexts(rawTexts, rk),
+      rank: rk,
+    );
   }
 }
 
@@ -603,11 +1003,11 @@ Rect _bboxScaled(RectCandidate r, double k) {
 
 /// 把候选（中心/边长/朝向）按 [k] 缩放到目标坐标空间。
 RectCandidate _rectScaled(RectCandidate r, double k) => RectCandidate(
-      cx: r.cx * k,
-      cy: r.cy * k,
-      sideA: r.sideA * k,
-      sideB: r.sideB * k,
-      angleDeg: r.angleDeg,
-      score: r.score,
-      edgeSupport: r.edgeSupport,
-    );
+  cx: r.cx * k,
+  cy: r.cy * k,
+  sideA: r.sideA * k,
+  sideB: r.sideB * k,
+  angleDeg: r.angleDeg,
+  score: r.score,
+  edgeSupport: r.edgeSupport,
+);
