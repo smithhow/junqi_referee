@@ -1531,7 +1531,10 @@ class PieceLocator {
 
     // Fallback for a tight quad whose per-quad OCR failed (embossed white-on-
     // blue ranks are hard for ML Kit): use full-image OCR and assign a text
-    // line to a quad when the line centre lies inside that quad.
+    // line to a quad when the line centre lies strictly inside that *oriented*
+    // quad. Never use the quad's AABB: for rotated pieces it overlaps the
+    // neighbour (e.g. the green 团长 got the yellow 司令). A line inside a
+    // sibling oriented quad is always rejected, so the neighbour cannot leak.
     if (confirmed.length < 2 && confirmed.length < top.length) {
       List<RecognizedText> full = const [];
       try {
@@ -1546,7 +1549,6 @@ class PieceLocator {
           continue;
         }
         final quad = _quadScaled(top[i], back);
-        final grown = _expandQuad(quad, 1.25);
         final others = <List<Offset>>[
           for (var j = 0; j < top.length; j++)
             if (j != i) _quadScaled(top[j], back),
@@ -1555,7 +1557,7 @@ class PieceLocator {
         for (final o in full) {
           final c = o.boundingBox.center;
           if (others.any((q) => _pointInOffsetQuad(c, q))) continue;
-          if (!_pointInOffsetQuad(c, grown)) continue;
+          if (!_pointInOffsetQuad(c, quad)) continue;
           final t = o.text.trim();
           if (t.isNotEmpty) texts.add(t);
         }
@@ -1623,8 +1625,7 @@ class PieceLocator {
     // piece's axis-aligned bbox (and 12% pad) reaches into the adjacent piece,
     // so ML Kit merges two ranks ("排长排长") and confirmation fails.
     final quad = _quadScaled(r, back);
-    final grown = _expandQuad(quad, 1.04);
-    final scan = _bboxOfQuad(grown, origW, origH);
+    final scan = _bboxOfQuad(quad, origW, origH);
     if (scan.width < 8 || scan.height < 8) return null;
     final rawTexts = <String>[];
     final allTexts = <String>[];
@@ -1640,11 +1641,33 @@ class PieceLocator {
     // Only a trusted tight quad is the physical piece boundary, so only it may
     // be used directly as the rank crop. A bad/legacy box must not guide OCR.
     if (trusted) {
-      try {
-        collect(await _ocr.processQuadRegion(imagePath, grown));
-      } catch (_) {}
+      final base = _expandQuad(quad, 1.04);
+      // Oriented crop only. Try the exact quad, a small pad, and a higher
+      // rectification scale. No axis-aligned fallback: a rotated piece's AABB
+      // includes its neighbour and can assign the neighbour's rank.
+      final attempts = <({List<Offset> q, double pad, double scale})>[
+        (q: base, pad: 0.0, scale: 360),
+        (q: base, pad: 0.05, scale: 360),
+        (q: base, pad: 0.10, scale: 360),
+        (q: quad, pad: 0.05, scale: 360),
+        (q: quad, pad: 0.10, scale: 360),
+        (q: quad, pad: 0.16, scale: 360),
+        (q: base, pad: 0.10, scale: 560),
+        (q: base, pad: 0.16, scale: 560),
+      ];
+      for (final a in attempts) {
+        try {
+          collect(await _ocr.processQuadRegion(
+            imagePath,
+            a.q,
+            padRatio: a.pad,
+            minShortSide: a.scale,
+          ));
+        } catch (_) {}
+        if (rawTexts.isNotEmpty) break;
+      }
     }
-    if (rawTexts.isEmpty) {
+    if (!trusted && rawTexts.isEmpty) {
       final pad = 0.12 * math.max(r.sideA, r.sideB) * back;
       final legacy = Rect.fromLTRB(
         (scan.left - pad).clamp(0, origW.toDouble()),

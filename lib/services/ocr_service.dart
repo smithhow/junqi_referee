@@ -6,8 +6,10 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:path_provider/path_provider.dart';
+import '../models/rank.dart';
 import '../utils/char_knowledge.dart';
 import '../utils/image_processor.dart';
+import '../utils/rank_mapping.dart';
 import 'color_classifier.dart';
 import 'ocr_rotation.dart';
 
@@ -427,11 +429,25 @@ class OcrService {
   /// horizontal. Both 0 and 180 degree orientations are tried.
   Future<List<RecognizedText>> processQuadRegion(
     String imagePath,
-    List<Offset> quad,
-  ) async {
+    List<Offset> quad, {
+    double padRatio = 0.0,
+    double minShortSide = 360.0,
+  }) async {
     try {
       final file = File(imagePath);
       if (!await file.exists()) return [];
+      var q = quad;
+      if (padRatio > 0 && q.length >= 4) {
+        var cx = 0.0, cy = 0.0;
+        for (final p in q) { cx += p.dx; cy += p.dy; }
+        cx /= q.length;
+        cy /= q.length;
+        q = [
+          for (final p in q)
+            Offset(cx + (p.dx - cx) * (1 + padRatio),
+                cy + (p.dy - cy) * (1 + padRatio)),
+        ];
+      }
       final rawBytes = await file.readAsBytes();
       final codec = await instantiateImageCodec(rawBytes);
       final frame = await codec.getNextFrame();
@@ -439,7 +455,7 @@ class OcrService {
       final fullWidth = image.width;
       final fullHeight = image.height;
       final byteData = await image.toByteData(format: ImageByteFormat.rawRgba);
-      if (byteData == null || quad.length < 4) return [];
+      if (byteData == null || q.length < 4) return [];
       final full = byteData.buffer.asUint8List();
 
       double dist(Offset a, Offset b) {
@@ -447,68 +463,71 @@ class OcrService {
         return math.sqrt(dx * dx + dy * dy);
       }
 
-      final aLen = dist(quad[0], quad[1]);
-      final bLen = dist(quad[1], quad[2]);
+      final aLen = dist(q[0], q[1]);
+      final bLen = dist(q[1], q[2]);
       final longLen = math.max(aLen, bLen);
       final shortLen = math.min(aLen, bLen);
       if (longLen < 20 || shortLen < 12) return [];
-      final outW = longLen.round().clamp(16, 1600);
-      final outH = shortLen.round().clamp(16, 1600);
+      // Chinese rank glyphs are small on a 1.4:1 piece; ML Kit reads the
+      // rectified crop noticeably better when the short side is >= ~360px.
+      final scale = (minShortSide / shortLen).clamp(1.0, 2.5);
+      final outW = (longLen * scale).round().clamp(16, 1600);
+      final outH = (shortLen * scale).round().clamp(16, 1600);
 
       final rects = <({Uint8List data, int w, int h})>[];
-      final vW = shortLen.round().clamp(16, 1600);
-      final vH = longLen.round().clamp(16, 1600);
+      final vW = (shortLen * scale).round().clamp(16, 1600);
+      final vH = (longLen * scale).round().clamp(16, 1600);
       if (bLen >= aLen) {
         // Natural vertical orientation first (glyphs upright).
         rects.add((
           data: _rectifyQuad(full, fullWidth, fullHeight,
-              quad[0], quad[1] - quad[0], quad[3] - quad[0], vW, vH),
+              q[0], q[1] - q[0], q[3] - q[0], vW, vH),
           w: vW,
           h: vH,
         ));
         // Long side horizontal (0 and 180).
         rects.add((
           data: _rectifyQuad(full, fullWidth, fullHeight,
-              quad[1], quad[2] - quad[1], quad[0] - quad[1], outW, outH),
+              q[1], q[2] - q[1], q[0] - q[1], outW, outH),
           w: outW,
           h: outH,
         ));
         rects.add((
           data: _rectifyQuad(full, fullWidth, fullHeight,
-              quad[2], quad[1] - quad[2], quad[3] - quad[2], outW, outH),
+              q[2], q[1] - q[2], q[3] - q[2], outW, outH),
           w: outW,
           h: outH,
         ));
         // Upside-down portrait (the piece can enter the frame rotated 180°).
         rects.add((
           data: _rectifyQuad(full, fullWidth, fullHeight,
-              quad[2], quad[3] - quad[2], quad[1] - quad[2], vW, vH),
+              q[2], q[3] - q[2], q[1] - q[2], vW, vH),
           w: vW,
           h: vH,
         ));
       } else {
         rects.add((
           data: _rectifyQuad(full, fullWidth, fullHeight,
-              quad[1], quad[2] - quad[1], quad[0] - quad[1], vW, vH),
+              q[1], q[2] - q[1], q[0] - q[1], vW, vH),
           w: vW,
           h: vH,
         ));
         rects.add((
           data: _rectifyQuad(full, fullWidth, fullHeight,
-              quad[0], quad[1] - quad[0], quad[3] - quad[0], outW, outH),
+              q[0], q[1] - q[0], q[3] - q[0], outW, outH),
           w: outW,
           h: outH,
         ));
         rects.add((
           data: _rectifyQuad(full, fullWidth, fullHeight,
-              quad[1], quad[0] - quad[1], quad[2] - quad[1], outW, outH),
+              q[1], q[0] - q[1], q[2] - q[1], outW, outH),
           w: outW,
           h: outH,
         ));
         // Upside-down portrait (the piece can enter the frame rotated 180°).
         rects.add((
           data: _rectifyQuad(full, fullWidth, fullHeight,
-              quad[3], quad[0] - quad[3], quad[2] - quad[3], vW, vH),
+              q[3], q[0] - q[3], q[2] - q[3], vW, vH),
           w: vW,
           h: vH,
         ));
@@ -517,7 +536,8 @@ class OcrService {
       bool hasRankText(List<RecognizedText> rs) => rs.any((r) {
             final cleaned = CharDeduction.filterToKnownChars(r.text);
             return cleaned.isNotEmpty &&
-                CharDeduction.isValidTextForAnyRank(cleaned);
+                CharDeduction.isValidTextForAnyRank(cleaned) &&
+                RankMapping.fromText(cleaned) != Rank.unknown;
           });
 
       var merged = <RecognizedText>[];
@@ -547,11 +567,11 @@ class OcrService {
         }
       }
 
-      final box = _quadBounds(quad);
+      final box = _quadBounds(q);
       return merged.map((r) => RecognizedText(
         text: r.text,
         boundingBox: box,
-        cornerPoints: quad,
+        cornerPoints: q,
         confidence: r.confidence,
       )).toList();
     } catch (e, st) {
@@ -569,18 +589,23 @@ class OcrService {
         final u = outW <= 1 ? 0.0 : x / (outW - 1);
         final sx = origin.dx + u * uVec.dx + v * vVec.dx;
         final sy = origin.dy + u * uVec.dy + v * vVec.dy;
-        final ix = sx.round();
-        final iy = sy.round();
         final dst = (y * outW + x) * 4;
-        if (ix < 0 || iy < 0 || ix >= fullW || iy >= fullH) {
+        final x0 = sx.floor(), y0 = sy.floor();
+        if (x0 < 0 || y0 < 0 || x0 + 1 >= fullW || y0 + 1 >= fullH) {
           out[dst + 3] = 255;
           continue;
         }
-        final src = (iy * fullW + ix) * 4;
-        out[dst] = full[src];
-        out[dst + 1] = full[src + 1];
-        out[dst + 2] = full[src + 2];
-        out[dst + 3] = full[src + 3];
+        final fx = sx - x0, fy = sy - y0;
+        final i00 = (y0 * fullW + x0) * 4;
+        final i10 = i00 + 4;
+        final i01 = i00 + fullW * 4;
+        final i11 = i01 + 4;
+        for (var c = 0; c < 3; c++) {
+          final top = full[i00 + c] * (1 - fx) + full[i10 + c] * fx;
+          final bot = full[i01 + c] * (1 - fx) + full[i11 + c] * fx;
+          out[dst + c] = (top * (1 - fy) + bot * fy).round().clamp(0, 255);
+        }
+        out[dst + 3] = 255;
       }
     }
     return out;

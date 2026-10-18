@@ -236,6 +236,31 @@ class ColorDetector {
             .toList();
       }
 
+      // A locator-trusted tight quad is the physical piece boundary. Read
+      // colour directly from its oriented edges/centre and never derive an
+      // axis-aligned box: for a rotated piece the AABB reaches into the
+      // neighbour and flips bg/text. If the oriented read fails, leave the
+      // colour unknown instead of falling back to the AABB.
+      if (trustedTightQuad && cornerPoints != null && cornerPoints.length >= 4) {
+        final oriented = cornerPoints.sublist(0, 4);
+        final direct = _cutedgeRead(
+              buffer, width, height, oriented,
+              requireUniformBand: true,
+            ) ??
+            _cutedgeRead(buffer, width, height, oriented);
+        if (direct != null) {
+          return PieceColorAnalysis(
+            textColor: direct.textColor,
+            bgColor: direct.bgColor,
+            glareRatio: 0.0,
+          );
+        }
+        return const PieceColorAnalysis(
+          textColor: PieceColor.unknown,
+          bgColor: PieceColor.unknown,
+        );
+      }
+
       // ML Kit 返回的文字框可能异常宽/高（覆盖两颗棋子，参数不可靠）。
       // 收缩到合理范围（单颗棋子大小），避免颜色采样跨两颗棋子。
       Rect effectiveRegion = _clampRegionWidth(textRegion, width, height);

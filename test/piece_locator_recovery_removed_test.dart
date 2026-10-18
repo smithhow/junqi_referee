@@ -14,14 +14,34 @@ class _FakeOcr extends OcrService {
 
   final _FakeMode mode;
   final List<Rect> scans = [];
+  final List<List<Offset>> quadScans = [];
   final List<List<double>> rotationRequests = [];
 
   @override
   Future<List<RecognizedText>> processQuadRegion(
     String imagePath,
-    List<Offset> quad,
-  ) async {
-    return const [];
+    List<Offset> quad, {
+    double padRatio = 0.0,
+    double minShortSide = 360.0,
+  }) async {
+    quadScans.add(quad);
+    if (mode == _FakeMode.never) return const [];
+    var x0 = quad.first.dx, x1 = quad.first.dx;
+    var y0 = quad.first.dy, y1 = quad.first.dy;
+    for (final p in quad) {
+      if (p.dx < x0) x0 = p.dx;
+      if (p.dx > x1) x1 = p.dx;
+      if (p.dy < y0) y0 = p.dy;
+      if (p.dy > y1) y1 = p.dy;
+    }
+    return [
+      RecognizedText(
+        text: '排长',
+        boundingBox: Rect.fromLTRB(x0, y0, x1, y1),
+        cornerPoints: quad,
+        confidence: 1,
+      ),
+    ];
   }
 
   @override
@@ -109,9 +129,10 @@ void main() {
     final out = await locator.locate(file.path, workingLongSide: 240);
 
     expect(out, hasLength(2), reason: '正常两子路径应恰好返回两颗');
-    // 至多 top12 × 3 个基础试次；两颗确认后不得再为补位/旋转增加 OCR。
-    expect(ocr.scans.length, lessThanOrEqualTo(36),
-        reason: 'OCR=${ocr.scans.length} 次，两颗确认后仍发生了额外扫描');
+    expect(ocr.quadScans, isNotEmpty, reason: '可信紧四边形必须走旋转校正裁字');
+    // 可信紧四边形不再回退到 AABB/旋转试次。
+    expect(ocr.scans, isEmpty,
+        reason: '可信紧四边形不应走 axis-aligned 扫描');
     expect(ocr.rotationRequests.every((r) => r.isEmpty), isTrue,
         reason: '基础试次已读出军衔，不应进入旋转试次');
 
@@ -122,21 +143,17 @@ void main() {
     expect(out.map((p) => p.rank.name).toSet(), {'platoonCommander'});
   });
 
-  test('基础试次失败时保留旋转兜底，且命中首个角度即停', () async {
+  test('旋转由定向四边形校正内部处理，不再触发 AABB 旋转试次', () async {
     final file = await _twoPieceImage();
     final ocr = _FakeOcr(mode: _FakeMode.rotatedOnly);
     final locator = PieceLocator(ocr: ocr, log: (_) {});
 
     final out = await locator.locate(file.path, workingLongSide: 240);
 
-    expect(out, hasLength(2), reason: '旋转兜底应能确认两颗');
-    final rotated = ocr.rotationRequests.where((r) => r.isNotEmpty).toList();
-    expect(rotated, isNotEmpty, reason: '基础试次全空时必须进入旋转试次');
-    // 每候选最多 4 个角度；命中首个 45° 后即停，不再试后续角度。
-    expect(rotated.length, lessThanOrEqualTo(12));
-    for (final angles in rotated) {
-      expect(angles, [225.0]);
-    }
-    expect(ocr.scans.length, lessThanOrEqualTo(48));
+    expect(out, hasLength(2), reason: '定向裁剪应能确认两颗');
+    expect(ocr.quadScans, isNotEmpty, reason: '必须走定向四边形裁字');
+    expect(ocr.rotationRequests.every((r) => r.isEmpty), isTrue,
+        reason: '定向裁字内部已做四向校正，不应再走 AABB 旋转');
+    expect(ocr.scans, isEmpty, reason: '不应回退到 axis-aligned 扫描');
   });
 }
