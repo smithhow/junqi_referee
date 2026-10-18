@@ -175,13 +175,10 @@ List<RectCandidate> candidateRects(
     for (var j = i + 1; j < bounded.length; j++) {
       final a1 = bounded[i], a2 = bounded[j];
       if (_angDiff(a1.normalDeg, a2.normalDeg) > angleTolDeg) continue;
-      final sideA = (a1.rho - a2.rho).abs();
-      if (sideA < minSidePx || sideA > maxSidePx) continue;
-
-      final aLo = math.min(a1.rho, a2.rho);
-      final aHi = math.max(a1.rho, a2.rho);
-      final a1Span = _span(a1, a1.normalDeg, alongNormal: false);
-      final a2Span = _span(a2, a1.normalDeg, alongNormal: false);
+      // 非严格平行时 |rho 差| 会高估/低估实际边长；只用它做宽松预筛，
+      // 真正的边长由四条直线的交点算出（与主机原型一致）。
+      final rhoSepA = (a1.rho - a2.rho).abs();
+      if (rhoSepA < minSidePx * 0.25 || rhoSepA > maxSidePx * 3.0) continue;
 
       for (var k = 0; k < bounded.length; k++) {
         for (var l = k + 1; l < bounded.length; l++) {
@@ -190,13 +187,64 @@ List<RectCandidate> candidateRects(
           if ((_angDiff(b1.normalDeg, a1.normalDeg) - 90).abs() > angleTolDeg) {
             continue;
           }
-          final sideB = (b1.rho - b2.rho).abs();
-          if (sideB < minSidePx || sideB > maxSidePx) continue;
+          final rhoSepB = (b1.rho - b2.rho).abs();
+          if (rhoSepB < minSidePx * 0.25 || rhoSepB > maxSidePx * 3.0) {
+            continue;
+          }
 
-          final aspect = sideA > sideB ? sideA / sideB : sideB / sideA;
+          final p11 = _intersect(a1, b1);
+          final p12 = _intersect(a1, b2);
+          final p21 = _intersect(a2, b1);
+          final p22 = _intersect(a2, b2);
+          if (p11 == null || p12 == null || p21 == null || p22 == null) {
+            continue;
+          }
+          final pts = _orderQuad([p11, p12, p21, p22]);
+          final sides = <double>[];
+          for (var q = 0; q < 4; q++) {
+            final p = pts[q], r = pts[(q + 1) % 4];
+            sides.add(math.sqrt(
+              (r.$1 - p.$1) * (r.$1 - p.$1) +
+                  (r.$2 - p.$2) * (r.$2 - p.$2),
+            ));
+          }
+          final mn = sides.reduce(math.min);
+          final mx = sides.reduce(math.max);
+          if (mn < minSidePx || mx > maxSidePx) continue;
+          final aspect = mx / math.max(1e-6, mn);
           if (aspect < minAspectRatio || aspect > maxAspectRatio) continue;
+          // 对边长度差（非平行四边形/透视）过大 -> 不是单颗棋子的紧四边形。
+          if ((sides[0] - sides[2]).abs() / math.max(sides[0], sides[2]) >
+              0.35) {
+            continue;
+          }
+          if ((sides[1] - sides[3]).abs() / math.max(sides[1], sides[3]) >
+              0.35) {
+            continue;
+          }
+          // 四角接近直角（70°–110°）。
+          var anglesOk = true;
+          for (var q = 0; q < 4; q++) {
+            final p0 = pts[(q + 3) % 4], p1 = pts[q], p2 = pts[(q + 1) % 4];
+            final v1x = p0.$1 - p1.$1, v1y = p0.$2 - p1.$2;
+            final v2x = p2.$1 - p1.$1, v2y = p2.$2 - p1.$2;
+            final dot = v1x * v2x + v1y * v2y;
+            final n1 = math.sqrt(v1x * v1x + v1y * v1y);
+            final n2 = math.sqrt(v2x * v2x + v2y * v2y);
+            final cosA = (dot / math.max(1e-9, n1 * n2)).clamp(-1.0, 1.0);
+            final ang = math.acos(cosA) * 180.0 / math.pi;
+            if (ang < 70 || ang > 110) {
+              anglesOk = false;
+              break;
+            }
+          }
+          if (!anglesOk) continue;
 
-          // 两条 A 边沿 B 方向的跨度（端点决定，不是无限直线）
+          // 端点覆盖（保留原判据，防止远隔平行线凭无限延长外扩成并集）
+          final aLo = math.min(a1.rho, a2.rho);
+          final aHi = math.max(a1.rho, a2.rho);
+          final a1Span = _span(a1, a1.normalDeg, alongNormal: false);
+          final a2Span = _span(a2, a1.normalDeg, alongNormal: false);
           final b1T = _project(b1, a1.normalDeg, alongNormal: false);
           final b2T = _project(b2, a1.normalDeg, alongNormal: false);
           final bLo = math.min(b1T, b2T);
@@ -205,20 +253,44 @@ List<RectCandidate> candidateRects(
           final ca2 = _coverage(a2Span.$1, a2Span.$2, bLo, bHi);
           if (ca1 < minExtentFrac || ca2 < minExtentFrac) continue;
 
-          // 两条 B 边沿 A 方向的跨度
           final b1Span = _span(b1, a1.normalDeg, alongNormal: true);
           final b2Span = _span(b2, a1.normalDeg, alongNormal: true);
           final cb1 = _coverage(b1Span.$1, b1Span.$2, aLo, aHi);
           final cb2 = _coverage(b2Span.$1, b2Span.$2, aLo, aHi);
           if (cb1 < minExtentFrac || cb2 < minExtentFrac) continue;
 
-          final c = _intersectCenter(a1, a2, b1, b2);
-          if (c == null) continue;
+          // sideA 沿 a1.normalDeg：取方向最接近它的一对对边求平均；
+          // sideB 取另一对。这样非严格平行线的实际交点边长才被保留。
+          final dirs = <double>[];
+          for (var q = 0; q < 4; q++) {
+            final p = pts[q], r = pts[(q + 1) % 4];
+            var d = math.atan2(r.$2 - p.$2, r.$1 - p.$1) * 180.0 / math.pi;
+            d %= 180.0;
+            if (d < 0) d += 180.0;
+            dirs.add(d);
+          }
+          final d02 = (_angDiff(dirs[0], a1.normalDeg) +
+                  _angDiff(dirs[2], a1.normalDeg)) /
+              2;
+          final d13 = (_angDiff(dirs[1], a1.normalDeg) +
+                  _angDiff(dirs[3], a1.normalDeg)) /
+              2;
+          final double sideA, sideB;
+          if (d02 <= d13) {
+            sideA = (sides[0] + sides[2]) / 2;
+            sideB = (sides[1] + sides[3]) / 2;
+          } else {
+            sideA = (sides[1] + sides[3]) / 2;
+            sideB = (sides[0] + sides[2]) / 2;
+          }
+          final cx = (pts[0].$1 + pts[1].$1 + pts[2].$1 + pts[3].$1) / 4;
+          final cy = (pts[0].$2 + pts[1].$2 + pts[2].$2 + pts[3].$2) / 4;
+
           out.add(
             _QuadSeed(
               RectCandidate(
-                cx: c.$1,
-                cy: c.$2,
+                cx: cx,
+                cy: cy,
                 sideA: sideA,
                 sideB: sideB,
                 angleDeg: a1.normalDeg,
@@ -232,8 +304,24 @@ List<RectCandidate> candidateRects(
       }
     }
   }
-  final seeds = _dropInscribedSeeds(_dedupeSeeds(out));
+  final seeds = _dedupeSeeds(out);
   return [for (final s in seeds) s.rect];
+}
+
+/// 四个交点按绕中心的角度排序（保证顶点循环顺序）。
+List<(double, double)> _orderQuad(List<(double, double)> pts) {
+  var cx = 0.0, cy = 0.0;
+  for (final p in pts) {
+    cx += p.$1;
+    cy += p.$2;
+  }
+  cx /= pts.length;
+  cy /= pts.length;
+  return [...pts]..sort((a, b) {
+    final aa = math.atan2(a.$2 - cy, a.$1 - cx);
+    final bb = math.atan2(b.$2 - cy, b.$1 - cx);
+    return aa.compareTo(bb);
+  });
 }
 
 /// 旧的无端点（无限直线）配对逻辑。端点缺失时作为兼容回退。
@@ -402,49 +490,6 @@ bool _similarPieceSize(RectCandidate a, RectCandidate b) {
   final longRatio = math.max(as.$2, bs.$2) / math.min(as.$2, bs.$2);
   final shortRatio = math.max(as.$1, bs.$1) / math.min(as.$1, bs.$1);
   return longRatio <= 1.25 && shortRatio <= 1.30;
-}
-
-/// 去掉“被更大的同向候选包住、且四边覆盖更差”的小候选。
-///
-/// 同一颗棋子可能因强边/文字边组合出多个近似框；若小框几乎落在大框内部
-/// （bbox IoU ≥0.70）、短边几乎相同、长边被截短，并且大框的四边线段覆盖
-/// 质量更高，则小框只是局部框。用覆盖质量而不是分数，避免把“用外边界围成
-/// 的紧四边形”让位给“用内部短线围成的局部框”。
-List<_QuadSeed> _dropInscribedSeeds(List<_QuadSeed> seeds) {
-  final keep = List<bool>.filled(seeds.length, true);
-  for (var i = 0; i < seeds.length; i++) {
-    final small = seeds[i].rect;
-    final ss = small.sideA < small.sideB
-        ? (small.sideA, small.sideB)
-        : (small.sideB, small.sideA);
-    for (var j = 0; j < seeds.length; j++) {
-      if (i == j) continue;
-      final big = seeds[j].rect;
-      if (big.area < small.area * 1.15) continue;
-      if (_rectAngDiff(big.angleDeg, small.angleDeg) > 8) continue;
-      if (_rectIou(big, small) <= 0.70) continue;
-      if (seeds[j].coverage <= seeds[i].coverage + 0.03) continue;
-      final bs = big.sideA < big.sideB
-          ? (big.sideA, big.sideB)
-          : (big.sideB, big.sideA);
-      // 只丢掉“短边相同、长边被截短”的局部框；若长短边一起变大，
-      // 那是另一条更松的候选，交给 suppressOverlaps 按分数处理。
-      if (bs.$1 < ss.$1 * 0.92 || bs.$1 > ss.$1 * 1.08) continue;
-      if (bs.$2 < ss.$2 * 1.08) continue;
-      keep[i] = false;
-      break;
-    }
-  }
-  return [
-    for (var i = 0; i < seeds.length; i++)
-      if (keep[i]) seeds[i],
-  ];
-}
-
-/// 同一矩形的朝向差（矩形 90° 旋转等价）。
-double _rectAngDiff(double a, double b) {
-  final d = _angDiff(a, b) % 90.0;
-  return math.min(d, 90.0 - d);
 }
 
 bool _isComposite(RectCandidate parent, RectCandidate a, RectCandidate b) {
@@ -663,6 +708,78 @@ double _rectIou(RectCandidate a, RectCandidate b) {
   return inter / (ua + ub - inter);
 }
 
+/// 两个四边形（凸、顶点有序）的真实交并比（Sutherland–Hodgman 裁剪）。
+///
+/// `_rectIou` 用轴对齐包围盒近似；旋转棋子相邻时 AABB 会重叠过多，可能把
+/// 两颗不同的棋子误判为重叠。紧四边形选择与最终两颗互斥检查用本函数。
+double _quadIou(RectCandidate a, RectCandidate b) =>
+    _quadIouPts(a.corners(), b.corners());
+
+double _quadIouPts(
+  List<(double, double)> a,
+  List<(double, double)> b,
+) {
+  final areaA = _polyArea(a).abs();
+  final areaB = _polyArea(b).abs();
+  if (areaA < 1e-9 || areaB < 1e-9) return 0;
+  final inter = _polyIntersectArea(a, b);
+  return inter / math.max(1e-9, areaA + areaB - inter);
+}
+
+double _polyArea(List<(double, double)> p) {
+  var s = 0.0;
+  for (var i = 0; i < p.length; i++) {
+    final q = p[(i + 1) % p.length];
+    s += p[i].$1 * q.$2 - q.$1 * p[i].$2;
+  }
+  return s / 2;
+}
+
+double _polyIntersectArea(
+  List<(double, double)> a,
+  List<(double, double)> b,
+) {
+  var clip = _ccw(a);
+  final subject = _ccw(b);
+  for (var i = 0; i < subject.length && clip.isNotEmpty; i++) {
+    final p1 = subject[i], p2 = subject[(i + 1) % subject.length];
+    final input = clip;
+    clip = <(double, double)>[];
+    double cross((double, double) p) =>
+        (p2.$1 - p1.$1) * (p.$2 - p1.$2) -
+        (p2.$2 - p1.$2) * (p.$1 - p1.$1);
+    for (var j = 0; j < input.length; j++) {
+      final cur = input[j], prev = input[(j + input.length - 1) % input.length];
+      final curIn = cross(cur) >= -1e-9;
+      final prevIn = cross(prev) >= -1e-9;
+      if (curIn) {
+        if (!prevIn) clip.add(_lineIntersect(prev, cur, p1, p2));
+        clip.add(cur);
+      } else if (prevIn) {
+        clip.add(_lineIntersect(prev, cur, p1, p2));
+      }
+    }
+  }
+  return clip.isEmpty ? 0.0 : _polyArea(clip).abs();
+}
+
+List<(double, double)> _ccw(List<(double, double)> p) =>
+    _polyArea(p) < 0 ? p.reversed.toList() : p;
+
+(double, double) _lineIntersect(
+  (double, double) a,
+  (double, double) b,
+  (double, double) c,
+  (double, double) d,
+) {
+  final rX = b.$1 - a.$1, rY = b.$2 - a.$2;
+  final sX = d.$1 - c.$1, sY = d.$2 - c.$2;
+  final den = rX * sY - rY * sX;
+  if (den.abs() < 1e-9) return b;
+  final t = ((c.$1 - a.$1) * sY - (c.$2 - a.$2) * sX) / den;
+  return (a.$1 + t * rX, a.$2 + t * rY);
+}
+
 /// 重叠候选去重：IoU 超阈者只留分高者（打分相同则留先出现的）。
 List<RectCandidate> suppressOverlaps(
   List<RectCandidate> rs, {
@@ -739,7 +856,11 @@ PieceColor? _pieceBgColorOf(HSVColor c) {
     }
   }
   if (best == PieceColor.unknown) return null;
-  final purity = bestN / total;
+  // 纯度只在**被归为棋子底色的像素**里算（与主机原型 fmax/(fmax+other) 同口径）。
+  // 若分母用四边形内全部像素，文字/眩光/桌面等 null 像素会把一颗正常棋子
+  // 的纯度压到 0.3–0.5（CAP1471 蓝子），可信门就会误杀真紧四边形。
+  final classified = counts.values.fold<int>(0, (a, b) => a + b);
+  final purity = classified == 0 ? 0.0 : bestN / classified;
 
   var bandPurity = 1.0;
   var bandColor = best;
@@ -809,7 +930,7 @@ bool isTrustedTightQuad(
   int w,
   int h, {
   double minPurity = 0.55,
-  double minBandPurity = 0.50,
+  double minBandPurity = 0.60,
   double minScore = 0.55,
   double maxAspect = 1.85,
   double minAreaRatio = 0.45,
@@ -864,16 +985,202 @@ bool _pointInOffsetQuad(Offset p, List<Offset> cs) {
   return inside;
 }
 
-/// Pick tight per-piece quads by colour purity, not by edge score alone.
+/// 棋子底色分类（0=非底色, 1=blue, 2=green, 3=yellow, 4=white）。
+class _ColorBodies {
+  final Uint8List labels;
+
+  /// 每个像素所属连通域 id（0=不在任何连通域）；id 从 1 开始，全局唯一。
+  final Int32List compId;
+  final List<int> compLabel = <int>[0];
+  final List<int> compSize = <int>[0];
+  final List<int> compEvenSize = <int>[0];
+
+  _ColorBodies(this.labels, int n) : compId = Int32List(n);
+}
+
+PieceColor _colorOfLabel(int l) {
+  switch (l) {
+    case 1:
+      return PieceColor.blue;
+    case 2:
+      return PieceColor.green;
+    case 3:
+      return PieceColor.yellow;
+    default:
+      return PieceColor.white;
+  }
+}
+
+/// 紧四边形选择专用的底色掩码（对齐主机原型的 cv2 HSV 范围）。
 ///
-/// The union of two adjacent pieces and loose partial boxes can have a higher
-/// edge score than the true piece, and `suppressCompositeRects` can mistake a
-/// full piece for a composition of two text-local boxes. A tight piece quad is
-/// dominated by one background colour (purity ~0.65-0.85), while a union mixes
-/// two colours plus background (purity ~0.35-0.45). Ranking by
-/// `score * purity^2 * area` therefore prefers the full tight quad. Return up
-/// to [maxPerColor] alternatives for each of the two strongest colours so OCR
-/// confirmation can fall back without re-introducing a union.
+/// 不能用 [_pieceBgColorOf] 的全量分类：它把暖色木桌/背景也算成 yellow
+/// （h<80 且 r>g），导致背景连通域巨大，棋子的 recall 被压到 0.05。
+/// 这里的范围更严（黄 36–80°、S≥0.39、V≥0.35；绿 70–170°；蓝 170–230°；
+/// 白 = 低饱和高亮），只用于"哪块区域是棋子实体"的参照，不参与最终取色。
+int _maskLabel(HSVColor c) {
+  if (c.s <= 0.20 && c.v >= 0.75) return 4; // white
+  if (c.h >= 170 && c.h < 230 && c.s >= 0.31 && c.v >= 0.27) return 1;
+  if (c.h >= 70 && c.h < 170 && c.s >= 0.31 && c.v >= 0.16 && c.v <= 0.92) {
+    return 2;
+  }
+  if (c.h >= 36 && c.h < 80 && c.s >= 0.39 && c.v >= 0.35) return 3;
+  return 0;
+}
+
+/// 全图底色分类 + 每种底色的**所有**连通域（对应主机原型的 color component）。
+///
+/// 用连通域而不是"每种底色只留最大域"：同一张照片里可能有两颗同色棋子
+/// （例如两个白子），只留最大域会让第二颗的 recall 恒为 0。
+/// recall 取"与该四边形重叠最多的同色连通域"的覆盖率。
+_ColorBodies _buildColorBodies(Uint8List rgba, int w, int h) {
+  final n = w * h;
+  final labels = Uint8List(n);
+  for (var i = 0; i < n; i++) {
+    final o = i * 4;
+    labels[i] = _maskLabel(
+      HSVColor.fromRgb(rgba[o], rgba[o + 1], rgba[o + 2]),
+    );
+  }
+  final bodies = _ColorBodies(labels, n);
+  final queue = Int32List(n);
+  var nextId = 1;
+  for (var start = 0; start < n; start++) {
+    final label = labels[start];
+    if (label == 0 || bodies.compId[start] != 0) continue;
+    final id = nextId++;
+    bodies.compId[start] = id;
+    var qh = 0, qt = 0;
+    queue[qt++] = start;
+    var compSize = 0, compEven = 0;
+    while (qh < qt) {
+      final idx = queue[qh++];
+      compSize++;
+      final x = idx % w, y = idx ~/ w;
+      if ((x & 1) == 0 && (y & 1) == 0) compEven++;
+      for (var dy = -1; dy <= 1; dy++) {
+        final yy = y + dy;
+        if (yy < 0 || yy >= h) continue;
+        for (var dx = -1; dx <= 1; dx++) {
+          if (dx == 0 && dy == 0) continue;
+          final xx = x + dx;
+          if (xx < 0 || xx >= w) continue;
+          final ni = yy * w + xx;
+          if (labels[ni] != label || bodies.compId[ni] != 0) continue;
+          bodies.compId[ni] = id;
+          queue[qt++] = ni;
+        }
+      }
+    }
+    bodies.compLabel.add(label);
+    bodies.compSize.add(compSize);
+    bodies.compEvenSize.add(compEven);
+  }
+  return bodies;
+}
+
+class _TightMetrics {
+  final PieceColor color;
+  final double fmax, recall, purity, score;
+  const _TightMetrics(this.color, this.fmax, this.recall, this.purity, this.score);
+}
+
+/// 主机原型同口径的紧四边形打分：填充分数 + 颜色实体 recall + 边支持 +
+/// 形状/尺寸先验。recall 是关键项：它让"覆盖整颗棋子实体"的框胜过
+///  inscribed（只盖住一部分）或 loose（盖到邻子/桌面）的框。
+_TightMetrics? _tightQuadMetrics(
+  RectCandidate r,
+  _ColorBodies bodies,
+  int w,
+  int h,
+) {
+  final cs = r.corners();
+  var x0 = cs[0].$1, x1 = cs[0].$1, y0 = cs[0].$2, y1 = cs[0].$2;
+  for (final p in cs) {
+    if (p.$1 < x0) x0 = p.$1;
+    if (p.$1 > x1) x1 = p.$1;
+    if (p.$2 < y0) y0 = p.$2;
+    if (p.$2 > y1) y1 = p.$2;
+  }
+  final counts = List<int>.filled(5, 0);
+  final compHits = <int, int>{};
+  var total = 0;
+  // 采样网格与 _buildColorBodies 的 evenSize 同奇偶（x/y 均为偶数），
+  // 否则 recall 的分母（偶数网格像素）与分子（偏移 1px 的网格）不一致，
+  // 会出现 recall>1 的假高分。
+  final yStart = (y0.round() + 1) ~/ 2 * 2;
+  final xStart = (x0.round() + 1) ~/ 2 * 2;
+  for (var y = yStart; y <= y1.round(); y += 2) {
+    for (var x = xStart; x <= x1.round(); x += 2) {
+      if (x < 0 || y < 0 || x >= w || y >= h) continue;
+      if (!_pointInQuadPts(x.toDouble(), y.toDouble(), cs)) continue;
+      total++;
+      final i = y * w + x;
+      final label = bodies.labels[i];
+      if (label == 0) continue;
+      counts[label]++;
+      final id = bodies.compId[i];
+      if (id != 0) compHits[id] = (compHits[id] ?? 0) + 1;
+    }
+  }
+  if (total < 80) return null;
+  var dom = 0, domN = 0;
+  for (var l = 1; l <= 4; l++) {
+    if (counts[l] > domN) {
+      dom = l;
+      domN = counts[l];
+    }
+  }
+  if (dom == 0) return null;
+  var secondN = 0;
+  for (var l = 1; l <= 4; l++) {
+    if (l != dom && counts[l] > secondN) secondN = counts[l];
+  }
+  final fmax = domN / total;
+  final second = secondN / total;
+  // 与该四边形重叠最多的同底色连通域（按绝对命中数选，避免小而噪的
+  // 连通域用极小分母刷出 recall>1）。同色双子各自成域，不能只取最大域。
+  var recall = 0.0;
+  var bestHits = 0, bestEven = 0;
+  for (final e in compHits.entries) {
+    final id = e.key;
+    if (bodies.compLabel[id] != dom) continue;
+    if (e.value > bestHits) {
+      bestHits = e.value;
+      bestEven = bodies.compEvenSize[id];
+    }
+  }
+  if (bestEven > 0) recall = bestHits / bestEven;
+  recall = recall.clamp(0.0, 1.0);
+  final purity = second <= 0 ? 1.0 : fmax / (fmax + second);
+
+  final longSide = math.max(r.sideA, r.sideB);
+  final shortSide = math.min(r.sideA, r.sideB);
+  final scale = math.max(w, h) / 480.0;
+  var sizeScore = 1.0;
+  if (shortSide < 55 * scale) {
+    sizeScore *= math.max(0, (shortSide - 45 * scale) / (10 * scale));
+  }
+  if (longSide > 130 * scale) {
+    sizeScore *= math.max(0, 1 - (longSide - 130 * scale) / (45 * scale));
+  }
+  final aspect = longSide / math.max(1e-6, shortSide);
+  final aspectScore = math.max(0, 1 - (aspect - 1) / 0.95);
+  final score = 0.20 * math.min(fmax / 0.65, 1.0) +
+      0.28 * math.min(recall / 0.95, 1.0) +
+      0.22 * r.edgeSupport +
+      0.10 * 1.0 + // 候选已通过 70°–110° 角检查
+      0.06 * aspectScore +
+      0.06 * sizeScore +
+      0.08 * purity;
+  return _TightMetrics(_colorOfLabel(dom), fmax, recall, purity, score);
+}
+
+/// 选紧 per-piece 四边形（主机原型同口径）。
+///
+/// 不再按 `edgeScore * purity² * area` 排（那会偏向"大而纯"的桌面/并集框），
+/// 而是按"覆盖颜色实体 recall + 填充 fmax + 边支持 + 尺寸/形状"打分；
+/// 过滤 `fmax < 0.25 || recall < 0.55`，再按颜色做 IoU 去重（同一物理棋子只留
+/// 分数最高的一个）。返回的 `RectCandidate.score` 是综合分，供下游可信门使用。
 List<RectCandidate> selectTightPieceCandidates(
   List<RectCandidate> rs,
   Uint8List rgba,
@@ -884,84 +1191,69 @@ List<RectCandidate> selectTightPieceCandidates(
   int maxPerColor = 3,
   int maxTotal = 12,
 }) {
-  final strict = <_TightPick>[];
-  final lowFill = <_TightPick>[];
+  if (rs.isEmpty) return const [];
+  final bodies = _buildColorBodies(rgba, w, h);
+  final picks = <_TightPick>[];
   for (final r in rs) {
-    if (r.score < 0.35) continue;
-    final fill = tightQuadFill(r, rgba, w, h);
-    if (fill == null) continue;
-    final quality = r.score * fill.purity * fill.purity * r.area;
-    if (fill.purity >= minPurity) {
-      strict.add(_TightPick(r, fill.color, fill.purity, quality));
-    } else if (fill.bandPurity >= minBandPurity) {
-      // Edge/occluded piece: the whole quad is mixed but the inner ring is one
-      // clean face (CAP7668 green). Only used when that colour has no strict
-      // candidate, so loose boxes cannot displace the normal tight quads.
-      lowFill.add(_TightPick(r, fill.color, fill.purity, quality));
-    }
-  }
-  final strictColors = strict.map((p) => p.color).toSet();
-  final picks = <_TightPick>[
-    ...strict,
-    ...lowFill.where((p) => !strictColors.contains(p.color)),
-  ];
-  if (picks.isEmpty) return const [];
-
-  // Pieces come in one physical size per photo. Drop size outliers before
-  // choosing colours: a two-piece union is much larger than the median,
-  // while a text-local/partial crop is much smaller.
-  if (picks.length >= 6) {
-    final areas = picks.map((p) => p.rect.area).toList()..sort();
-    final median = areas[areas.length ~/ 2];
-    picks.removeWhere((p) =>
-        p.rect.area > median * 2.0 || p.rect.area < median * 0.45);
+    if (r.edgeSupport < 0.35) continue;
+    final m = _tightQuadMetrics(r, bodies, w, h);
+    if (m == null) continue;
+    if (m.fmax < 0.25 || m.recall < 0.55) continue;
+    picks.add(_TightPick(
+      r.copyWith(score: m.score),
+      m.color,
+      m.purity,
+      m.score,
+    ));
   }
   if (picks.isEmpty) return const [];
   picks.sort((a, b) => b.quality.compareTo(a.quality));
 
-  final deduped = <_TightPick>[];
+  final uniq = <_TightPick>[];
   for (final p in picks) {
-    final dup = deduped.any(
-      (k) =>
-          k.color == p.color &&
-          (k.rect.cx - p.rect.cx).abs() <= 3 &&
-          (k.rect.cy - p.rect.cy).abs() <= 3 &&
-          (k.rect.sideA - p.rect.sideA).abs() <= 3 &&
-          (k.rect.sideB - p.rect.sideB).abs() <= 3,
+    final dup = uniq.any(
+      (u) => u.color == p.color && _quadIou(u.rect, p.rect) > 0.55,
     );
-    if (!dup) deduped.add(p);
+    if (!dup) uniq.add(p);
+    if (uniq.length >= maxTotal) break;
   }
-  if (deduped.isEmpty) return const [];
+  if (uniq.isEmpty) return const [];
+  if (uniq.length == 1) return [uniq.single.rect];
 
-  final bestByColor = <PieceColor, double>{};
-  for (final p in deduped) {
-    final cur = bestByColor[p.color];
-    if (cur == null || p.quality > cur) bestByColor[p.color] = p.quality;
-  }
-  final colors = bestByColor.keys.toList()
-    ..sort((a, b) => bestByColor[b]!.compareTo(bestByColor[a]!));
-  if (colors.length < 2) return const [];
-  final topColors = colors.take(2).toList();
-  final perColor = <PieceColor, List<_TightPick>>{
-    for (final c in topColors) c: <_TightPick>[],
-  };
-  for (final p in deduped) {
-    final list = perColor[p.color];
-    if (list != null && list.length < maxPerColor) list.add(p);
-  }
-
-  final out = <RectCandidate>[];
-  for (var i = 0; i < maxPerColor; i++) {
-    for (final c in topColors) {
-      final list = perColor[c]!;
-      if (i >= list.length) continue;
-      final cand = list[i].rect;
-      if (out.any((o) => _rectIou(o, cand) > 0.35)) continue;
-      out.add(cand);
-      if (out.length >= maxTotal) return out;
+  // 选"一对"：不重叠、中心距与尺寸可比（同色双子也可配对）。
+  // 返回两颗而不是全部候选，避免下游对同一颗棋子的局部框重复 OCR。
+  final long = math.max(w, h).toDouble();
+  final minDist = 0.07 * long, maxDist = 0.55 * long;
+  _TightPick? bestA, bestB;
+  var bestScore = double.negativeInfinity;
+  for (var i = 0; i < uniq.length; i++) {
+    for (var j = i + 1; j < uniq.length; j++) {
+      final a = uniq[i], b = uniq[j];
+      if (a.color == b.color &&
+          (a.rect.cx - b.rect.cx).abs() < 1 &&
+          (a.rect.cy - b.rect.cy).abs() < 1) {
+        continue;
+      }
+      final iou = _quadIou(a.rect, b.rect);
+      if (iou > 0.20) continue;
+      final d = math.sqrt(
+        math.pow(a.rect.cx - b.rect.cx, 2) +
+            math.pow(a.rect.cy - b.rect.cy, 2),
+      );
+      if (d < minDist || d > maxDist) continue;
+      final la = math.max(a.rect.sideA, a.rect.sideB);
+      final lb = math.max(b.rect.sideA, b.rect.sideB);
+      if ((math.log(la / math.max(1e-6, lb))).abs() > 0.35) continue;
+      final s = a.quality + b.quality - 0.35 * iou;
+      if (s > bestScore) {
+        bestScore = s;
+        bestA = a;
+        bestB = b;
+      }
     }
   }
-  return out;
+  if (bestA == null || bestB == null) return [uniq.first.rect];
+  return [bestA.rect, bestB.rect];
 }
 
 /// 从候选里选一对：面积相近 + 中心距不过远 + 不重叠，取分数和最大者。
@@ -1034,7 +1326,7 @@ List<LocatedPiece> _topNonOverlapping(
     ..sort((a, b) => b.rect.score.compareTo(a.rect.score));
   final kept = <LocatedPiece>[];
   for (final e in sorted) {
-    if (kept.any((k) => _rectIou(k.rect, e.rect) > iouThreshold)) continue;
+    if (kept.any((k) => _quadIou(k.rect, e.rect) > iouThreshold)) continue;
     kept.add(e);
     if (kept.length >= max) break;
   }
@@ -1157,15 +1449,18 @@ class PieceLocator {
     // 灰度 Sobel 会漏掉它。其余流程（候选/打分/去重/配对）不变。
     final grad = sobelGradientsColor(rgba, w, h);
 
-    final lines = detectLines(grad, w, h);
-    _log('PieceLocator: ${lines.length} lines @${w}x$h');
+    // 标准 rho–theta Hough 有限线段：不依赖每像素梯度方向，能找回
+    // 两子相贴接缝（颜色边）这类被 [detectLines] 角度分桶拆散的线段。
+    final lines = detectHoughSegments(grad, w, h);
+    _log('PieceLocator: ${lines.length} hough segments @${w}x$h');
 
     // 限制线数，控制组矩形的 O(n⁴) 代价（不是排除法，只是限计算量）
-    final picked = selectLinesForRects(lines);
+    final picked = selectLinesForRects(lines, maxLines: 80);
 
-    // 边长阈值相对工作分辨率：0.04 ~ 0.6 长边（覆盖大范围尺寸，不锁死）
-    final minSide = w * 0.04;
-    final maxSide = w * 0.60;
+    // 尺寸阈值与主机原型同口径（工作长边 480 下：短边 45、长边 175）。
+    final scale = math.max(w, h) / 480.0;
+    final minSide = 45.0 * scale;
+    final maxSide = 175.0 * scale;
 
     List<RectCandidate> rects;
     var tightOrdered = false;
@@ -1176,14 +1471,14 @@ class PieceLocator {
               .where((r) => r.score >= 0.35)
               .toList();
       final selected = selectTightPieceCandidates(scored, rgba, w, h);
-      if (selected.isNotEmpty) {
-        rects = selected;
-        tightOrdered = true;
-        _log('PieceLocator: tight ${scored.length}->${rects.length}');
-      } else {
-        rects = suppressOverlaps(suppressCompositeRects(scored));
-        _log('PieceLocator: tight fallback ${scored.length}->${rects.length}');
+      if (selected.isEmpty) {
+        // 大框兜底没有价值：没有可信紧四边形就报少子，不再用错误框取色/裁字。
+        _log('PieceLocator: no trusted tight quad (${scored.length} candidates)');
+        return const [];
       }
+      rects = selected;
+      tightOrdered = true;
+      _log('PieceLocator: tight ${scored.length}->${rects.length}');
     } else {
       rects =
           _candidateRectsFromLines(
@@ -1218,6 +1513,8 @@ class PieceLocator {
       final trusted = tightOrdered &&
           isTrustedTightQuad(top[i], rgba, w, h,
               pairMaxArea: pairMaxArea);
+      // 没有可信紧四边形就不取色/裁字（大框兜底没有价值），直接报少子。
+      if (tightOrdered && !trusted) continue;
       final p = await _confirmRect(
         imagePath,
         top[i],
@@ -1242,6 +1539,12 @@ class PieceLocator {
       } catch (_) {}
       for (var i = 0; i < top.length && confirmed.length < 2; i++) {
         if (confirmedIdx.contains(i)) continue;
+        // 只允许可信紧四边形参与全图 OCR 归属。
+        if (tightOrdered &&
+            !isTrustedTightQuad(top[i], rgba, w, h,
+                pairMaxArea: pairMaxArea)) {
+          continue;
+        }
         final quad = _quadScaled(top[i], back);
         final grown = _expandQuad(quad, 1.25);
         final others = <List<Offset>>[
@@ -1276,6 +1579,7 @@ class PieceLocator {
           rect: _rectScaled(top[i], back),
           rawText: bestRawFromTexts(valid, rk),
           rank: rk,
+          tightTrusted: tightOrdered,
         ));
       }
     }
@@ -1283,20 +1587,10 @@ class PieceLocator {
     _log('PieceLocator: ${confirmed.length} confirmed pieces');
 
     if (tightOrdered) {
-      // Prefer a pair of trusted tight quads; only then fall back to any
-      // non-overlapping pair (untrusted pieces still use the previous path).
-      for (final requireTrusted in const [true, false]) {
-        for (var i = 0; i < confirmed.length; i++) {
-          if (requireTrusted && !confirmed[i].tightTrusted) continue;
-          for (var j = i + 1; j < confirmed.length; j++) {
-            if (requireTrusted && !confirmed[j].tightTrusted) continue;
-            if (_rectIou(confirmed[i].rect, confirmed[j].rect) <= 0.35) {
-              return [confirmed[i], confirmed[j]];
-            }
-          }
-        }
-      }
-      return _topNonOverlapping(confirmed);
+      // 只返回可信紧四边形；不信的（大框/并集/局部框）一律丢弃报少子。
+      final trustedConfirmed =
+          confirmed.where((p) => p.tightTrusted).toList(growable: false);
+      return _topNonOverlapping(trustedConfirmed);
     }
 
     final cand = confirmed.map((e) => e.rect).toList();

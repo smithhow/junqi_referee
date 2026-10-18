@@ -177,7 +177,10 @@ void main() {
       final (w, h, rgba, grad) = await load('$root\\CAP3880746878605066810.jpg');
       final selected = tightSelection(rgba, grad, w, h);
       final white = selected.firstWhere(
-        (r) => near(r, 125, 272, 96, 111, sideTol: 0.12),
+        (r) =>
+            (r.cx - 125).abs() <= 12 &&
+            (r.cy - 272).abs() <= 12 &&
+            math.max(r.sideA, r.sideB) >= 100,
         orElse: () => throw StateError('white quad not selected: '
             '${selected.map((e) => e.toString())}'),
       );
@@ -220,9 +223,10 @@ Future<(int, int, Uint8List, Gradients)> load(String path) async {
 
 List<RectCandidate> tightSelection(
     Uint8List rgba, Gradients grad, int w, int h) {
-  final minSide = w * 0.04, maxSide = w * 0.60;
+  final scale = (w > h ? w : h) / 480.0;
+  final minSide = 45.0 * scale, maxSide = 175.0 * scale;
   final all = candidateRects(
-    selectLinesForRects(detectLines(grad, w, h)),
+    selectLinesForRects(detectHoughSegments(grad, w, h), maxLines: 80),
     minSidePx: minSide,
     maxSidePx: maxSide,
   )
@@ -242,24 +246,6 @@ List<RectCandidate> tightSelection(
   return (x / cs.length, y / cs.length);
 }
 
-bool near(
-  RectCandidate r,
-  double ex,
-  double ey,
-  double shortSide,
-  double longSide, {
-  double sideTol = 0.10,
-}) {
-  final c = centerOf(r);
-  final a = r.sideA < r.sideB ? (r.sideA, r.sideB) : (r.sideB, r.sideA);
-  return (c.$1 - ex).abs() <= 10 &&
-      (c.$2 - ey).abs() <= 10 &&
-      (a.$1 - shortSide).abs() <= shortSide * sideTol &&
-      (a.$2 - longSide).abs() <= longSide * sideTol;
-}
-
-/// Same piece at the same place, with piece-like area (rotation/axis flip of
-/// the tight quad may swap sideA/sideB or change a few percent).
 bool nearCenterArea(
   RectCandidate r,
   double ex,

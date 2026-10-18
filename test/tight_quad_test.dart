@@ -118,17 +118,14 @@ List<RectCandidate> locatorTopCandidates(
   int h,
   Uint8List rgba,
 ) {
-  final minSide = w * 0.04, maxSide = w * 0.60;
+  final scale = (w > h ? w : h) / 480.0;
+  final minSide = 45.0 * scale, maxSide = 175.0 * scale;
   final all = candidateRects(
-    selectLinesForRects(lines),
+    selectLinesForRects(lines, maxLines: 80),
     minSidePx: minSide,
     maxSidePx: maxSide,
   ).map((r) => scoreRect(r, grad, w, h)).where((r) => r.score >= 0.35).toList();
-  final selected = selectTightPieceCandidates(all, rgba, w, h);
-  if (selected.isNotEmpty) return selected;
-  var rs = suppressCompositeRects(all);
-  rs = suppressOverlaps(rs)..sort((a, b) => b.score.compareTo(a.score));
-  return rs.take(12).toList();
+  return selectTightPieceCandidates(all, rgba, w, h);
 }
 
 void main() {
@@ -206,7 +203,7 @@ void main() {
         r'D:\junqi_referee\junqi_refereeimages\CAP794010058739014263.jpg',
       );
       final top =
-          locatorTopCandidates(detectLines(grad, w, h), grad, w, h, rgba);
+          locatorTopCandidates(detectHoughSegments(grad, w, h), grad, w, h, rgba);
       expect(top.length, 2, reason: 'tight selection must return two pieces');
       expect(
         top.any((r) => nearPiece(r, 118.9, 256.7, 78, 112.7, sideTol: 0.10)),
@@ -238,7 +235,7 @@ void main() {
         r'D:\junqi_referee\junqi_refereeimages\CAP5477317465201779180.jpg',
       );
       final top =
-          locatorTopCandidates(detectLines(grad, w, h), grad, w, h, rgba);
+          locatorTopCandidates(detectHoughSegments(grad, w, h), grad, w, h, rgba);
       expect(top.length, 2, reason: 'tight selection must return two pieces');
       expect(
         top.any((r) => nearPiece(r, 143.4, 280.0, 75.5, 108.7, sideTol: 0.10)),
@@ -270,7 +267,7 @@ void main() {
         r'D:\junqi_referee\junqi_refereeimages\CAP3699463380476713360.jpg',
       );
       final top =
-          locatorTopCandidates(detectLines(grad, w, h), grad, w, h, rgba);
+          locatorTopCandidates(detectHoughSegments(grad, w, h), grad, w, h, rgba);
       expect(top.length, 2, reason: 'tight selection must return two pieces');
       expect(
         top.any((r) => nearPiece(r, 99.2, 267.6, 81.8, 115.4, sideTol: 0.10)),

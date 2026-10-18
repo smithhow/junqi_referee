@@ -303,6 +303,209 @@ List<LineSegment> detectLines(
   return out;
 }
 
+/// 标准 rho–theta Hough 的有限线段提取（对齐主机原型的 cv2.HoughLinesP）。
+///
+/// [detectLines] 按**每个像素自身的梯度方向**分桶，接缝（两子相贴、以颜色差
+/// 为主）的梯度方向常偏离真实线方向 5–10°，像素被拆到相邻角度桶，峰值凑不
+/// 够，整条接缝就丢了。主机原型用 `HoughLinesP`（不依赖像素梯度方向）能找到，
+/// 所以本函数也按**所有角度**累积：
+///
+/// 1. 边缘 = `mag >= magThreshold`；
+/// 2. 每个角度（默认 1°）沿法线做 rho 直方图（1px 桶），取 rho 局部极大；
+/// 3. 沿峰线收集 ±[rhoTol] 内的边缘像素，按沿线坐标排序，断口 > [maxLineGap]
+///    处切段，保留长度 ≥ [minLineLength] 的游程；
+/// 4. 共线段合并（角度差 <4°、rho 差 <7、端点到对方直线 <6），每组留最长者。
+///
+/// 返回的 [LineSegment] 带端点与 `normalDeg/rho`（由端点反算），可直接用于
+/// [candidateRects] 的有限线段组装。
+List<LineSegment> detectHoughSegments(
+  Gradients g,
+  int w,
+  int h, {
+  double magThreshold = 120,
+  int thetaStepDeg = 1,
+  int minVotes = 40,
+  double minLineLength = 45,
+  double maxLineGap = 8,
+  double rhoTol = 1.5,
+  int maxRawSegments = 120,
+  int maxSegments = 90,
+}) {
+  final pix = <int>[];
+  for (var i = 0; i < w * h; i++) {
+    if (g.mag[i] >= magThreshold) pix.add(i);
+  }
+  final n = pix.length;
+  if (n == 0) return const [];
+
+  final rhoOffset = w + h;
+  final rhoBins = 2 * (w + h) + 4;
+  final hist = Int32List(rhoBins);
+  final head = Int32List(rhoBins);
+  final next = Int32List(n);
+  final rhos = Float64List(n);
+  final cosT = Float64List(180);
+  final sinT = Float64List(180);
+  for (var d = 0; d < 180; d++) {
+    final t = d * math.pi / 180.0;
+    cosT[d] = math.cos(t);
+    sinT[d] = math.sin(t);
+  }
+
+  final raw = <_RawSeg>[];
+  for (var d = 0; d < 180; d += thetaStepDeg) {
+    final ct = cosT[d], st = sinT[d];
+    hist.fillRange(0, rhoBins, 0);
+    head.fillRange(0, rhoBins, -1);
+    for (var p = 0; p < n; p++) {
+      final i = pix[p];
+      final x = i % w, y = i ~/ w;
+      final rho = x * ct + y * st;
+      rhos[p] = rho;
+      final b = (rho + rhoOffset).floor();
+      if (b < 0 || b >= rhoBins) {
+        next[p] = -1;
+        continue;
+      }
+      next[p] = head[b];
+      head[b] = p;
+      hist[b]++;
+    }
+    for (var b = 2; b < rhoBins - 2; b++) {
+      final c = hist[b];
+      if (c < minVotes) continue;
+      if (!(c >= hist[b - 1] && c > hist[b + 1])) continue;
+      final y0 = hist[b - 1].toDouble();
+      final y1 = c.toDouble();
+      final y2 = hist[b + 1].toDouble();
+      final denom = y0 - 2 * y1 + y2;
+      final delta = denom.abs() < 1e-9 ? 0.0 : 0.5 * (y0 - y2) / denom;
+      final rhoPeak = (b + delta) - rhoOffset;
+
+      final idx = <int>[];
+      final ss = <double>[];
+      for (var bb = b - 1; bb <= b + 1; bb++) {
+        if (bb < 0 || bb >= rhoBins) continue;
+        for (var p = head[bb]; p != -1; p = next[p]) {
+          if ((rhos[p] - rhoPeak).abs() > rhoTol) continue;
+          final i = pix[p];
+          idx.add(p);
+          ss.add(-(i % w) * st + (i ~/ w) * ct);
+        }
+      }
+      if (idx.length < minVotes) continue;
+
+      final order = List<int>.generate(idx.length, (k) => k)
+        ..sort((a, b2) => ss[a].compareTo(ss[b2]));
+      var start = 0;
+      for (var q = 1; q <= order.length; q++) {
+        final atEnd = q == order.length;
+        if (!atEnd && ss[order[q]] - ss[order[q - 1]] <= maxLineGap) {
+          continue;
+        }
+        final a = order[start], z = order[q - 1];
+        if (ss[z] - ss[a] >= minLineLength) {
+          final pa = pix[idx[a]], pb = pix[idx[z]];
+          raw.add(_RawSeg(pa % w, pa ~/ w, pb % w, pb ~/ w));
+        }
+        start = q;
+      }
+    }
+  }
+  if (raw.isEmpty) return const [];
+
+  _RawSeg withLen(_RawSeg s) =>
+      _RawSeg(s.ax, s.ay, s.bx, s.by, length: math.sqrt(
+        (s.bx - s.ax) * (s.bx - s.ax) + (s.by - s.ay) * (s.by - s.ay),
+      ));
+  final byLen = [for (final s in raw) withLen(s)]
+    ..sort((a, b) => b.length.compareTo(a.length));
+
+  // 端点相近（±10px）的重复游程只留最长。
+  final deduped = <_RawSeg>[];
+  for (final s in byLen) {
+    var dup = false;
+    for (final u in deduped) {
+      final d1 = _hypot(s.ax - u.ax, s.ay - u.ay) +
+          _hypot(s.bx - u.bx, s.by - u.by);
+      final d2 = _hypot(s.ax - u.bx, s.ay - u.by) +
+          _hypot(s.bx - u.ax, s.by - u.ay);
+      if (math.min(d1, d2) < 10) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) deduped.add(s);
+    if (deduped.length >= maxRawSegments) break;
+  }
+
+  // 共线段合并：同方向、同 rho、端点贴近对方直线 -> 同一物理边。
+  final reps = <_RawSeg>[];
+  final repsParams = <(double, double)>[];
+  for (final s in deduped) {
+    final dx = s.bx - s.ax, dy = s.by - s.ay;
+    var phi = math.atan2(dy, dx) * 180.0 / math.pi % 180.0;
+    if (phi < 0) phi += 180.0;
+    final normal = (phi + 90.0) % 180.0;
+    final tr = normal * math.pi / 180.0;
+    final cn = math.cos(tr), sn = math.sin(tr);
+    final rho = s.ax * cn + s.ay * sn;
+    var dup = false;
+    for (var r = 0; r < reps.length; r++) {
+      final rn = repsParams[r].$1, rr = repsParams[r].$2;
+      if (_angleDiff180(normal, rn) >= 4.0) continue;
+      if ((rho - rr).abs() >= 7.0) continue;
+      final rs = reps[r];
+      final t2 = rn * math.pi / 180.0;
+      final c2 = math.cos(t2), s2 = math.sin(t2);
+      final d1 = math.max(
+        (s.ax * c2 + s.ay * s2 - rr).abs(),
+        (s.bx * c2 + s.by * s2 - rr).abs(),
+      );
+      final d2 = math.max(
+        (rs.ax * cn + rs.ay * sn - rho).abs(),
+        (rs.bx * cn + rs.by * sn - rho).abs(),
+      );
+      if (math.max(d1, d2) < 6.0) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      reps.add(s);
+      repsParams.add((normal, rho));
+      if (reps.length >= maxSegments) break;
+    }
+  }
+
+  return [
+    for (var i = 0; i < reps.length; i++)
+      LineSegment(
+        normalDeg: repsParams[i].$1,
+        rho: repsParams[i].$2,
+        support: reps[i].length.round(),
+        ax: reps[i].ax.toDouble(),
+        ay: reps[i].ay.toDouble(),
+        bx: reps[i].bx.toDouble(),
+        by: reps[i].by.toDouble(),
+      ),
+  ];
+}
+
+class _RawSeg {
+  final int ax, ay, bx, by;
+  final double length;
+  const _RawSeg(this.ax, this.ay, this.bx, this.by, {this.length = 0});
+}
+
+double _hypot(num x, num y) => math.sqrt(x * x + y * y);
+
+double _angleDiff180(double a, double b) {
+  var d = (a - b).abs() % 180.0;
+  if (d > 90) d = 180 - d;
+  return d;
+}
+
 /// 支撑像素相对**最佳拟合直线**的内点比例（总最小二乘，|法向偏差| ≤ [maxDevPx]）。
 ///
 /// 用拟合直线而非峰值线，是为了对"桶量化导致的整体倾斜"免疫：
