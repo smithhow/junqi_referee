@@ -19,12 +19,17 @@ class RecognizedText {
   final double confidence;
   final List<List<Offset>>? elementCorners;
 
+  /// True only when [cornerPoints] is a locator-verified tight piece quad.
+  /// Downstream may direct-read colour / OCR from that quad only when set.
+  final bool tightTrusted;
+
   const RecognizedText({
     required this.text,
     required this.boundingBox,
     this.cornerPoints,
     this.confidence = 0.0,
     this.elementCorners,
+    this.tightTrusted = false,
   });
 }
 
@@ -474,6 +479,13 @@ class OcrService {
           w: outW,
           h: outH,
         ));
+        // Upside-down portrait (the piece can enter the frame rotated 180°).
+        rects.add((
+          data: _rectifyQuad(full, fullWidth, fullHeight,
+              quad[2], quad[3] - quad[2], quad[1] - quad[2], vW, vH),
+          w: vW,
+          h: vH,
+        ));
       } else {
         rects.add((
           data: _rectifyQuad(full, fullWidth, fullHeight,
@@ -492,6 +504,13 @@ class OcrService {
               quad[1], quad[0] - quad[1], quad[2] - quad[1], outW, outH),
           w: outW,
           h: outH,
+        ));
+        // Upside-down portrait (the piece can enter the frame rotated 180°).
+        rects.add((
+          data: _rectifyQuad(full, fullWidth, fullHeight,
+              quad[3], quad[0] - quad[3], quad[2] - quad[3], vW, vH),
+          w: vW,
+          h: vH,
         ));
       }
 

@@ -962,7 +962,11 @@ class OcrProcessor {
           final colorAnalysis = await _colorDetector.analyzeColor(
             imagePath, tightBox,
             cornerPoints: cornerPoints,
-            trustedTightQuad: locatorMode,
+            // Direct-read only when the locator marked this quad as a verified
+            // tight per-piece boundary. A legacy/union box must use the
+            // previous (hue-recovery) path instead of corrupting the colour.
+            trustedTightQuad:
+                locatorMode && ((block.tightTrusted as bool?) ?? false),
             siblingTextRegions: siblingRects.isNotEmpty ? siblingRects : null,
             adjacentPieceCenter: adjCenter,
             thisPieceCenter: myCenter,

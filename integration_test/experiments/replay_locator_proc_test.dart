@@ -52,6 +52,7 @@ void main() {
             boundingBox: _bbox(p.rect),
             cornerPoints: cs.map((c) => ui.Offset(c.$1, c.$2)).toList(),
             confidence: 1.0,
+            tightTrusted: p.tightTrusted,
           );
         }).toList();
 

@@ -699,7 +699,8 @@ class ColorDetector {
       var directQuadRead = false;
       if (trustedTightQuad && cornerPoints != null && cornerPoints.length >= 4) {
         final direct = _cutedgeRead(
-            buffer, width, height, cornerPoints.sublist(0, 4));
+            buffer, width, height, cornerPoints.sublist(0, 4),
+            requireUniformBand: true);
         if (direct != null) {
           textColor = direct.textColor;
           bgColor = direct.bgColor;
@@ -2037,6 +2038,16 @@ class ColorDetector {
     return best;
   }
 
+  /// Background-colour class of a ring pixel. Text/glare/table return null,
+  /// so the ring dominance test only counts painted piece face.
+  PieceColor? _bandBgClass(HSVColor c) {
+    if (c.v > 0.70 && c.s < 0.25) return PieceColor.white;
+    if (c.h >= 190 && c.h < 270 && c.b > c.g * 1.1) return PieceColor.blue;
+    if (c.h >= 80 && c.h < 190) return PieceColor.green;
+    if (c.h < 80 && c.r > c.g * 1.02) return PieceColor.yellow;
+    return null;
+  }
+
   /// 出画棋子的"认准"读取（diag-cutedge-full.md 第 2–3 步，宿主已验证 10/10）：
   /// - 底色：可见面内 4–14px 环带（距四边形边界的垂直距离）的中位，并剔除被
   ///   画面截断那一侧 16px（该处不是棋子轮廓而是画面边 / 背景桌面）；
@@ -2044,7 +2055,13 @@ class ColorDetector {
   ///   （v 高且 s 低）后，满足 色相异于底色 >40° ∪ 近中性亮 ∪ 暗于底色的并集；
   /// - 中位送既有分类器。像素不足或分类不可信时返回 null（沿用原路径）。
   ({List<HSVColor> text, List<HSVColor> bg, PieceColor textColor, PieceColor bgColor})?
-      _cutedgeRead(Uint8List buffer, int width, int height, List<Offset> quad) {
+      _cutedgeRead(
+    Uint8List buffer,
+    int width,
+    int height,
+    List<Offset> quad, {
+    bool requireUniformBand = false,
+  }) {
     double qx0 = quad[0].dx, qx1 = quad[0].dx;
     double qy0 = quad[0].dy, qy1 = quad[0].dy;
     for (final p in quad) {
@@ -2079,10 +2096,37 @@ class ColorDetector {
       }
     }
     if (band.length < 12) return null;
+
+    // The 4–14px inner ring of a *tight* quad is pure piece face. If it is
+    // mixed (the quad reaches into the neighbour, or glare/text dominates),
+    // its median is not the background colour and a direct read would be
+    // wrong. This gate applies only to locator-trusted tight quads; the
+    // border-touched "cutedge" path has its own verified sampling.
+    var dominant = PieceColor.unknown;
+    if (requireUniformBand) {
+      final counts = <PieceColor, int>{};
+      for (final c in band) {
+        final k = _bandBgClass(c);
+        if (k != null) counts[k] = (counts[k] ?? 0) + 1;
+      }
+      var dominantN = 0;
+      for (final e in counts.entries) {
+        if (e.value > dominantN) {
+          dominant = e.key;
+          dominantN = e.value;
+        }
+      }
+      if (dominant == PieceColor.unknown ||
+          dominantN / band.length < 0.50) {
+        return null;
+      }
+    }
+
     final bgMed = _medianRgbOf(band);
     final bgHsv = HSVColor.fromRgb(bgMed.$1, bgMed.$2, bgMed.$3);
     final bgColor = _classifyColors([bgHsv]).winner;
     if (bgColor == PieceColor.unknown) return null;
+    if (requireUniformBand && bgColor != dominant) return null;
 
     // Text: oriented central 60% of the quad (glyph pixels included).
     final uDir = _quadDirection(quad);
@@ -2120,6 +2164,15 @@ class ColorDetector {
         final darker = hsv.v < bgHsv.v - 0.15 && hsv.s > 0.2;
         if (hueHit || brightNeutral || darker) text.add(hsv);
       }
+    }
+    // Glare/text separation: if the glyph is chromatic (e.g. green on yellow),
+    // near-neutral bright pixels are specular glare, not ink. Keep them only
+    // when white is the actual ink (white-on-blue has no chromatic glyph set).
+    final chromaticGlyph = text.where((c) =>
+        c.s > 0.25 &&
+        ColorClassifier.hueDistance(c.h, bgHsv.h) > 40.0).toList();
+    if (chromaticGlyph.length >= 8) {
+      text.removeWhere((c) => c.s < 0.18 && c.v > 0.6);
     }
     if (text.length < 8) return null;
     final txMed = _medianRgbOf(text);

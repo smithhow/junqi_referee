@@ -695,6 +695,149 @@ PieceColor? _pieceBgColorOf(HSVColor c) {
   return null;
 }
 
+/// Dominant piece-background colour inside [r] and its share of all sampled
+/// quad pixels. A tight per-piece quad is dominated by one colour; a union of
+/// two pieces (or a box that includes the table) is mixed and scores low.
+///
+/// When the whole-quad fill is low (edge/occluded piece), the 4–14px-equivalent
+/// inner ring is also measured: a single piece is still one clean face there,
+/// while a union splits the ring between both pieces.
+({PieceColor color, double purity, double bandPurity})? tightQuadFill(
+  RectCandidate r,
+  Uint8List rgba,
+  int w,
+  int h,
+) {
+  final cs = r.corners();
+  var x0 = cs[0].$1, x1 = cs[0].$1, y0 = cs[0].$2, y1 = cs[0].$2;
+  for (final p in cs) {
+    if (p.$1 < x0) x0 = p.$1;
+    if (p.$1 > x1) x1 = p.$1;
+    if (p.$2 < y0) y0 = p.$2;
+    if (p.$2 > y1) y1 = p.$2;
+  }
+  final counts = <PieceColor, int>{};
+  var total = 0;
+  for (var y = y0.round(); y <= y1.round(); y += 2) {
+    for (var x = x0.round(); x <= x1.round(); x += 2) {
+      if (x < 0 || y < 0 || x >= w || y >= h) continue;
+      if (!_pointInQuadPts(x.toDouble(), y.toDouble(), cs)) continue;
+      total++;
+      final i = (y * w + x) * 4;
+      final c = _pieceBgColorOf(
+          HSVColor.fromRgb(rgba[i], rgba[i + 1], rgba[i + 2]));
+      if (c != null) counts[c] = (counts[c] ?? 0) + 1;
+    }
+  }
+  if (total < 80) return null;
+  var best = PieceColor.unknown;
+  var bestN = 0;
+  for (final e in counts.entries) {
+    if (e.value > bestN) {
+      best = e.key;
+      bestN = e.value;
+    }
+  }
+  if (best == PieceColor.unknown) return null;
+  final purity = bestN / total;
+
+  var bandPurity = 1.0;
+  var bandColor = best;
+  if (purity < 0.55) {
+    // Match the colour detector's 4–14px original-resolution inner ring
+    // (working resolution is ~1/3.5 of the original here).
+    final shortSide = math.min(r.sideA, r.sideB);
+    final lo = shortSide * 0.015;
+    final hi = shortSide * 0.05;
+    final bandCounts = <PieceColor, int>{};
+    var bandTotal = 0;
+    for (var y = y0.round(); y <= y1.round(); y += 2) {
+      for (var x = x0.round(); x <= x1.round(); x += 2) {
+        if (x < 0 || y < 0 || x >= w || y >= h) continue;
+        final d = _distToQuadPts(x.toDouble(), y.toDouble(), cs);
+        if (d < lo || d > hi) continue;
+        bandTotal++;
+        final i = (y * w + x) * 4;
+        final c = _pieceBgColorOf(
+            HSVColor.fromRgb(rgba[i], rgba[i + 1], rgba[i + 2]));
+        if (c != null) bandCounts[c] = (bandCounts[c] ?? 0) + 1;
+      }
+    }
+    if (bandTotal >= 8) {
+      var bandBest = 0;
+      for (final e in bandCounts.entries) {
+        if (e.value > bandBest) {
+          bandBest = e.value;
+          bandColor = e.key;
+        }
+      }
+      bandPurity = bandBest / bandTotal;
+    }
+  }
+  return (
+    color: bandPurity > purity ? bandColor : best,
+    purity: purity,
+    bandPurity: bandPurity,
+  );
+}
+
+double _distToQuadPts(double x, double y, List<(double, double)> cs) {
+  var best = double.infinity;
+  for (var i = 0; i < cs.length; i++) {
+    final a = cs[i];
+    final b = cs[(i + 1) % cs.length];
+    final dx = b.$1 - a.$1, dy = b.$2 - a.$2;
+    final l2 = dx * dx + dy * dy;
+    var t = l2 < 1e-9 ? 0.0 : ((x - a.$1) * dx + (y - a.$2) * dy) / l2;
+    t = t.clamp(0.0, 1.0);
+    final qx = a.$1 + t * dx, qy = a.$2 + t * dy;
+    final d = math.sqrt((x - qx) * (x - qx) + (y - qy) * (y - qy));
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+/// Purity/shape gate for the "trusted tight quad".
+///
+/// Only a quad that is a single, well-filled piece may be used for the direct
+/// colour read and the direct OCR crop. A legacy fallback box, a union of two
+/// pieces, a text-local crop or a mixed box fails here and uses the previous
+/// path instead.
+bool isTrustedTightQuad(
+  RectCandidate r,
+  Uint8List rgba,
+  int w,
+  int h, {
+  double minPurity = 0.55,
+  double minBandPurity = 0.50,
+  double minScore = 0.55,
+  double maxAspect = 1.85,
+  double minAreaRatio = 0.45,
+  double maxAreaRatio = 2.5,
+  double? pairMaxArea,
+}) {
+  if (r.score < minScore) return false;
+  final longSide = math.max(r.sideA, r.sideB);
+  final shortSide = math.min(r.sideA, r.sideB);
+  if (shortSide < 1 || longSide / shortSide > maxAspect) return false;
+  if (pairMaxArea != null) {
+    // [pairMaxArea] is the median selected-piece area (see locate): reject a
+    // text-local crop (too small) and a two-piece union (too large).
+    if (r.area < pairMaxArea * minAreaRatio ||
+        r.area > pairMaxArea * maxAreaRatio) {
+      return false;
+    }
+  }
+  final fill = tightQuadFill(r, rgba, w, h);
+  if (fill == null) return false;
+  // A high whole-quad fill is enough; a low fill (occluded/edge piece) is
+  // still trusted when its inner ring is a single piece face.
+  if (fill.purity < minPurity && fill.bandPurity < minBandPurity) {
+    return false;
+  }
+  return true;
+}
+
 bool _pointInQuadPts(double x, double y, List<(double, double)> cs) {
   var inside = false;
   for (var i = 0, j = cs.length - 1; i < cs.length; j = i++) {
@@ -737,47 +880,41 @@ List<RectCandidate> selectTightPieceCandidates(
   int w,
   int h, {
   double minPurity = 0.55,
+  double minBandPurity = 0.50,
   int maxPerColor = 3,
   int maxTotal = 12,
 }) {
-  final picks = <_TightPick>[];
+  final strict = <_TightPick>[];
+  final lowFill = <_TightPick>[];
   for (final r in rs) {
     if (r.score < 0.35) continue;
-    final cs = r.corners();
-    var x0 = cs[0].$1, x1 = cs[0].$1, y0 = cs[0].$2, y1 = cs[0].$2;
-    for (final p in cs) {
-      if (p.$1 < x0) x0 = p.$1;
-      if (p.$1 > x1) x1 = p.$1;
-      if (p.$2 < y0) y0 = p.$2;
-      if (p.$2 > y1) y1 = p.$2;
+    final fill = tightQuadFill(r, rgba, w, h);
+    if (fill == null) continue;
+    final quality = r.score * fill.purity * fill.purity * r.area;
+    if (fill.purity >= minPurity) {
+      strict.add(_TightPick(r, fill.color, fill.purity, quality));
+    } else if (fill.bandPurity >= minBandPurity) {
+      // Edge/occluded piece: the whole quad is mixed but the inner ring is one
+      // clean face (CAP7668 green). Only used when that colour has no strict
+      // candidate, so loose boxes cannot displace the normal tight quads.
+      lowFill.add(_TightPick(r, fill.color, fill.purity, quality));
     }
-    final counts = <PieceColor, int>{};
-    var total = 0;
-    for (var y = y0.round(); y <= y1.round(); y += 2) {
-      for (var x = x0.round(); x <= x1.round(); x += 2) {
-        if (x < 0 || y < 0 || x >= w || y >= h) continue;
-        if (!_pointInQuadPts(x.toDouble(), y.toDouble(), cs)) continue;
-        total++;
-        final i = (y * w + x) * 4;
-        final c = _pieceBgColorOf(
-            HSVColor.fromRgb(rgba[i], rgba[i + 1], rgba[i + 2]));
-        if (c != null) counts[c] = (counts[c] ?? 0) + 1;
-      }
-    }
-    if (total < 80) continue;
-    var best = PieceColor.unknown;
-    var bestN = 0;
-    for (final e in counts.entries) {
-      if (e.value > bestN) {
-        best = e.key;
-        bestN = e.value;
-      }
-    }
-    if (best == PieceColor.unknown) continue;
-    final purity = bestN / total;
-    if (purity < minPurity) continue;
-    final quality = r.score * purity * purity * r.area;
-    picks.add(_TightPick(r, best, purity, quality));
+  }
+  final strictColors = strict.map((p) => p.color).toSet();
+  final picks = <_TightPick>[
+    ...strict,
+    ...lowFill.where((p) => !strictColors.contains(p.color)),
+  ];
+  if (picks.isEmpty) return const [];
+
+  // Pieces come in one physical size per photo. Drop size outliers before
+  // choosing colours: a two-piece union is much larger than the median,
+  // while a text-local/partial crop is much smaller.
+  if (picks.length >= 6) {
+    final areas = picks.map((p) => p.rect.area).toList()..sort();
+    final median = areas[areas.length ~/ 2];
+    picks.removeWhere((p) =>
+        p.rect.area > median * 2.0 || p.rect.area < median * 0.45);
   }
   if (picks.isEmpty) return const [];
   picks.sort((a, b) => b.quality.compareTo(a.quality));
@@ -909,10 +1046,16 @@ class LocatedPiece {
   final RectCandidate rect;
   final String rawText;
   final Rank rank;
+
+  /// True only for a quad that passed [isTrustedTightQuad]. Downstream may
+  /// direct-read colour and crop OCR straight from [rect.corners()] only when
+  /// this is true.
+  final bool tightTrusted;
   const LocatedPiece({
     required this.rect,
     required this.rawText,
     required this.rank,
+    this.tightTrusted = false,
   });
 }
 
@@ -1062,11 +1205,27 @@ class PieceLocator {
     }
     final top = rects.take(12).toList();
 
+    // Trust is judged against the typical selected piece size (median), so a
+    // text-local crop and a two-piece union both fail the area gate.
+    final topAreas = top.map((r) => r.area).toList()..sort();
+    final pairMaxArea =
+        topAreas.isEmpty ? 0.0 : topAreas[topAreas.length ~/ 2].toDouble();
+
     // OCR 确认：**在原图坐标下**裁剪 + 识别
     final confirmed = <LocatedPiece>[];
     final confirmedIdx = <int>{};
     for (var i = 0; i < top.length; i++) {
-      final p = await _confirmRect(imagePath, top[i], back, origW, origH);
+      final trusted = tightOrdered &&
+          isTrustedTightQuad(top[i], rgba, w, h,
+              pairMaxArea: pairMaxArea);
+      final p = await _confirmRect(
+        imagePath,
+        top[i],
+        back,
+        origW,
+        origH,
+        trusted: trusted,
+      );
       if (p != null) {
         confirmed.add(p);
         confirmedIdx.add(i);
@@ -1124,10 +1283,16 @@ class PieceLocator {
     _log('PieceLocator: ${confirmed.length} confirmed pieces');
 
     if (tightOrdered) {
-      for (var i = 0; i < confirmed.length; i++) {
-        for (var j = i + 1; j < confirmed.length; j++) {
-          if (_rectIou(confirmed[i].rect, confirmed[j].rect) <= 0.35) {
-            return [confirmed[i], confirmed[j]];
+      // Prefer a pair of trusted tight quads; only then fall back to any
+      // non-overlapping pair (untrusted pieces still use the previous path).
+      for (final requireTrusted in const [true, false]) {
+        for (var i = 0; i < confirmed.length; i++) {
+          if (requireTrusted && !confirmed[i].tightTrusted) continue;
+          for (var j = i + 1; j < confirmed.length; j++) {
+            if (requireTrusted && !confirmed[j].tightTrusted) continue;
+            if (_rectIou(confirmed[i].rect, confirmed[j].rect) <= 0.35) {
+              return [confirmed[i], confirmed[j]];
+            }
           }
         }
       }
@@ -1157,8 +1322,9 @@ class PieceLocator {
     RectCandidate r,
     double back,
     int origW,
-    int origH,
-  ) async {
+    int origH, {
+    required bool trusted,
+  }) async {
     // OCR the oriented quad with everything outside it masked. A rotated
     // piece's axis-aligned bbox (and 12% pad) reaches into the adjacent piece,
     // so ML Kit merges two ranks ("排长排长") and confirmation fails.
@@ -1177,9 +1343,13 @@ class PieceLocator {
       }
     }
 
-    try {
-      collect(await _ocr.processQuadRegion(imagePath, grown));
-    } catch (_) {}
+    // Only a trusted tight quad is the physical piece boundary, so only it may
+    // be used directly as the rank crop. A bad/legacy box must not guide OCR.
+    if (trusted) {
+      try {
+        collect(await _ocr.processQuadRegion(imagePath, grown));
+      } catch (_) {}
+    }
     if (rawTexts.isEmpty) {
       final pad = 0.12 * math.max(r.sideA, r.sideB) * back;
       final legacy = Rect.fromLTRB(
@@ -1242,6 +1412,7 @@ class PieceLocator {
       rect: _rectScaled(r, back),
       rawText: bestRawFromTexts(rawTexts, rk),
       rank: rk,
+      tightTrusted: trusted,
     );
   }
 }
