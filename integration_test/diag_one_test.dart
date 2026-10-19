@@ -41,6 +41,8 @@ void main() {
     final ocr = OcrService();
     final color = ColorDetector()..saveDebugImages = false;
     final proc = OcrProcessor(colorDetector: color, ocrService: ocr, log: (_) {});
+    // 旧整图分块基线：显式关闭定位器（生产默认已开启）。
+    OcrProcessor.debugUsePieceLocator = false;
 
     for (final f in files) {
       final name = f.uri.pathSegments.last;

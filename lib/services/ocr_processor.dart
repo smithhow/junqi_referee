@@ -40,11 +40,11 @@ class PhotoProcessingResult {
 class OcrProcessor {
   /// 用结构化定位器（直线→矩形）替换"整图 OCR → 分割"的取块步骤。
   ///
-  /// 默认 false = 生产行为完全不变。**仅用于定位器 A/B 台架**
-  /// （integration_test/experiments/replay_locator_test.dart）。
+  /// 默认 true = 生产使用定位器（2026-10-19 Task 10 上线）。置 false 可回退到
+  /// 旧的整图 OCR 分块路径；回退分支必须与上线前字节级一致。
   /// 取值依据见 docs/superpowers/specs/2026-10-06-piece-recognition-diagnosis-and-direction.md §6.5。
   /// **不得在没有新实测的情况下改动。**
-  static bool debugUsePieceLocator = false;
+  static bool debugUsePieceLocator = true;
 
   /// 是否允许用"最近的物理颜色块"的底色覆盖 [ColorDetector] 自己的判定。
   ///

@@ -30,6 +30,8 @@ void main() {
     final ocr = OcrService();
     final color = ColorDetector()..saveDebugImages = false;
     final proc = OcrProcessor(colorDetector: color, ocrService: ocr, log: (_) {});
+    // 旧整图分块基线：显式关闭定位器（生产默认已开启）。
+    OcrProcessor.debugUsePieceLocator = false;
 
     final allPieces = <RecognizedPiece>[];
     for (int i = 0; i < names.length; i++) {

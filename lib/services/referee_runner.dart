@@ -16,6 +16,7 @@ import '../services/history_service.dart';
 import '../services/ocr_service.dart';
 import '../services/ocr_processor.dart';
 import '../services/piece_assembler.dart';
+import '../services/piece_locator.dart';
 import '../services/referee_service.dart';
 import '../services/tts_service.dart';
 
@@ -95,6 +96,35 @@ class RefereeRunner {
 
   /// 所有历史照片（跨轮次累积）
   List<String> allDebugPhotos = [];
+
+  /// 结构化棋子定位器（复用 OCR 服务；仅在定位器模式启用时使用）。
+  late final PieceLocator _pieceLocator =
+      PieceLocator(ocr: ocrService, log: _log);
+
+  /// 把定位结果转换为 [OcrProcessor.processPhoto] 期望的 OCR 块：
+  /// `boundingBox` = 定向四边形的轴对齐包围盒，
+  /// `cornerPoints` = 定向角点（顺序与 [RectCandidate.corners] 一致），
+  /// `text` = 定位器读到的原文。
+  RecognizedText _locatedPieceToBlock(LocatedPiece p) {
+    final corners = p.rect.corners();
+    var minX = corners.first.$1;
+    var maxX = corners.first.$1;
+    var minY = corners.first.$2;
+    var maxY = corners.first.$2;
+    for (final c in corners) {
+      if (c.$1 < minX) minX = c.$1;
+      if (c.$1 > maxX) maxX = c.$1;
+      if (c.$2 < minY) minY = c.$2;
+      if (c.$2 > maxY) maxY = c.$2;
+    }
+    return RecognizedText(
+      text: p.rawText,
+      boundingBox: Rect.fromLTRB(minX, minY, maxX, maxY),
+      cornerPoints: corners.map((c) => Offset(c.$1, c.$2)).toList(),
+      confidence: 1.0,
+      tightTrusted: p.tightTrusted,
+    );
+  }
 
   /// 调试标注图层
   List<DebugOverlay> debugOverlays = [];
@@ -224,15 +254,29 @@ class RefereeRunner {
         }
 
         List<dynamic> ocrResults = [];
-        try {
-          ocrResults = await ocrService.processImage(imagePath);
-          _log('OCR[$photoIdx]: found ${ocrResults.length} blocks');
-        } catch (e) {
-          debugPrint('OCR error: $e');
+        if (OcrProcessor.debugUsePieceLocator) {
+          // 生产定位器路径：直线/颜色边 → 紧四边形 → 直接取色 + 定向 OCR。
+          // 定位器已给出每颗棋子的定向四边形与原文，无需整图 OCR 分块。
+          try {
+            final located = await _pieceLocator.locate(imagePath);
+            ocrResults = located.map(_locatedPieceToBlock).toList();
+            _log('Locator[$photoIdx]: found ${ocrResults.length} pieces');
+          } catch (e) {
+            debugPrint('Locator error: $e');
+          }
+        } else {
+          try {
+            ocrResults = await ocrService.processImage(imagePath);
+            _log('OCR[$photoIdx]: found ${ocrResults.length} blocks');
+          } catch (e) {
+            debugPrint('OCR error: $e');
+          }
         }
 
         if (ocrResults.isNotEmpty) {
-          final merged = ocrProcessor.mergeSpatial(ocrResults);
+          final merged = OcrProcessor.debugUsePieceLocator
+              ? ocrResults
+              : ocrProcessor.mergeSpatial(ocrResults);
           final photoResult = await ocrProcessor.processPhoto(
             imagePath: imagePath,
             photoIdx: photoIdx,

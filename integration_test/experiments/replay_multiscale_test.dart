@@ -59,6 +59,8 @@ void main() {
     final ocr = OcrService();
     final color = ColorDetector()..saveDebugImages = false;
     final proc = OcrProcessor(colorDetector: color, ocrService: ocr, log: (_) {});
+    // 旧整图分块基线：显式关闭定位器（生产默认已开启）。
+    OcrProcessor.debugUsePieceLocator = false;
 
     // 目标长边；1.0 表示原图
     const scaleTargets = <int>[0, 640, 1600];
