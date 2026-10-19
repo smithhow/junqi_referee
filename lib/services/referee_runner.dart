@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
 import '../models/app_state.dart';
 import '../models/battle_result.dart';
 import '../models/debug_overlay.dart';
@@ -58,15 +59,16 @@ class RefereeRunner {
     required void Function(void Function() fn) setState,
     required void Function(String msg) log,
     required bool Function() isMounted,
-    required Future<String> Function(BattleResult, {String? announcementBase}) checkGameOver,
+    required Future<String> Function(BattleResult, {String? announcementBase})
+    checkGameOver,
     required void Function() continuePlaying,
     required void Function(List<String>, List<DebugOverlay>) showDebugDialog,
-  })  : _setState = setState,
-        _log = log,
-        _isMounted = isMounted,
-        _checkGameOver = checkGameOver,
-        _continuePlaying = continuePlaying,
-        _showDebugDialog = showDebugDialog;
+  }) : _setState = setState,
+       _log = log,
+       _isMounted = isMounted,
+       _checkGameOver = checkGameOver,
+       _continuePlaying = continuePlaying,
+       _showDebugDialog = showDebugDialog;
 
   final CameraService camera;
   final CenterDetector centerDetector;
@@ -83,7 +85,8 @@ class RefereeRunner {
   final void Function(void Function() fn) _setState;
   final void Function(String msg) _log;
   final bool Function() _isMounted;
-  final Future<String> Function(BattleResult, {String? announcementBase}) _checkGameOver;
+  final Future<String> Function(BattleResult, {String? announcementBase})
+  _checkGameOver;
   final void Function() _continuePlaying;
   final void Function(List<String>, List<DebugOverlay>) _showDebugDialog;
 
@@ -96,9 +99,86 @@ class RefereeRunner {
   /// 所有历史照片（跨轮次累积）
   List<String> allDebugPhotos = [];
 
+  /// 实机联调时保存每轮裁判的原始帧与定位器输出，便于离线诊断。
+  /// 只做文件复制/写入，不参与任何识别或裁决逻辑。
+  static bool debugSaveFrames = true;
+
+  /// 本轮裁判的调试文件名前缀（每次 [call] 重新生成）。
+  String _debugRunId = '';
+
+  static String _timestampId(DateTime t) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${t.year}${two(t.month)}${two(t.day)}_'
+        '${two(t.hour)}${two(t.minute)}${two(t.second)}_'
+        '${t.millisecond.toString().padLeft(3, '0')}';
+  }
+
+  /// 把一帧原始照片和 [located] 的定位结果（军衔 + 四角）落盘。
+  ///
+  /// 失败只打日志，绝不影响裁判流程。
+  Future<void> _saveDebugFrame({
+    required String imagePath,
+    required String tag,
+    required List<LocatedPiece> located,
+  }) async {
+    if (!debugSaveFrames) return;
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final dir = Directory(
+        '${docs.path}${Platform.pathSeparator}debug_shortedge',
+      );
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final runId = _debugRunId.isEmpty
+          ? _timestampId(DateTime.now())
+          : _debugRunId;
+      final ext = imagePath.toLowerCase().endsWith('.png') ? '.png' : '.jpg';
+      final base = '${runId}_$tag';
+      final savedImage = File('${dir.path}${Platform.pathSeparator}$base$ext');
+      final src = File(imagePath);
+      if (await src.exists()) {
+        await src.copy(savedImage.path);
+      }
+      final sb = StringBuffer()
+        ..writeln('run: $runId')
+        ..writeln('tag: $tag')
+        ..writeln('source: $imagePath')
+        ..writeln('saved: ${savedImage.path}')
+        ..writeln('pieces: ${located.length}');
+      for (var i = 0; i < located.length; i++) {
+        final p = located[i];
+        final corners = p.rect.corners();
+        sb.writeln(
+          'piece[$i]: rank=${p.rank.label} raw=${p.rawText} '
+          'tightTrusted=${p.tightTrusted} '
+          'score=${p.rect.score.toStringAsFixed(3)} '
+          'center=(${p.rect.cx.toStringAsFixed(1)},'
+          '${p.rect.cy.toStringAsFixed(1)}) '
+          'sides=${p.rect.sideA.toStringAsFixed(1)}x'
+          '${p.rect.sideB.toStringAsFixed(1)} '
+          'angle=${p.rect.angleDeg.toStringAsFixed(1)}',
+        );
+        for (var j = 0; j < corners.length; j++) {
+          sb.writeln(
+            '  corner[$j]: (${corners[j].$1.toStringAsFixed(1)},'
+            '${corners[j].$2.toStringAsFixed(1)})',
+          );
+        }
+      }
+      await File(
+        '${dir.path}${Platform.pathSeparator}$base.txt',
+      ).writeAsString(sb.toString());
+    } catch (e, st) {
+      debugPrint('debugSaveFrame failed for $tag: $e\n$st');
+    }
+  }
+
   /// 结构化棋子定位器（复用 OCR 服务；仅在定位器模式启用时使用）。
-  late final PieceLocator _pieceLocator =
-      PieceLocator(ocr: ocrService, log: _log);
+  late final PieceLocator _pieceLocator = PieceLocator(
+    ocr: ocrService,
+    log: _log,
+  );
 
   /// 把定位结果转换为 [OcrProcessor.processPhoto] 期望的 OCR 块：
   /// `boundingBox` = 定向四边形的轴对齐包围盒，
@@ -160,6 +240,7 @@ class RefereeRunner {
 
     debugPhotos.clear();
     debugOverlays.clear();
+    if (debugSaveFrames) _debugRunId = _timestampId(DateTime.now());
 
     try {
       // Step 0: 验证检测
@@ -167,8 +248,10 @@ class RefereeRunner {
       final verifyPath = await camera.captureFrame();
       if (verifyPath != null && centerDetector.hasReference) {
         final verifyResult = await centerDetector.detectFromPath(verifyPath);
-        _log('VerifyDetection: changedRatio=${verifyResult?.changedRatio ?? "null"} '
-            'objectDetected=${verifyResult?.objectDetected}');
+        _log(
+          'VerifyDetection: changedRatio=${verifyResult?.changedRatio ?? "null"} '
+          'objectDetected=${verifyResult?.objectDetected}',
+        );
         if (verifyResult != null && !verifyResult.objectDetected) {
           _log('验证帧与净空照相似，重回检测状态');
           await _restartDetectionWithPrompt();
@@ -182,12 +265,18 @@ class RefereeRunner {
           List<LocatedPiece> verifyLocated = const [];
           try {
             verifyLocated = await _pieceLocator.locate(verifyPath);
-            final trusted =
-                verifyLocated.where((p) => p.tightTrusted).length;
-            _log('VerifyLocator: trusted=$trusted located=${verifyLocated.length}');
+            final trusted = verifyLocated.where((p) => p.tightTrusted).length;
+            _log(
+              'VerifyLocator: trusted=$trusted located=${verifyLocated.length}',
+            );
           } catch (e) {
             _log('VerifyLocator error: $e');
           }
+          await _saveDebugFrame(
+            imagePath: verifyPath,
+            tag: 'verify',
+            located: verifyLocated,
+          );
           if (!PieceLocator.hasTwoTrustedPieces(verifyLocated)) {
             _log('可信紧四边形不足 2 个（${verifyLocated.length}），重回检测状态');
             await _restartDetectionWithPrompt();
@@ -206,7 +295,10 @@ class RefereeRunner {
         debugPrint('turnOn exception: $e\n$st');
         _setState(() => errorMessage = '闪光灯失败: $e');
         _setState(() => state = AppState.ready);
-        return RefereeRunResult(action: RunnerAction.abort, errorMessage: '闪光灯失败: $e');
+        return RefereeRunResult(
+          action: RunnerAction.abort,
+          errorMessage: '闪光灯失败: $e',
+        );
       }
 
       await Future.delayed(const Duration(milliseconds: 50));
@@ -263,13 +355,19 @@ class RefereeRunner {
         if (OcrProcessor.debugUsePieceLocator) {
           // 生产定位器路径：直线/颜色边 → 紧四边形 → 直接取色 + 定向 OCR。
           // 定位器已给出每颗棋子的定向四边形与原文，无需整图 OCR 分块。
+          List<LocatedPiece> located = const [];
           try {
-            final located = await _pieceLocator.locate(imagePath);
+            located = await _pieceLocator.locate(imagePath);
             ocrResults = located.map(_locatedPieceToBlock).toList();
             _log('Locator[$photoIdx]: found ${ocrResults.length} pieces');
           } catch (e) {
             debugPrint('Locator error: $e');
           }
+          await _saveDebugFrame(
+            imagePath: imagePath,
+            tag: 'photo$photoIdx',
+            located: located,
+          );
         } else {
           try {
             ocrResults = await ocrService.processImage(imagePath);
@@ -301,17 +399,23 @@ class RefereeRunner {
       }
 
       if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
-      _log('Total pieces found: ${allPieces.length} from $photosWithResults photos');
+      _log(
+        'Total pieces found: ${allPieces.length} from $photosWithResults photos',
+      );
 
       for (final p in allPieces) {
-        _log('  - ${p.colorAnalysis.bgColor.label}底+${p.colorAnalysis.textColor}字 ${p.rank.label} (${p.text}) ${p.colorAnalysis.debugString}');
+        _log(
+          '  - ${p.colorAnalysis.bgColor.label}底+${p.colorAnalysis.textColor}字 ${p.rank.label} (${p.text}) ${p.colorAnalysis.debugString}',
+        );
       }
 
       if (allPieces.isEmpty) {
         consecutiveFailures++;
         _log('No pieces found (consecutive=$consecutiveFailures)');
 
-        if (debugPhotos.isNotEmpty && _isMounted() && !flipDetector.isFaceDown) {
+        if (debugPhotos.isNotEmpty &&
+            _isMounted() &&
+            !flipDetector.isFaceDown) {
           _showDebugDialog(debugPhotos, debugOverlays);
         }
 
@@ -363,7 +467,8 @@ class RefereeRunner {
         _setState(() => processingStep = '8. 保存记录');
         // 对外记录/播报一律用阵营级口径（不泄露军衔）。
         // colorSource 仅用于复盘界面标记阵营色来源，不影响记录文本。
-        final colorSource = result.attacker.bgColor == result.defender.bgColor &&
+        final colorSource =
+            result.attacker.bgColor == result.defender.bgColor &&
                 result.attacker.textColor != result.defender.textColor
             ? 'text'
             : 'bg';
@@ -416,8 +521,10 @@ class RefereeRunner {
         );
       } else {
         consecutiveFailures++;
-        _log('拼凑失败: assembly returned null from ${allPieces.length} total '
-            '(consecutive=$consecutiveFailures)');
+        _log(
+          '拼凑失败: assembly returned null from ${allPieces.length} total '
+          '(consecutive=$consecutiveFailures)',
+        );
 
         if (consecutiveFailures >= 3) {
           try {
@@ -439,7 +546,9 @@ class RefereeRunner {
     } catch (e, stack) {
       debugPrint('_callReferee error: $e\n$stack');
       if (!_isMounted()) return RefereeRunResult(action: RunnerAction.abort);
-      final failedStep = processingStep.isNotEmpty ? '失败于: $processingStep' : '';
+      final failedStep = processingStep.isNotEmpty
+          ? '失败于: $processingStep'
+          : '';
       _setState(() {
         errorMessage = '处理出错\n$failedStep\n$e';
         state = AppState.ready;
@@ -447,7 +556,9 @@ class RefereeRunner {
       });
       return RefereeRunResult(action: RunnerAction.abort, errorMessage: '$e');
     } finally {
-      try { await camera.turnOff(); } catch (_) {}
+      try {
+        await camera.turnOff();
+      } catch (_) {}
     }
   }
 
