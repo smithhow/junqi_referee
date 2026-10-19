@@ -932,7 +932,7 @@ bool isTrustedTightQuad(
   double minPurity = 0.55,
   double minBandPurity = 0.60,
   double minScore = 0.55,
-  double maxAspect = 1.85,
+  double maxAspect = 3.2,
   double minAreaRatio = 0.45,
   double maxAreaRatio = 2.5,
   double? pairMaxArea,
@@ -957,6 +957,207 @@ bool isTrustedTightQuad(
     return false;
   }
   return true;
+}
+
+/// Split a wide union quad (two pieces short-edge stacked) into two per-piece
+/// quads along the seam perpendicular to its long axis.
+///
+/// The seam is found from the colour transition inside the union: thin strips
+/// perpendicular to the long axis vote for the dominant piece-face colour, and
+/// the boundary between two different dominant colours is the split. This
+/// handles unequal piece sizes (the split is not assumed at the midpoint).
+///
+/// Fallbacks when both sides share the same colour:
+/// 1. strongest internal colour edge parallel to the short sides;
+/// 2. the midpoint.
+///
+/// Returns `[r]` unchanged when the aspect is not that of a two-piece union,
+/// otherwise exactly two sub-quads.
+List<RectCandidate> splitUnionQuadBySeam(
+  RectCandidate r,
+  Uint8List rgba,
+  int w,
+  int h, {
+  double minAspect = 2.0,
+}) {
+  final longSide = math.max(r.sideA, r.sideB);
+  final shortSide = math.min(r.sideA, r.sideB);
+  if (shortSide < 1 || longSide / shortSide <= minAspect) return [r];
+
+  final t = r.angleDeg * math.pi / 180.0;
+  final ux = math.cos(t), uy = math.sin(t); // sideA direction
+  final vx = -uy, vy = ux; // sideB direction
+  final longIsA = r.sideA >= r.sideB;
+  final lx = longIsA ? ux : vx;
+  final ly = longIsA ? uy : vy;
+  final sx = longIsA ? vx : ux;
+  final sy = longIsA ? vy : uy;
+  final int lenL = longSide.round();
+
+  final n = math.max(12, math.min(48, lenL ~/ 3));
+  final colors = List<PieceColor?>.filled(n, null);
+  final frac = List<double>.filled(n, 0.0);
+  final meanR = List<double>.filled(n, 0.0);
+  final meanG = List<double>.filled(n, 0.0);
+  final meanB = List<double>.filled(n, 0.0);
+  final pos = List<double>.filled(n, 0.0);
+  final stripHalfLen = math.max(1.0, longSide / n * 0.20);
+
+  for (var i = 0; i < n; i++) {
+    final f = n == 1 ? 0.5 : i / (n - 1);
+    final d = (f - 0.5) * 0.84 * longSide;
+    pos[i] = d;
+    final counts = <PieceColor, int>{};
+    var sr = 0.0, sg = 0.0, sb = 0.0, np = 0;
+    final across = math.max(3, (shortSide * 0.30).round());
+    for (var a = -across; a <= across; a++) {
+      final offS = a / across * (shortSide * 0.40);
+      for (var e = -1; e <= 1; e++) {
+        final offL = d + e * stripHalfLen;
+        final x = (r.cx + lx * offL + sx * offS).round();
+        final y = (r.cy + ly * offL + sy * offS).round();
+        if (x < 0 || y < 0 || x >= w || y >= h) continue;
+        final o = (y * w + x) * 4;
+        final rr = rgba[o], gg = rgba[o + 1], bb = rgba[o + 2];
+        sr += rr;
+        sg += gg;
+        sb += bb;
+        np++;
+        final c = _pieceBgColorOf(HSVColor.fromRgb(rr, gg, bb));
+        if (c != null) counts[c] = (counts[c] ?? 0) + 1;
+      }
+    }
+    if (np > 0) {
+      meanR[i] = sr / np;
+      meanG[i] = sg / np;
+      meanB[i] = sb / np;
+    }
+    if (counts.isEmpty) continue;
+    var best = PieceColor.unknown;
+    var bestN = 0;
+    var classified = 0;
+    for (final e in counts.entries) {
+      classified += e.value;
+      if (e.value > bestN) {
+        bestN = e.value;
+        best = e.key;
+      }
+    }
+    if (classified > 0 && best != PieceColor.unknown) {
+      colors[i] = best;
+      frac[i] = bestN / classified;
+    }
+  }
+
+  double? splitT;
+  // Colour transition: score each internal boundary by the purity of the two
+  // sides, requiring both sides to be single-coloured and different.
+  var bestScore = 0.0;
+  for (var k = 2; k < n - 1; k++) {
+    final leftCounts = <PieceColor, int>{};
+    var leftTotal = 0;
+    var leftClassified = 0;
+    for (var i = 0; i < k; i++) {
+      leftTotal++;
+      final c = colors[i];
+      if (c == null) continue;
+      leftClassified++;
+      leftCounts[c] = (leftCounts[c] ?? 0) + 1;
+    }
+    final rightCounts = <PieceColor, int>{};
+    var rightTotal = 0;
+    var rightClassified = 0;
+    for (var i = k; i < n; i++) {
+      rightTotal++;
+      final c = colors[i];
+      if (c == null) continue;
+      rightClassified++;
+      rightCounts[c] = (rightCounts[c] ?? 0) + 1;
+    }
+    if (leftTotal < 2 || rightTotal < 2) continue;
+    var leftN = 0, rightN = 0;
+    var leftDom = PieceColor.unknown, rightDom = PieceColor.unknown;
+    for (final e in leftCounts.entries) {
+      if (e.value > leftN) {
+        leftN = e.value;
+        leftDom = e.key;
+      }
+    }
+    for (final e in rightCounts.entries) {
+      if (e.value > rightN) {
+        rightN = e.value;
+        rightDom = e.key;
+      }
+    }
+    if (leftDom == PieceColor.unknown ||
+        rightDom == PieceColor.unknown ||
+        leftDom == rightDom) {
+      continue;
+    }
+    if (leftClassified * 2 < leftTotal ||
+        rightClassified * 2 < rightTotal) {
+      continue;
+    }
+    final lf = leftN / leftTotal, rf = rightN / rightTotal;
+    final spanL = pos[k - 1] - pos[0];
+    final spanR = pos[n - 1] - pos[k];
+    if (spanL < longSide * 0.12 || spanR < longSide * 0.12) continue;
+    final score = lf * rf;
+    if (score > bestScore) {
+      bestScore = score;
+      splitT = (pos[k - 1] + pos[k]) / 2;
+    }
+  }
+
+  // Fallback: strongest internal colour edge (same-bg pieces).
+  if (splitT == null) {
+    var bestDiff = 0.0;
+    var bestI = -1;
+    for (var i = 1; i < n - 1; i++) {
+      final d = ((meanR[i] - meanR[i - 1]).abs() +
+              (meanG[i] - meanG[i - 1]).abs() +
+              (meanB[i] - meanB[i - 1]).abs()) /
+          3.0;
+      final at = (pos[i - 1] + pos[i]) / 2;
+      if (at.abs() > longSide * 0.40) continue;
+      if (d > bestDiff) {
+        bestDiff = d;
+        bestI = i;
+      }
+    }
+    if (bestI >= 0 && bestDiff >= 10.0) {
+      splitT = (pos[bestI - 1] + pos[bestI]) / 2;
+    }
+  }
+
+  // Final fallback: the midpoint.
+  final margin = longSide * 0.12;
+  final split = (splitT ?? 0.0)
+      .clamp(-(longSide / 2 - margin), longSide / 2 - margin)
+      .toDouble();
+
+  final len1 = longSide / 2 + split;
+  final len2 = longSide / 2 - split;
+  if (len1 < 8 || len2 < 8) return [r];
+
+  RectCandidate part(double len, double off) => RectCandidate(
+    cx: r.cx + lx * off,
+    cy: r.cy + ly * off,
+    sideA: longIsA ? len : r.sideA,
+    sideB: longIsA ? r.sideB : len,
+    angleDeg: r.angleDeg,
+    score: r.score,
+    edgeSupport: r.edgeSupport,
+    minX: r.minX,
+    minY: r.minY,
+    maxX: r.maxX,
+    maxY: r.maxY,
+  );
+
+  return [
+    part(len1, (split - longSide / 2) / 2),
+    part(len2, (split + longSide / 2) / 2),
+  ];
 }
 
 bool _pointInQuadPts(double x, double y, List<(double, double)> cs) {
@@ -1458,8 +1659,13 @@ class PieceLocator {
 
     // 标准 rho–theta Hough 有限线段：不依赖每像素梯度方向，能找回
     // 两子相贴接缝（颜色边）这类被 [detectLines] 角度分桶拆散的线段。
-    final lines = detectHoughSegments(grad, w, h);
-    _log('PieceLocator: ${lines.length} hough segments @${w}x$h');
+    // Hough 不依赖像素梯度方向，能找到接缝这类颜色边；detectLines 按方向
+    // 分桶，能补上 Hough 漏掉的整族边（实测短边相接并集缺 ~45° 法线族）。
+    final hough = detectHoughSegments(grad, w, h);
+    final oriented = detectLines(grad, w, h);
+    final lines = mergeLineSegments(hough, oriented);
+    _log('PieceLocator: ${hough.length}+${oriented.length}->${lines.length} '
+        'merged segments @${w}x$h');
 
     // 限制线数，控制组矩形的 O(n⁴) 代价（不是排除法，只是限计算量）
     final picked = selectLinesForRects(lines, maxLines: 80);
@@ -1473,7 +1679,12 @@ class PieceLocator {
     var tightOrdered = false;
     if (kEnableTightQuadAssembly) {
       final scored =
-          candidateRects(picked, minSidePx: minSide, maxSidePx: maxSide)
+          candidateRects(
+                picked,
+                minSidePx: minSide,
+                maxSidePx: maxSide,
+                maxAspectRatio: 3.2,
+              )
               .map((r) => scoreRect(r, grad, w, h))
               .where((r) => r.score >= 0.35)
               .toList();
@@ -1483,7 +1694,25 @@ class PieceLocator {
         _log('PieceLocator: no trusted tight quad (${scored.length} candidates)');
         return const [];
       }
-      rects = selected;
+      // 短边相接时先得到的是两颗棋子的并集（长宽比 ~2.8）。按内部颜色
+      // 过渡/内部边切成两颗，再走既有的逐子取色 + OCR。
+      final expanded = <RectCandidate>[];
+      for (final r in selected) {
+        final aspect = math.max(r.sideA, r.sideB) /
+            math.max(1e-6, math.min(r.sideA, r.sideB));
+        if (aspect > 2.0) {
+          final parts = splitUnionQuadBySeam(r, rgba, w, h);
+          if (parts.length == 2) {
+            for (final p in parts) {
+              final ps = scoreRect(p, grad, w, h);
+              expanded.add(ps.copyWith(score: math.max(ps.score, r.score)));
+            }
+            continue;
+          }
+        }
+        expanded.add(r);
+      }
+      rects = expanded;
       tightOrdered = true;
       _log('PieceLocator: tight ${scored.length}->${rects.length}');
     } else {

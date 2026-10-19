@@ -277,10 +277,11 @@ class RefereeRunner {
             tag: 'verify',
             located: verifyLocated,
           );
+          // 注意：此帧是**开闪光之前**的验证帧，光照不足、定位器常框不出 2 颗，
+          // 因此这里**只记录、不阻塞**（避免在验证帧上死循环）。真正的
+          // "框出 2 个可信四边形"判定放到开闪光后的识别阶段做（并有次数上限）。
           if (!PieceLocator.hasTwoTrustedPieces(verifyLocated)) {
-            _log('可信紧四边形不足 2 个（${verifyLocated.length}），重回检测状态');
-            await _restartDetectionWithPrompt();
-            return RefereeRunResult(action: RunnerAction.restartDetection);
+            _log('VerifyLocator: 可信紧四边形不足 2（${verifyLocated.length}），先继续开闪光识别');
           }
         }
       }

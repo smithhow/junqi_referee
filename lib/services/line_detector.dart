@@ -140,6 +140,39 @@ class LineSegment {
       '直=${straightness.toStringAsFixed(2)})';
 }
 
+/// 合并两个直线检测器的结果，去掉近似重复的线段。
+///
+/// [detectLines] 按像素梯度方向分桶，能找到某个方向的边族，但可能漏掉
+/// 另一族；[detectHoughSegments] 不依赖像素方向，能补上被拆散的族。两者
+/// 有重叠，故按"法线角差 ≤ [angleTolDeg] 且 |rho 差| ≤ [rhoTolPx]"视为
+/// 同一条物理边，只保留较长的线段。
+List<LineSegment> mergeLineSegments(
+  List<LineSegment> a,
+  List<LineSegment> b, {
+  double angleTolDeg = 3.0,
+  double rhoTolPx = 4.0,
+}) {
+  final all = <LineSegment>[...a, ...b];
+  all.sort((x, y) => _segLength(y).compareTo(_segLength(x)));
+  final kept = <LineSegment>[];
+  for (final s in all) {
+    final dup = kept.any(
+      (k) =>
+          _angleDiff180(k.normalDeg, s.normalDeg) <= angleTolDeg &&
+          (k.rho - s.rho).abs() <= rhoTolPx,
+    );
+    if (!dup) kept.add(s);
+  }
+  return kept;
+}
+
+double _segLength(LineSegment l) {
+  if (l.ax != null && l.ay != null && l.bx != null && l.by != null) {
+    return _hypot(l.bx! - l.ax!, l.by! - l.ay!);
+  }
+  return l.support.toDouble();
+}
+
 /// 从梯度场提取直线段。
 ///
 /// 算法：
