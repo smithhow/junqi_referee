@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import '../models/app_state.dart';
 import '../models/battle_result.dart';
 import '../models/debug_overlay.dart';
-import '../models/piece.dart';
 import '../models/recognized_piece.dart';
 import '../services/camera_service.dart';
 import '../services/center_detector.dart';
@@ -172,21 +171,28 @@ class RefereeRunner {
             'objectDetected=${verifyResult?.objectDetected}');
         if (verifyResult != null && !verifyResult.objectDetected) {
           _log('验证帧与净空照相似，重回检测状态');
-          await tts.speak('请调整到镜头正上方10cm左右哟');
-          if (!warEnded && _isMounted()) {
-            _setState(() {
-              errorMessage = '检测失误';
-              state = AppState.ready;
-              processingStep = '';
-            });
-            Future.delayed(const Duration(seconds: 1), () {
-              if (_isMounted() && state == AppState.ready && !warEnded) {
-                detectionController.start();
-                if (_isMounted()) _setState(() => errorMessage = null);
-              }
-            });
-          }
+          await _restartDetectionWithPrompt();
           return RefereeRunResult(action: RunnerAction.restartDetection);
+        }
+
+        // 更强门禁：必须由定位器框出 2 个可信紧四边形，才允许开闪光灯
+        // 进入正式识别。中心区变化 >20% 太宽松（墙角/阴影/手都会触发），
+        // 这里以"能定位到两颗可信棋子"为准，避免误触发与空跑。
+        if (OcrProcessor.debugUsePieceLocator) {
+          List<LocatedPiece> verifyLocated = const [];
+          try {
+            verifyLocated = await _pieceLocator.locate(verifyPath);
+            final trusted =
+                verifyLocated.where((p) => p.tightTrusted).length;
+            _log('VerifyLocator: trusted=$trusted located=${verifyLocated.length}');
+          } catch (e) {
+            _log('VerifyLocator error: $e');
+          }
+          if (!PieceLocator.hasTwoTrustedPieces(verifyLocated)) {
+            _log('可信紧四边形不足 2 个（${verifyLocated.length}），重回检测状态');
+            await _restartDetectionWithPrompt();
+            return RefereeRunResult(action: RunnerAction.restartDetection);
+          }
         }
       }
 
@@ -355,40 +361,20 @@ class RefereeRunner {
         final result = refereeService.judge(assembly.piece1, assembly.piece2);
 
         _setState(() => processingStep = '8. 保存记录');
-        // 生成复盘记录文本（包含阵营和裁决结果）。
-        // 文字色区分阵营时（底色相同/未知、文字色不同），记录与播报统一
-        // 使用"X字Y"口径，保证复盘与语音完全一致（2026-09-07 用户反馈）。
-        final textFallback = result.attacker.bgColor == result.defender.bgColor &&
-            result.attacker.textColor != result.defender.textColor;
-        String pieceLabel(Piece p) => textFallback
-            ? '${p.textColor.label}字${p.rank.label}'
-            : '${p.color.label}${p.rank.label}';
-        String recordText;
-        if (result.isTie) {
-          recordText = '${pieceLabel(result.attacker)}平${pieceLabel(result.defender)}';
-        } else if (result.winner != null && result.loser != null) {
-          recordText = '${pieceLabel(result.winner!)}胜${pieceLabel(result.loser!)}';
-        } else {
-          recordText = '${pieceLabel(result.attacker)}对${pieceLabel(result.defender)}';
-        }
-        await history.addRecord(result,
-            announcementOverride: recordText,
-            colorSource: textFallback ? 'text' : 'bg');
+        // 对外记录/播报一律用阵营级口径（不泄露军衔）。
+        // colorSource 仅用于复盘界面标记阵营色来源，不影响记录文本。
+        final colorSource = result.attacker.bgColor == result.defender.bgColor &&
+                result.attacker.textColor != result.defender.textColor
+            ? 'text'
+            : 'bg';
+        await history.addRecord(result, colorSource: colorSource);
         if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
 
         _setState(() => processingStep = '9. 语音播报');
-        
-        // 组装裁决播报：识别颜色 + 裁决结果
-        String announceWithResult;
-        if (result.isTie) {
-          announceWithResult = '${assembly.announceText}，平';
-        } else if (result.winner != null) {
-          announceWithResult = '${assembly.announceText}，${result.winner!.rank.label}胜';
-        } else {
-          announceWithResult = assembly.announceText;
-        }
-        
-        final resultAnnouncement = await _checkGameOver(result, announcementBase: announceWithResult);
+
+        // 播报只用阵营级结果文本（如"红色方胜"/"平"/"蓝色方全军覆没"），
+        // 不再播报军衔或识别到的具体棋子。
+        final resultAnnouncement = await _checkGameOver(result);
         if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
 
         try {
@@ -462,6 +448,24 @@ class RefereeRunner {
       return RefereeRunResult(action: RunnerAction.abort, errorMessage: '$e');
     } finally {
       try { await camera.turnOff(); } catch (_) {}
+    }
+  }
+
+  /// 验证失败（净空/可信棋子不足）时统一处理：语音提示 + 回到检测状态。
+  Future<void> _restartDetectionWithPrompt() async {
+    await tts.speak('请调整到镜头正上方10cm左右哟');
+    if (!warEnded && _isMounted()) {
+      _setState(() {
+        errorMessage = '检测失误';
+        state = AppState.ready;
+        processingStep = '';
+      });
+      Future.delayed(const Duration(seconds: 1), () {
+        if (_isMounted() && state == AppState.ready && !warEnded) {
+          detectionController.start();
+          if (_isMounted()) _setState(() => errorMessage = null);
+        }
+      });
     }
   }
 }

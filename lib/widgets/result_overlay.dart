@@ -60,17 +60,18 @@ class _ResultOverlayState extends State<ResultOverlay>
     String resultText;
 
     if (isFlag) {
-      winnerColor = _getPieceColor(winner?.color.label ?? '');
+      final loserLabel = result.loser?.color.label ?? '';
+      winnerColor = _getPieceColor(loserLabel);
       bgColor = winnerColor.withValues(alpha: 0.85);
-      resultText = '${winner?.color.label ?? ''}方全军覆没！';
+      resultText = '$loserLabel方全军覆没！';
     } else if (isTie) {
       winnerColor = Colors.orange;
       bgColor = winnerColor.withValues(alpha: 0.85);
-      resultText = '同归于尽！';
+      resultText = '平';
     } else if (winner != null) {
       winnerColor = _getPieceColor(winner.color.label);
       bgColor = winnerColor.withValues(alpha: 0.85);
-      resultText = '${winner.color.label}胜！';
+      resultText = '${winner.color.label}方胜！';
     } else {
       winnerColor = Colors.grey;
       bgColor = Colors.black54;
@@ -103,7 +104,7 @@ class _ResultOverlayState extends State<ResultOverlay>
                 children: [
                   // Attacker vs Defender display
                   Text(
-                    '${result.attacker.color.label}${result.attacker.rank.label}',
+                    '${result.attacker.color.label}方',
                     style: const TextStyle(
                       fontSize: 28,
                       fontWeight: FontWeight.bold,
@@ -119,7 +120,7 @@ class _ResultOverlayState extends State<ResultOverlay>
                     ),
                   ),
                   Text(
-                    '${result.defender.color.label}${result.defender.rank.label}',
+                    '${result.defender.color.label}方',
                     style: const TextStyle(
                       fontSize: 28,
                       fontWeight: FontWeight.bold,

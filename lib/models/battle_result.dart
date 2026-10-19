@@ -35,18 +35,14 @@ class BattleResult {
     return loser!.color.label;
   }
 
-  /// 获取棋子可读名称：已识别则用军衔名，未识别则用原始文字（供调试）
-  String _displayName(Piece p) {
-    if (p.isRecognized) return p.rank.label;
-    return p.chineseChar; // 未识别时保留原始文字供调试
-  }
-
-  /// 生成显示/记录文本（干净格式）
+  /// 生成对外播报/记录文本（阵营级，不泄露军衔）
   /// 格式示例：
-  /// - "红色旅长胜蓝色连长"
-  /// - "红色师长平黑色炸弹"
-  /// - "蓝方军旗被拔"
-  /// 未识别的棋子保留原始文字供调试
+  /// - "红色方胜"
+  /// - "平"
+  /// - "蓝色方全军覆没"
+  ///
+  /// 军衔仍保留在 [winner]/[loser] 等内部字段中供裁决逻辑使用，
+  /// 但绝不进入 TTS/记录/结果浮层。
   String get announcement {
     // 军棋被拔：一方全军覆没（二人游戏=战争结束）
     if (isFlagCaptured && loser != null) {
@@ -54,30 +50,16 @@ class BattleResult {
     }
 
     if (isTie) {
-      return '${attacker.color.label}${_displayName(attacker)}平${defender.color.label}${_displayName(defender)}';
+      return '平';
     }
 
     if (winner != null) {
-      final wName = _displayName(winner!);
-      final lName = loser != null ? _displayName(loser!) : '?';
-      return '${winner!.color.label}$wName胜${loser?.color.label ?? '?'}$lName';
+      return '${winner!.color.label}方胜';
     }
 
     return '裁决失败';
   }
 
-  /// 日志文本（格式同 announcement）
-  String get logEntry {
-    if (isFlagCaptured && loser != null) {
-      final l = loser!;
-      return '${_displayName(winner ?? attacker)}胜${_displayName(l)}，${l.color.label}方军旗被拔';
-    }
-    if (isTie) {
-      return '${_displayName(attacker)}平${_displayName(defender)}';
-    }
-    if (winner != null && loser != null) {
-      return '${_displayName(winner!)}胜${_displayName(loser!)}';
-    }
-    return '${_displayName(attacker)} vs ${_displayName(defender)} → 未知';
-  }
+  /// 日志文本（阵营级，格式同 announcement）
+  String get logEntry => announcement;
 }

@@ -26,10 +26,25 @@ class FlipDetector {
   
   /// 倒扣稳定性检测：连续加速度变化小于阈值的计数
   int _stabilityCount = 0;
-  /// 前一个加速度值，用于稳定性判断
+  /// 前一个加速度值，用于稳定性判据
   AccelerometerEvent? _prevAccel;
   /// 稳定性阈值（xyz变化总和）
   static const double _stabilityThreshold = 0.5;
+
+  /// 倒扣判定阈值：z 小于此值连续 [_consecutiveSamples] 次视为倒扣。
+  /// 从 -6 放宽到 -5：手机放在桌沿/斜靠时 z 常在 -5~-6 之间，
+  /// 旧的 -6 会让"倾斜放下"永远无法重新武装（re-arm）。
+  static const double _faceDownEnterZ = -5.0;
+
+  /// 拿起判定阈值：z 大于此值连续 [_consecutiveSamples] 次视为拿起。
+  static const double _pickUpEnterZ = -2.0;
+
+  /// 拿起计数器复位阈值（滞回）：只有明显低于拿起阈值（真正放下/倾斜）
+  /// 才清零计数；在 [_pickUpResetZ, _pickUpEnterZ] 之间的小抖动忽略。
+  static const double _pickUpResetZ = -3.0;
+
+  /// 判定所需的连续采样数（采样周期 200ms ≈ 600ms）。
+  static const int _consecutiveSamples = 3;
 
   /// 检测到手机被拿起时调用（由 HomeScreen 注入，用于弹出对话框）
   VoidCallback? onPickUp;
@@ -97,10 +112,10 @@ class FlipDetector {
     _prevAccel = event;
 
     if (!_isFaceDown) {
-      // ---- 检测倒扣：z < -6 持续 3 次 ----
-      if (z < -6) {
+      // ---- 检测倒扣：z < _faceDownEnterZ 持续 3 次 ----
+      if (z < _faceDownEnterZ) {
         _faceDownCount++;
-        if (_faceDownCount >= 3) {
+        if (_faceDownCount >= _consecutiveSamples) {
           _isFaceDown = true;
           _faceDownCount = 0;
           debugPrint('FlipDetector: face-down confirmed (z=$z)');
@@ -119,32 +134,38 @@ class FlipDetector {
     // the phone triggers the "end war?" prompt.
     // ANY modification to this section REQUIRES EXPLICIT USER APPROVAL.
     // ============================================================
-    // ---- 已倒扣 → 检测拿起：z > -2 持续 3 次 ----
+    // ---- 已倒扣 → 检测拿起：z > _pickUpEnterZ 持续 3 次 ----
     // 注意：warEnded 标志由 HomeScreen 在 _onPickUpDetected 中同步更新
-    // 防抖机制：在 onPickUp 触发后重置计数器，防止连续触发
-    if (z > -2) {
+    // 防抖机制：在 onPickUp 触发后重置计数器，防止连续触发。
+    // 【关键】先判防抖再改状态：防抖帧不能把 _isFaceDown 清掉，
+    // 否则第二次拿起会被吞掉（状态丢失但没触发 onPickUp）。
+    if (z > _pickUpEnterZ) {
       _pickingUpCount++;
-      if (_pickingUpCount >= 3) {
-        _pickingUpCount = 0;
-        _isFaceDown = false;
-        _stabilityCount = 0; // 重置稳定性计数
-
+      if (_pickingUpCount >= _consecutiveSamples) {
         final now = DateTime.now();
         if (_lastFlipTime != null &&
             now.difference(_lastFlipTime!).inSeconds < 15) {
           debugPrint('FlipDetector: debounced (last=$_lastFlipTime)');
-          return;
+          return; // 保持 _isFaceDown / _stabilityCount 不变
         }
         _lastFlipTime = now;
-
-        onPickUp?.call();
-        
-        // 重置计数器，防止连续触发
+        // 真正触发拿起后才改状态
+        _isFaceDown = false;
+        _stabilityCount = 0; // 重置稳定性计数
         _pickingUpCount = 0;
+        onPickUp?.call();
       }
-    } else {
+    } else if (z < _pickUpResetZ) {
+      // 滞回：只有明显低于拿起阈值才清零，避免抖动中断计数
       _pickingUpCount = 0;
     }
+  }
+
+  /// 仅供单元测试：注入一个加速度事件（跳过真实传感器订阅）。
+  @visibleForTesting
+  void debugFeedAccelerometer(AccelerometerEvent event) {
+    _active = true;
+    _handleEvent(event);
   }
 
   /// 重置到初始状态，不清除回调。

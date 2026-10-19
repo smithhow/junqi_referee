@@ -1375,6 +1375,13 @@ class PieceLocator {
   final OcrService _ocr;
   final void Function(String) _log;
 
+  /// 检测成功门：定位结果里至少 2 个可信紧四边形，才算真正"看到两颗棋子"。
+  ///
+  /// 中心区变化 >20% 的门太宽松（墙角/阴影/手都会触发），生产在开闪光灯前
+  /// 用本判据把关，避免误触发与空跑。
+  static bool hasTwoTrustedPieces(List<LocatedPiece> pieces) =>
+      pieces.where((p) => p.tightTrusted).length >= 2;
+
   /// 军衔判定：与生产同口径（`ocr_processor.dart` 的 `blockRanks` 收集），
   /// 覆盖全部合法军衔，不做任何特殊化。
   ///
