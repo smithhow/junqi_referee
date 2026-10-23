@@ -869,6 +869,22 @@ class ColorDetector {
           ? glarePixelCount / textRegionPixelCount
           : 0.0;
 
+      // ========== 白底兜底 ==========
+      // 白底棋子在强光下绝大多数像素落入 v>0.85 且 s<0.15 的"反光"区间，
+      // 在收集阶段（见上方 glarePixelCount）被整批丢弃，剩余彩色像素不足以
+      // 定色，最终 text/bg 双双 unknown（实测：白底地雷 → "未知方"）。
+      // 此时若反光像素占扫描像素的多数，说明整块就是近白面，按白色收口。
+      // 仅在 text/bg 都判不出时生效，任何已成功识别（非 unknown）的样例不受影响。
+      if (textColor == PieceColor.unknown &&
+          bgColor == PieceColor.unknown &&
+          glarePixelCount >= 20 &&
+          glareRatio >= 0.5) {
+        textColor = PieceColor.white;
+        bgColor = PieceColor.white;
+        debugPrint('ColorDetector: white fallback (glare '
+            '${(glareRatio * 100).toStringAsFixed(0)}%) -> text=white bg=white');
+      }
+
       // === 调试：保存带标注的图片 ===
       final samplingZones = _computeBgSamplingZones(
         textRegion, imageSize,
@@ -2193,6 +2209,10 @@ class ColorDetector {
     // Glare/text separation: if the glyph is chromatic (e.g. green on yellow),
     // near-neutral bright pixels are specular glare, not ink. Keep them only
     // when white is the actual ink (white-on-blue has no chromatic glyph set).
+    //
+    // This removal is kept exactly as verified (51/51). White ink on a glossy
+    // coloured face is handled afterwards, only when this pass fails.
+    final textAll = List<HSVColor>.of(text);
     final chromaticGlyph = text.where((c) =>
         c.s > 0.25 &&
         ColorClassifier.hueDistance(c.h, bgHsv.h) > 40.0).toList();
@@ -2203,7 +2223,28 @@ class ColorDetector {
     final txMed = _medianRgbOf(text);
     final txHsv = HSVColor.fromRgb(txMed.$1, txMed.$2, txMed.$3);
     var textColor = _classifyColors([txHsv]).winner;
-    // White glyphs on glossy blue faces land just below the global white
+    // White glyphs on glossy coloured faces: the warm off-white ink pixels are
+    // partly removed with the glare, so the post-removal median drifts towards
+    // the face colour → text==bg / unknown (device: blue 地雷/旅长 reported as
+    // 未知方). Only in that failure case, re-read from the pre-removal centre:
+    // majority near-neutral bright AND no strongly-chromatic glyph set AND a
+    // non-white face ⇒ the ink is white. Chromatic glyphs (green on yellow,
+    // red on white) keep their normal result, so verified cases are untouched.
+    if (textColor == PieceColor.unknown || textColor == bgColor) {
+      final preWhiteN =
+          textAll.where((c) => c.s < 0.25 && c.v > 0.55).length;
+      final preStrongN = textAll
+          .where((c) =>
+              c.s > 0.45 &&
+              ColorClassifier.hueDistance(c.h, bgHsv.h) > 40.0)
+          .length;
+      if (bgColor != PieceColor.white &&
+          preWhiteN * 2 >= textAll.length &&
+          preStrongN * 20 < textAll.length) {
+        textColor = PieceColor.white;
+      }
+    }
+    // White glyphs on glossy faces also land just below the global white
     // threshold after glare is removed; the low-saturation median is white.
     if ((textColor == PieceColor.unknown || textColor == PieceColor.red) &&
         txHsv.s < 0.25 &&

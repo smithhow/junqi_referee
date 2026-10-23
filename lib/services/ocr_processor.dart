@@ -137,7 +137,9 @@ class OcrProcessor {
             '(map has ${map.keys.map((k) => k.label).join(",")})');
       }
     } else {
-      await _writeColorBlockLog('MATCH-NOMAP: ${rank.label} (no color block map)');
+      await _writeColorBlockLog('MATCH-NOMAP: ${rank.label} '
+          'analysis text=${analysis.textColor} bg=${analysis.bgColor} '
+          '(no color block map)');
     }
     return analysis;
   }

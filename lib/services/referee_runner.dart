@@ -312,6 +312,10 @@ class RefereeRunner {
 
       List<RecognizedPiece> allPieces = [];
       int photosWithResults = 0;
+      // 定位器模式下，必须至少有一帧框出 2 颗可信紧四边形才允许裁决；
+      // 否则同一颗棋子会在多帧里被重复计入（allPieces 全是同一颗），
+      // 配成"同军衔"而误判为平。非定位器模式不受影响。
+      bool anyTwoTrusted = !OcrProcessor.debugUsePieceLocator;
 
       int imageWidth = 0;
       int imageHeight = 0;
@@ -369,6 +373,14 @@ class RefereeRunner {
             tag: 'photo$photoIdx',
             located: located,
           );
+          if (!PieceLocator.hasTwoTrustedPieces(located)) {
+            _log(
+              'Locator[$photoIdx]: 可信紧四边形不足 2'
+              '（located=${located.length}），跳过本帧',
+            );
+            continue;
+          }
+          anyTwoTrusted = true;
         } else {
           try {
             ocrResults = await ocrService.processImage(imagePath);
@@ -400,6 +412,23 @@ class RefereeRunner {
       }
 
       if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
+
+      // 整轮都没有一帧框出 2 颗可信棋子：不裁决（避免把同一颗配成"平"），
+      // 直接重试并提示调整位置。
+      if (!anyTwoTrusted) {
+        consecutiveFailures++;
+        _log('Locator: 所有帧均未定位到 2 颗可信棋子，放弃本轮');
+        _setState(() => errorMessage = '未能定位到两颗棋子，自动重试...');
+        _setState(() => state = AppState.ready);
+        if (!warEnded) {
+          return RefereeRunResult(
+            action: RunnerAction.retry,
+            delay: const Duration(seconds: 2),
+          );
+        }
+        return RefereeRunResult(action: RunnerAction.abort);
+      }
+
       _log(
         'Total pieces found: ${allPieces.length} from $photosWithResults photos',
       );
