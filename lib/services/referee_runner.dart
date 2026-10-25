@@ -322,6 +322,9 @@ class RefereeRunner {
 
       if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
 
+      // 每张照片独立配对的结果（3 张用于投票/确认；某张分割或 OCR 失败时由其它张补）。
+      final photoAsms = <PieceAssemblyResult>[];
+
       for (int photoIdx = 0; photoIdx < 3; photoIdx++) {
         if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
 
@@ -402,6 +405,17 @@ class RefereeRunner {
             imageHeight: imageHeight,
           );
           allPieces.addAll(photoResult.pieces);
+          // 逐张独立配对：一张照片里的两颗直接配，不跨照片合并（跨照片合并会把同一颗
+          // 棋子在多张里的框误当成两颗同军衔棋子，截断时挤掉另一颗 → 判平）。
+          if (photoResult.pieces.length >= 2) {
+            final asm = await PieceAssembler.assemble(
+              allPieces: photoResult.pieces,
+              colorDetector: colorDetector,
+              debugMode: debugMode,
+              log: _log,
+            );
+            if (asm != null) photoAsms.add(asm);
+          }
           debugOverlays.addAll(photoResult.overlays);
           for (final p in photoResult.debugPhotoPaths) {
             debugPhotos.add(p);
@@ -461,13 +475,32 @@ class RefereeRunner {
         return RefereeRunResult(action: RunnerAction.abort);
       }
 
-      // Step 3-4: 装配
-      final assembly = await PieceAssembler.assemble(
-        allPieces: allPieces,
-        colorDetector: colorDetector,
-        debugMode: debugMode,
-        log: _log,
-      );
+      // Step 3-4: 装配（逐张独立配对 → 多数投票确认）
+      PieceAssemblyResult? assembly;
+      if (photoAsms.isNotEmpty) {
+        final counts = <String, int>{};
+        final byKey = <String, PieceAssemblyResult>{};
+        for (final a in photoAsms) {
+          final k = '${a.piece1.rank.name}/${a.piece1.color.name}'
+              '|${a.piece2.rank.name}/${a.piece2.color.name}';
+          counts[k] = (counts[k] ?? 0) + 1;
+          byKey.putIfAbsent(k, () => a);
+        }
+        var bestKey = byKey.keys.first;
+        var bestN = 0;
+        counts.forEach((k, v) {
+          if (v > bestN) {
+            bestN = v;
+            bestKey = k;
+          }
+        });
+        assembly = byKey[bestKey];
+        _log(
+          'Per-photo vote: '
+          '${counts.entries.map((e) => '${e.key}=${e.value}').join(', ')}'
+          ' => $bestKey',
+        );
+      }
       if (assembly != null) {
         consecutiveFailures = 0;
         for (final p in assembly.debugPhotoPaths) {
