@@ -658,7 +658,8 @@ class _HomeScreenState extends State<HomeScreen> {
       //    是否结束由用户决定（拿起手机等操作触发）。
       if (result.isFlagCaptured && result.loser != null) {
         endMessage = '${result.loser!.color.label}方全军覆没';
-        announcement = '${result.loser!.color.label}方全军覆没';
+        // 保留 announcementBase（阵营来自文字色时会带"字"）；announcement 已由
+        // base / result.announcement 给出，这里不再覆盖。
         // 注意：不设置 warEnded，游戏继续，由用户决定结束
       }
       

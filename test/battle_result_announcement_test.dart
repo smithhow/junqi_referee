@@ -41,14 +41,26 @@ void main() {
     expect(result.loser!.rank, Rank.companyCommander);
   });
 
-  test('tie -> 平', () {
+  test('tie -> 同归于尽', () {
     const result = BattleResult(
       attacker: attacker,
       defender: defender,
       isTie: true,
     );
-    expect(result.announcement, '平');
-    expect(result.logEntry, '平');
+    expect(result.announcement, '同归于尽');
+    expect(result.logEntry, '同归于尽');
+  });
+
+  test('camp from text colour -> X字方', () {
+    const result = BattleResult(
+      attacker: attacker,
+      defender: defender,
+      winner: attacker,
+      loser: defender,
+      isTie: false,
+    );
+    expect(result.announcementWith(textSource: true), '红色字方胜');
+    expect(result.announcementWith(textSource: false), '红色方胜');
   });
 
   test('flag captured -> loser camp wiped out, no rank leaked', () {

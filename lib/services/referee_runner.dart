@@ -540,9 +540,13 @@ class RefereeRunner {
 
         _setState(() => processingStep = '9. 语音播报');
 
-        // 播报只用阵营级结果文本（如"红色方胜"/"平"/"蓝色方全军覆没"），
-        // 不再播报军衔或识别到的具体棋子。
-        final resultAnnouncement = await _checkGameOver(result);
+        // 播报只用阵营级结果文本（如"红色方胜"/"同归于尽"/"蓝色方全军覆没"），
+        // 不再播报军衔或识别到的具体棋子。若阵营色来自文字色，用"X字方"。
+        final resultAnnouncement = await _checkGameOver(
+          result,
+          announcementBase:
+              result.announcementWith(textSource: colorSource == 'text'),
+        );
         if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
 
         try {

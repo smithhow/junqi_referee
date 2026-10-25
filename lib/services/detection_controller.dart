@@ -182,7 +182,9 @@ class DetectionController {
     if (_startTime != null) {
       final duration = DateTime.now().difference(_startTime!);
       detectionTiming = '${duration.inSeconds}秒${duration.inMilliseconds % 1000}毫秒';
-      tts.speak('检测成功，用时 ${duration.inSeconds} 秒');
+      // 注意：中心区变化只是"触发一次尝试"，不代表识别成功（光照/手/手机微动都
+      // 可能误触发）。真正的成功由定位器确认 2 颗可信棋子 + 装配决定，所以这里
+      // 不再播报"检测成功"，避免"什么都没经过却报成功"。
       debugPrint('DetectionController: capture triggered in $detectionTiming');
     }
 
