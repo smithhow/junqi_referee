@@ -102,8 +102,14 @@ class PieceAssembler {
       final c1 = centers[i1];
       // 两簇中心的曼哈顿距离（像素）
       final dist = (c0.dx - c1.dx).abs() + (c0.dy - c1.dy).abs();
-      // 若相距足够远（>200px），认为是两颗同军衔棋子，分成两组
-      if (dist > 200) {
+      // 同 rank 的多次识别大多是"同一颗棋子拍了多张"——两框高度重叠。
+      // 只有位置相距够远 **且** 两框基本不重叠时，才是两颗同军衔棋子。
+      // （实测同一颗棋子跨两张照片 box 中心可差 200+px 但仍高度重叠；
+      //  只按 200px 距离会把它拆成两颗，截断时挤掉另一颗不同军衔的棋子 → 判平。）
+      final boxA = withBox[0].boundingBox!;
+      final boxB = withBox[i1].boundingBox!;
+      final iou = _boxIoU(boxA, boxB);
+      if (dist > 200 && iou < 0.25) {
         final g0 = <RecognizedPiece>[];
         final g1 = <RecognizedPiece>[];
         for (int i = 0; i < withBox.length; i++) {
@@ -369,4 +375,14 @@ class PieceAssembler {
       isTextFallback: isTextFallback,
     );
   }
+}
+
+/// 两个矩形框的 IoU（交并比）。用于判断同 rank 的两次识别是不是同一颗棋子：
+/// 同一颗棋子跨照片的框高度重叠；两颗不同棋子的框基本不重叠。
+double _boxIoU(Rect a, Rect b) {
+  final inter = a.intersect(b);
+  if (inter.width <= 0 || inter.height <= 0) return 0;
+  final i = inter.width * inter.height;
+  final u = a.width * a.height + b.width * b.height - i;
+  return u <= 0 ? 0 : i / u;
 }

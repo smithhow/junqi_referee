@@ -2252,7 +2252,10 @@ class ColorDetector {
       textColor = PieceColor.white;
     }
     if (textColor == PieceColor.unknown) return null;
-    if (textColor == bgColor) return null;
+    // 白底白字（白色棋子的字与底都接近中性白，颜色分不开）不是"无法判定"，
+    // 它就是白色方；返回 white/white。否则会落到 unknown → "未知方胜"。
+    // 其它"文字==底色"仍视为不可信。
+    if (textColor == bgColor && bgColor != PieceColor.white) return null;
     return (text: text, bg: band, textColor: textColor, bgColor: bgColor);
   }
 
