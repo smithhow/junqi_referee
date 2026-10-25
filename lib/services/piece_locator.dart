@@ -223,6 +223,12 @@ List<RectCandidate> candidateRects(
             continue;
           }
           // 四角接近直角（70°–110°）。
+          // 长宽比 >2 的候选只能是"两颗棋子短边相接的并集"——应是矩形。
+          // 若角度明显偏离直角，说明四条线围成的是斜框（不是并集），必须拒绝，
+          // 否则会被 splitUnionQuadBySeam 误切成半颗棋子（实测：排长只框一个字）。
+          final isUnionLike = aspect > 2.0;
+          const loDeg = 70.0, hiDeg = 110.0;
+          const unionLoDeg = 76.0, unionHiDeg = 104.0;
           var anglesOk = true;
           for (var q = 0; q < 4; q++) {
             final p0 = pts[(q + 3) % 4], p1 = pts[q], p2 = pts[(q + 1) % 4];
@@ -233,7 +239,9 @@ List<RectCandidate> candidateRects(
             final n2 = math.sqrt(v2x * v2x + v2y * v2y);
             final cosA = (dot / math.max(1e-9, n1 * n2)).clamp(-1.0, 1.0);
             final ang = math.acos(cosA) * 180.0 / math.pi;
-            if (ang < 70 || ang > 110) {
+            final lo = isUnionLike ? unionLoDeg : loDeg;
+            final hi = isUnionLike ? unionHiDeg : hiDeg;
+            if (ang < lo || ang > hi) {
               anglesOk = false;
               break;
             }
