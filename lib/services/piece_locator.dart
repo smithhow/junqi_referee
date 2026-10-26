@@ -10,6 +10,7 @@ import '../utils/rank_mapping.dart';
 import '../utils/rank_voting.dart';
 import 'color_classifier.dart';
 import 'line_detector.dart';
+import 'blob_quad.dart';
 import 'ocr_service.dart';
 
 /// 一个矩形候选。
@@ -44,6 +45,10 @@ class RectCandidate {
   /// 判定（`_pointInQuad`）不受影响。
   final double minX, minY, maxX, maxY;
 
+  /// 色块轮廓四边形（一般四边形，四角）。为空时 [corners] 用 sideA/sideB/angle
+  /// 的理想矩形（旧行为）。接缝即相邻两色块共享边。
+  final List<(double, double)>? rawCorners;
+
   const RectCandidate({
     required this.cx,
     required this.cy,
@@ -56,6 +61,7 @@ class RectCandidate {
     this.minY = double.negativeInfinity,
     this.maxX = double.infinity,
     this.maxY = double.infinity,
+    this.rawCorners,
   });
 
   RectCandidate copyWith({double? score, double? edgeSupport}) => RectCandidate(
@@ -70,6 +76,7 @@ class RectCandidate {
     minY: minY,
     maxX: maxX,
     maxY: maxY,
+    rawCorners: rawCorners,
   );
 
   /// 返回钳制到图像范围 `[0, imageW]×[0, imageH]` 的副本（仅 [corners()]
@@ -86,17 +93,27 @@ class RectCandidate {
     minY: 0,
     maxX: imageW,
     maxY: imageH,
+    rawCorners: rawCorners,
   );
 
   /// 四角点，顺序 左上→右上→右下→左下（相对 angleDeg 的局部坐标）。
   /// 若设置了 [minX]~[maxY] 钳制范围，则每个角点先按平行四边形算出，
   /// 再各自钳到范围内（保证在画面内）。
   List<(double, double)> corners() {
+    double c(double v, double lo, double hi) => math.min(math.max(v, lo), hi);
+    final rc = rawCorners;
+    if (rc != null && rc.length == 4) {
+      return [
+        (c(rc[0].$1, minX, maxX), c(rc[0].$2, minY, maxY)),
+        (c(rc[1].$1, minX, maxX), c(rc[1].$2, minY, maxY)),
+        (c(rc[2].$1, minX, maxX), c(rc[2].$2, minY, maxY)),
+        (c(rc[3].$1, minX, maxX), c(rc[3].$2, minY, maxY)),
+      ];
+    }
     final t = angleDeg * math.pi / 180.0;
     final ux = math.cos(t), uy = math.sin(t); // 沿 sideA
     final vx = -uy, vy = ux; // 法向，沿 sideB
     final ha = sideA / 2, hb = sideB / 2;
-    double c(double v, double lo, double hi) => math.min(math.max(v, lo), hi);
     return [
       (
         c(cx - ux * ha - vx * hb, minX, maxX),
@@ -125,6 +142,41 @@ class RectCandidate {
       '${sideA.toStringAsFixed(0)}x${sideB.toStringAsFixed(0)} '
       '@(${cx.toStringAsFixed(0)},${cy.toStringAsFixed(0)}) '
       'support=${edgeSupport.toStringAsFixed(2)})';
+}
+
+/// 由一般四边形（色块轮廓）构造 [RectCandidate]：cx/cy 取质心，sideA/sideB
+/// 取对边平均，angleDeg 取首边方向；真实四角存进 rawCorners。
+RectCandidate _rectFromQuad(List<(double, double)> q) {
+  var cx = 0.0, cy = 0.0;
+  for (final p in q) {
+    cx += p.$1;
+    cy += p.$2;
+  }
+  cx /= q.length;
+  cy /= q.length;
+  final sides = <double>[];
+  final angles = <double>[];
+  for (var i = 0; i < q.length; i++) {
+    final a = q[i], b = q[(i + 1) % q.length];
+    final dx = b.$1 - a.$1, dy = b.$2 - a.$2;
+    sides.add(math.sqrt(dx * dx + dy * dy));
+    angles.add(math.atan2(dy, dx));
+  }
+  final sideA = (sides[0] + sides[2]) / 2;
+  final sideB = (sides[1] + sides[3]) / 2;
+  var ang = angles[0] * 180 / math.pi;
+  ang %= 180;
+  if (ang < 0) ang += 180;
+  return RectCandidate(
+    cx: cx,
+    cy: cy,
+    sideA: sideA,
+    sideB: sideB,
+    angleDeg: ang,
+    score: 0.9,
+    edgeSupport: 0.9,
+    rawCorners: q,
+  );
 }
 
 /// 由直线段构造矩形候选。
@@ -1576,6 +1628,10 @@ const int kWorkingLongSide = 480;
 /// is no longer gated on the legacy PASS count.
 const bool kEnableTightQuadAssembly = true;
 
+/// 【实验】用"底色色块 → 连续像素外轮廓 → 四边形"作为定位框（接缝共享、贴边）。
+/// 默认关闭；经 51 张回放验证取色/OCR 不回退后再默认开启。
+const bool kUseBlobQuads = true;
+
 class PieceLocator {
   PieceLocator({required OcrService ocr, required void Function(String) log})
     : _ocr = ocr,
@@ -1659,6 +1715,43 @@ class PieceLocator {
     } catch (e) {
       _log('PieceLocator: decode failed for $imagePath: $e');
       return [];
+    }
+
+    // 【实验】色块连续轮廓四边形：接缝共享、贴边、略内收。
+    if (kUseBlobQuads) {
+      final bq = colorBlobQuads(rgba, w, h);
+      // 出框棋子（框角贴画面边）用色块最小外接矩形取色不稳，回退 Hough
+      // （Hough 的钳制路径已验证能处理出框）。
+      var anyBorder = false;
+      for (final q in bq.take(2)) {
+        for (final c in q) {
+          if (c.$1 <= 1 || c.$2 <= 1 || c.$1 >= w - 2 || c.$2 >= h - 2) {
+            anyBorder = true;
+            break;
+          }
+        }
+        if (anyBorder) break;
+      }
+      if (bq.length >= 2 && !anyBorder) {
+        final confirmed = <LocatedPiece>[];
+        for (final q in bq.take(2)) {
+          final p = await _confirmRect(
+            imagePath,
+            _rectFromQuad(q),
+            back,
+            origW,
+            origH,
+            trusted: true,
+          );
+          if (p != null) confirmed.add(p);
+        }
+        if (confirmed.length >= 2) {
+          _log('PieceLocator: blob-quad path -> ${confirmed.length}');
+          return _topNonOverlapping(confirmed);
+        }
+      }
+      _log('PieceLocator: blob-quad insufficient '
+          '(n=${bq.length}, border=$anyBorder), Hough fallback');
     }
 
     // 逐通道颜色梯度：能抓住以**色差**为主的边（如两枚相贴棋子的接缝），
