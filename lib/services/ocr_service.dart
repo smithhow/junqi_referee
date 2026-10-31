@@ -47,6 +47,33 @@ class RecognizedText {
 class OcrService {
   TextRecognizer? _recognizer;
 
+  // 整图解码缓存：同一张图在一轮里会被多次裁字（每颗多次尝试），
+  // 缓存 RGBA 避免每次 processQuadRegion 都重新 readAsBytes + decode（主要耗时）。
+  String? _cachePath;
+  Uint8List? _cacheRgba;
+  int _cacheW = 0;
+  int _cacheH = 0;
+
+  /// 读取整图 RGBA（带"最后一张图"缓存）。
+  Future<(Uint8List, int, int)?> _loadRgba(String imagePath) async {
+    if (_cachePath == imagePath && _cacheRgba != null) {
+      return (_cacheRgba!, _cacheW, _cacheH);
+    }
+    final file = File(imagePath);
+    if (!await file.exists()) return null;
+    final rawBytes = await file.readAsBytes();
+    final codec = await instantiateImageCodec(rawBytes);
+    final frame = await codec.getNextFrame();
+    final image = frame.image;
+    final bd = await image.toByteData(format: ImageByteFormat.rawRgba);
+    if (bd == null) return null;
+    _cachePath = imagePath;
+    _cacheRgba = bd.buffer.asUint8List();
+    _cacheW = image.width;
+    _cacheH = image.height;
+    return (_cacheRgba!, _cacheW, _cacheH);
+  }
+
   /// 旋转遍的角度阶梯（度，顺时针）。
   ///
   /// 为什么要 45° 和 135°：棋子可以任意角度入镜，实测 MISS 组里
@@ -434,8 +461,6 @@ class OcrService {
     double minShortSide = 360.0,
   }) async {
     try {
-      final file = File(imagePath);
-      if (!await file.exists()) return [];
       var q = quad;
       if (padRatio > 0 && q.length >= 4) {
         var cx = 0.0, cy = 0.0;
@@ -448,15 +473,11 @@ class OcrService {
                 cy + (p.dy - cy) * (1 + padRatio)),
         ];
       }
-      final rawBytes = await file.readAsBytes();
-      final codec = await instantiateImageCodec(rawBytes);
-      final frame = await codec.getNextFrame();
-      final image = frame.image;
-      final fullWidth = image.width;
-      final fullHeight = image.height;
-      final byteData = await image.toByteData(format: ImageByteFormat.rawRgba);
-      if (byteData == null || q.length < 4) return [];
-      final full = byteData.buffer.asUint8List();
+      final loaded = await _loadRgba(imagePath);
+      if (loaded == null || q.length < 4) return [];
+      final full = loaded.$1;
+      final fullWidth = loaded.$2;
+      final fullHeight = loaded.$3;
 
       double dist(Offset a, Offset b) {
         final dx = a.dx - b.dx, dy = a.dy - b.dy;
