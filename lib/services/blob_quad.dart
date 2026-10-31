@@ -34,31 +34,41 @@ List<List<(double, double)>> colorBlobQuads(
     comp[start] = id;
     var qh = 0, qt = 0;
     queue[qt++] = start;
+    // 只收集**边界像素**（连续边缘）；内部像素不参与凸包，避免对巨大色块
+    // （背景/天花板）做昂贵运算。面积另用 compSize 统计。
     final pts = <(double, double)>[];
     var touchBorder = false;
     var tooBig = false;
+    var compSize = 0;
     while (qh < qt) {
       final idx = queue[qh++];
+      compSize++;
       final x = idx % w, y = idx ~/ w;
       if (x == 0 || y == 0 || x == w - 1 || y == h - 1) touchBorder = true;
-      // 超大连通域（背景/天花板）不再收集像素，避免对它做昂贵的凸包。
-      if (!tooBig) {
-        pts.add((x.toDouble(), y.toDouble()));
-        if (pts.length > maxArea) tooBig = true;
-      }
+      if (compSize > maxArea) tooBig = true;
+      var isBoundary = (x == 0 || y == 0 || x == w - 1 || y == h - 1);
       for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
           if (dx == 0 && dy == 0) continue;
           final xx = x + dx, yy = y + dy;
-          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) {
+            isBoundary = true;
+            continue;
+          }
           final ni = yy * w + xx;
-          if (labels[ni] != lab || comp[ni] != 0) continue;
-          comp[ni] = id;
-          queue[qt++] = ni;
+          if (labels[ni] != lab) {
+            isBoundary = true;
+          } else if (comp[ni] == 0) {
+            comp[ni] = id;
+            queue[qt++] = ni;
+          }
         }
       }
+      if (isBoundary && !tooBig) {
+        pts.add((x.toDouble(), y.toDouble()));
+      }
     }
-    if (tooBig || pts.length < minArea) continue;
+    if (tooBig || compSize < minArea) continue;
     final hull = _convexHull(pts);
     if (hull.length < 4) continue;
     // 出框棋子：可见面被画面截断，用最小外接（旋转）矩形近似可见面；
