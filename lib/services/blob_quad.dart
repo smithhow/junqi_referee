@@ -36,11 +36,16 @@ List<List<(double, double)>> colorBlobQuads(
     queue[qt++] = start;
     final pts = <(double, double)>[];
     var touchBorder = false;
+    var tooBig = false;
     while (qh < qt) {
       final idx = queue[qh++];
       final x = idx % w, y = idx ~/ w;
       if (x == 0 || y == 0 || x == w - 1 || y == h - 1) touchBorder = true;
-      pts.add((x.toDouble(), y.toDouble()));
+      // 超大连通域（背景/天花板）不再收集像素，避免对它做昂贵的凸包。
+      if (!tooBig) {
+        pts.add((x.toDouble(), y.toDouble()));
+        if (pts.length > maxArea) tooBig = true;
+      }
       for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
           if (dx == 0 && dy == 0) continue;
@@ -53,7 +58,7 @@ List<List<(double, double)>> colorBlobQuads(
         }
       }
     }
-    if (pts.length < minArea || pts.length > maxArea) continue;
+    if (tooBig || pts.length < minArea) continue;
     final hull = _convexHull(pts);
     if (hull.length < 4) continue;
     // 出框棋子：可见面被画面截断，用最小外接（旋转）矩形近似可见面；
