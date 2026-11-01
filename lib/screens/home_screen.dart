@@ -469,6 +469,10 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 不能在面朝上（拿着手机点按钮）时直接 start()——否则净空照是天花板/手，
   /// 参考帧与倒扣后的视野不一致，导致后续检测异常（无灯/无识别）。
   Future<void> _restartDetectionAfterFaceDown() async {
+    // 按"开始游戏"的模式：语音提示倒扣手机，再等翻转稳定。
+    try {
+      await _ttsService.speak(AppConstants.ttsFlipPhone);
+    } catch (_) {}
     for (int i = 0; i < 150; i++) {
       if (!mounted) return;
       if (_flipDetector.isFaceDown) break;

@@ -253,9 +253,10 @@ class RefereeRunner {
           'objectDetected=${verifyResult?.objectDetected}',
         );
         if (verifyResult != null && !verifyResult.objectDetected) {
-          _log('验证帧与净空照相似，重回检测状态');
-          await _restartDetectionWithPrompt();
-          return RefereeRunResult(action: RunnerAction.restartDetection);
+          // 验证帧与净空照相似：可能只是环境/棋子偏暗，中心区变化不足。
+          // 不再因此拦截并播报"10cm"（会误伤正常检测、导致久久不亮灯）；
+          // 交给后续"开闪光 + 3 张 + 2 可信棋子"门禁兜底，不足会自动重试。
+          _log('验证帧与净空照相似，继续开闪光识别（由 2 可信门禁兜底）');
         }
 
         // 更强门禁：必须由定位器框出 2 个可信紧四边形，才允许开闪光灯
@@ -302,7 +303,8 @@ class RefereeRunner {
         );
       }
 
-      await Future.delayed(const Duration(milliseconds: 50));
+      // 等手电/曝光稳定再拍第一张（50ms 太短，photo0 常偏暗、0 颗）。
+      await Future.delayed(const Duration(milliseconds: 400));
       if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
       debugPrint('Torch stabilized, starting OCR photos');
 
@@ -626,24 +628,6 @@ class RefereeRunner {
       try {
         await camera.turnOff();
       } catch (_) {}
-    }
-  }
-
-  /// 验证失败（净空/可信棋子不足）时统一处理：语音提示 + 回到检测状态。
-  Future<void> _restartDetectionWithPrompt() async {
-    await tts.speak('请调整到镜头正上方10cm左右哟');
-    if (!warEnded && _isMounted()) {
-      _setState(() {
-        errorMessage = '检测失误';
-        state = AppState.ready;
-        processingStep = '';
-      });
-      Future.delayed(const Duration(seconds: 1), () {
-        if (_isMounted() && state == AppState.ready && !warEnded) {
-          detectionController.start();
-          if (_isMounted()) _setState(() => errorMessage = null);
-        }
-      });
     }
   }
 }
