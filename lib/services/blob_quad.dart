@@ -129,7 +129,7 @@ bool _pointInPoly((double, double) p, List<(double, double)> poly) {
 int _label(int r, int g, int b) {
   final hsv = _hsv(r, g, b);
   final h = hsv.$1, s = hsv.$2, v = hsv.$3;
-  if (s <= 0.22 && v >= 0.72) return 4; // white
+  if (s <= 0.10 && v >= 0.51) return 4; // white（严饱和：白面偏暗也整块收，米色墙 s~0.16 被排除）
   if (h >= 95 && h < 140 && s >= 0.31 && v >= 0.25) return 1; // blue
   if (h >= 40 && h < 95 && s >= 0.27 && v >= 0.20) return 2; // green
   if (h >= 18 && h < 40 && s >= 0.55 && v >= 0.35) return 3; // yellow

@@ -303,8 +303,7 @@ class RefereeRunner {
         );
       }
 
-      // 等手电/曝光稳定再拍第一张（50ms 太短，photo0 常偏暗、0 颗）。
-      await Future.delayed(const Duration(milliseconds: 400));
+      await Future.delayed(const Duration(milliseconds: 50));
       if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
       debugPrint('Torch stabilized, starting OCR photos');
 
