@@ -462,15 +462,30 @@ class _HomeScreenState extends State<HomeScreen> {
       _refereeRunner.lastResult = null;
       _detectionController.detectionCount = 0;
     });
+    _restartDetectionAfterFaceDown();
+  }
 
-    // 中心检测不需要 baseline 重置（无状态算法），只需延迟等待棋子移开
-    // 自动继续下一轮检测（只有"拿起手机"这一翻转才会触发"是否结束战争"的询问）
-    Future.delayed(const Duration(milliseconds: 1500), () {
-      if (mounted && _refereeRunner.state == AppState.ready) {
-        _detectionController.start();
-        debugPrint('Auto detection restarted after 1.5s delay');
-      }
-    });
+  /// 继续战争后：先等用户把手机**重新倒扣并稳定**，再拍净空照启动检测。
+  /// 不能在面朝上（拿着手机点按钮）时直接 start()——否则净空照是天花板/手，
+  /// 参考帧与倒扣后的视野不一致，导致后续检测异常（无灯/无识别）。
+  Future<void> _restartDetectionAfterFaceDown() async {
+    for (int i = 0; i < 150; i++) {
+      if (!mounted) return;
+      if (_flipDetector.isFaceDown) break;
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    if (!mounted) return;
+    // 倒扣确认后再等稳定（同 _startGame）
+    for (int i = 0; i < 50; i++) {
+      if (!mounted) return;
+      if (_flipDetector.isStableFaceDown) break;
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    if (!mounted) return;
+    if (_refereeRunner.state == AppState.ready && !_warEnded) {
+      _detectionController.start();
+      debugPrint('Detection restarted after face-down confirmed');
+    }
   }
 
   void _goToReview() {
