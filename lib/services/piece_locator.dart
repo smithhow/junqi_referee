@@ -1769,7 +1769,10 @@ class PieceLocator {
         'merged segments @${w}x$h');
 
     // 限制线数，控制组矩形的 O(n⁴) 代价（不是排除法，只是限计算量）
-    final picked = selectLinesForRects(lines, maxLines: 80);
+    // 限制线数，控制组矩形的 O(n⁴) 代价（不是排除法，只是限计算量）。
+    // 上限 40（原 80）：candidateRects 是 O(n⁴)，80→40 约快 16 倍；只影响
+    // 色块路径失败后的 Hough 回退，画面内棋子仍走快速的色块路径。
+    final picked = selectLinesForRects(lines, maxLines: 40);
 
     // 尺寸阈值与主机原型同口径（工作长边 480 下：短边 45、长边 175）。
     final scale = math.max(w, h) / 480.0;
