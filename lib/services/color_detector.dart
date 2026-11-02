@@ -126,7 +126,7 @@ class ColorDetectorConfig {
 class ColorDetector {
 
   /// 是否保存调试图片（带标注框线）
-  bool saveDebugImages = true;
+  bool saveDebugImages = false;
 
   /// [诊断专用] 颜色管线探针汇聚点。默认 null = 关闭，零行为影响。
   ///
