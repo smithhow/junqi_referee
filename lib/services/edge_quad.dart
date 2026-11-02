@@ -72,18 +72,32 @@ List<EdgeChain> traceChains(Uint8List edge, int w, int h, {int minLen = 24}) {
   for (var i = 0; i < w * h; i++) {
     if (edge[i] != 0 && deg(i) <= 1) starts.add(i);
   }
-  int nextFrom(int i, Uint8List vis) {
-    final x = i % w, y = i ~/ w;
+  int pickNext(int cur, int prev, Uint8List vis) {
+    final x = cur % w, y = cur ~/ w;
+    final hx = prev < 0 ? 0 : x - prev % w;
+    final hy = prev < 0 ? 0 : y - prev ~/ w;
+    var best = -1;
+    var bestCos = -2.0;
     for (var dy = -1; dy <= 1; dy++) {
       for (var dx = -1; dx <= 1; dx++) {
         if (dx == 0 && dy == 0) continue;
         final xx = x + dx, yy = y + dy;
         if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
         final n = yy * w + xx;
-        if (edge[n] != 0 && vis[n] == 0) return n;
+        if (edge[n] == 0 || vis[n] != 0) continue;
+        if (prev < 0) return n;
+        final cos = (hx * dx + hy * dy) /
+            math.sqrt((dx * dx + dy * dy).toDouble());
+        if (cos > bestCos) {
+          bestCos = cos;
+          best = n;
+        }
       }
     }
-    return -1;
+    if (best < 0) return -1;
+    // 仅剩反向折返时结束，避免链在分叉处原地回折
+    if (bestCos < 0) return -1;
+    return best;
   }
 
   final out = <EdgeChain>[];
@@ -92,14 +106,14 @@ List<EdgeChain> traceChains(Uint8List edge, int w, int h, {int minLen = 24}) {
     final chain = <int>[start];
     visited[start] = 1;
     var cur = start;
+    var prev = -1;
     while (true) {
-      final n = nextFrom(cur, visited);
+      final n = pickNext(cur, prev, visited);
       if (n < 0) break;
-      // 分叉处断开：进入前若当前点度>2 且已有 >1 步，另行起链由外层继续
       chain.add(n);
       visited[n] = 1;
+      prev = cur;
       cur = n;
-      if (deg(cur) > 2) break;
     }
     if (chain.length >= minLen) out.add(EdgeChain(chain));
   }

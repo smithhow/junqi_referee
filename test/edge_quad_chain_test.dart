@@ -21,4 +21,31 @@ void main() {
       expect(dx <= 1 && dy <= 1, isTrue);
     }
   });
+
+  test('traceChains walks through a cross junction without losing a branch',
+      () {
+    const w = 40, h = 24;
+    final e = Uint8List(w * h);
+    final expected = <int>{};
+    for (var x = 5; x <= 34; x++) {
+      e[12 * w + x] = 1;
+      expected.add(12 * w + x);
+    }
+    for (var y = 2; y <= 22; y++) {
+      e[y * w + 20] = 1;
+      expected.add(y * w + 20);
+    }
+    final chains = traceChains(e, w, h, minLen: 12);
+    final covered = <int>{};
+    for (final c in chains) {
+      final px = c.px;
+      covered.addAll(px);
+      for (var i = 1; i < px.length; i++) {
+        final dx = (px[i] % w - px[i - 1] % w).abs();
+        final dy = (px[i] ~/ w - px[i - 1] ~/ w).abs();
+        expect(dx <= 1 && dy <= 1, isTrue);
+      }
+    }
+    expect(covered, expected);
+  });
 }
