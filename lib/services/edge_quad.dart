@@ -47,6 +47,73 @@ GradMag colorSobel(Uint8List rgba, int w, int h) {
   return GradMag(mag, gx, gy, w, h, m);
 }
 
+class EdgeChain {
+  final List<int> px;
+  EdgeChain(this.px);
+}
+
+List<EdgeChain> traceChains(Uint8List edge, int w, int h, {int minLen = 24}) {
+  final visited = Uint8List(w * h);
+  int deg(int i) {
+    final x = i % w, y = i ~/ w;
+    var d = 0;
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx = -1; dx <= 1; dx++) {
+        if (dx == 0 && dy == 0) continue;
+        final xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        if (edge[yy * w + xx] != 0) d++;
+      }
+    }
+    return d;
+  }
+
+  final starts = <int>[];
+  for (var i = 0; i < w * h; i++) {
+    if (edge[i] != 0 && deg(i) <= 1) starts.add(i);
+  }
+  int nextFrom(int i, Uint8List vis) {
+    final x = i % w, y = i ~/ w;
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx = -1; dx <= 1; dx++) {
+        if (dx == 0 && dy == 0) continue;
+        final xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        final n = yy * w + xx;
+        if (edge[n] != 0 && vis[n] == 0) return n;
+      }
+    }
+    return -1;
+  }
+
+  final out = <EdgeChain>[];
+  void walk(int start) {
+    if (visited[start] != 0) return;
+    final chain = <int>[start];
+    visited[start] = 1;
+    var cur = start;
+    while (true) {
+      final n = nextFrom(cur, visited);
+      if (n < 0) break;
+      // 分叉处断开：进入前若当前点度>2 且已有 >1 步，另行起链由外层继续
+      chain.add(n);
+      visited[n] = 1;
+      cur = n;
+      if (deg(cur) > 2) break;
+    }
+    if (chain.length >= minLen) out.add(EdgeChain(chain));
+  }
+
+  for (final s in starts) {
+    walk(s);
+  }
+  // 无端点闭合环：任取未访问边像素起链
+  for (var i = 0; i < w * h; i++) {
+    if (edge[i] != 0 && visited[i] == 0) walk(i);
+  }
+  return out;
+}
+
 Uint8List nonMaxSuppress(GradMag g, {double minFrac = 0.85}) {
   final w = g.w, h = g.h;
   final out = Uint8List(w * h);

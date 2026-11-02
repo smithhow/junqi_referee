@@ -1,0 +1,24 @@
+import 'dart:typed_data';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:junqi_referee/services/edge_quad.dart';
+
+void main() {
+  test('traceChains follows a horizontal line and drops too-short dots', () {
+    const w = 40, h = 20;
+    final e = Uint8List(w * h);
+    for (var x = 5; x < 35; x++) {
+      e[10 * w + x] = 1;
+    } // 30px 横线
+    e[2 * w + 2] = 1; // 孤立 1px
+    final chains = traceChains(e, w, h, minLen: 10);
+    expect(chains.length, 1);
+    expect(chains.first.px.length, 30);
+    // 顺序连续：相邻链像素应 8 邻接
+    final px = chains.first.px;
+    for (var i = 1; i < px.length; i++) {
+      final dx = (px[i] % w - px[i - 1] % w).abs();
+      final dy = (px[i] ~/ w - px[i - 1] ~/ w).abs();
+      expect(dx <= 1 && dy <= 1, isTrue);
+    }
+  });
+}
