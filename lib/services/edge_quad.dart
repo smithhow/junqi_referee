@@ -46,3 +46,33 @@ GradMag colorSobel(Uint8List rgba, int w, int h) {
   }
   return GradMag(mag, gx, gy, w, h, m);
 }
+
+Uint8List nonMaxSuppress(GradMag g, {double minFrac = 0.85}) {
+  final w = g.w, h = g.h;
+  final out = Uint8List(w * h);
+  final thr = g.max * minFrac;
+  if (thr <= 0) return out;
+  for (var y = 1; y < h - 1; y++) {
+    for (var x = 1; x < w - 1; x++) {
+      final i = y * w + x;
+      final m = g.mag[i];
+      if (m < thr) continue;
+      final ax = g.gx[i].abs(), ay = g.gy[i].abs();
+      int nx, ny;
+      if (ax >= ay * 2) {
+        nx = 1;
+        ny = 0;
+      } else if (ay >= ax * 2) {
+        nx = 0;
+        ny = 1;
+      } else {
+        nx = 1;
+        ny = 1;
+      }
+      final m1 = g.mag[(y - ny) * w + (x - nx)];
+      final m2 = g.mag[(y + ny) * w + (x + nx)];
+      if (m >= m1 && m >= m2) out[i] = 1;
+    }
+  }
+  return out;
+}
