@@ -52,6 +52,54 @@ class EdgeChain {
   EdgeChain(this.px);
 }
 
+class LineSeg {
+  final double ax, ay, bx, by;
+  const LineSeg(this.ax, this.ay, this.bx, this.by);
+  double get len => math.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
+  double get angle => math.atan2(by - ay, bx - ax);
+}
+
+double _ptLineDist(
+    double px, double py, double ax, double ay, double bx, double by) {
+  final dx = bx - ax, dy = by - ay;
+  final l2 = dx * dx + dy * dy;
+  if (l2 == 0) {
+    return math.sqrt((px - ax) * (px - ax) + (py - ay) * (py - ay));
+  }
+  final t = ((px - ax) * dx + (py - ay) * dy) / l2;
+  final cx = ax + t * dx, cy = ay + t * dy;
+  return math.sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy));
+}
+
+List<LineSeg> fitSegments(EdgeChain chain, int w,
+    {double maxErr = 3.0, int minSeg = 12}) {
+  final pts = chain.px;
+  double px(int i) => (pts[i] % w).toDouble();
+  double py(int i) => (pts[i] ~/ w).toDouble();
+  final segs = <LineSeg>[];
+  void dp(int a, int b) {
+    var maxD = 0.0;
+    var idx = -1;
+    for (var i = a + 1; i < b; i++) {
+      final d = _ptLineDist(px(i), py(i), px(a), py(a), px(b), py(b));
+      if (d > maxD) {
+        maxD = d;
+        idx = i;
+      }
+    }
+    if (maxD > maxErr && idx > 0) {
+      dp(a, idx);
+      dp(idx, b);
+      return;
+    }
+    final seg = LineSeg(px(a), py(a), px(b), py(b));
+    if (seg.len >= minSeg) segs.add(seg);
+  }
+
+  if (pts.length >= 2) dp(0, pts.length - 1);
+  return segs;
+}
+
 List<EdgeChain> traceChains(Uint8List edge, int w, int h, {int minLen = 24}) {
   final visited = Uint8List(w * h);
   int deg(int i) {

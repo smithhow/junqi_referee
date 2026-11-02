@@ -48,4 +48,12 @@ void main() {
     }
     expect(covered, expected);
   });
+
+  test('fitSegments returns one segment for a straight chain', () {
+    final px = [for (var x = 5; x < 35; x++) 10 * 40 + x];
+    final segs = fitSegments(EdgeChain(px), 40, maxErr: 2.0);
+    expect(segs.length, 1);
+    expect(segs.first.len, closeTo(29, 2));
+    expect(segs.first.angle.abs(), lessThan(0.2));
+  });
 }
