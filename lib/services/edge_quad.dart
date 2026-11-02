@@ -66,12 +66,12 @@ Uint8List nonMaxSuppress(GradMag g, {double minFrac = 0.85}) {
         nx = 0;
         ny = 1;
       } else {
-        nx = 1;
-        ny = 1;
+        nx = g.gx[i] >= 0 ? 1 : -1;
+        ny = g.gy[i] >= 0 ? 1 : -1;
       }
       final m1 = g.mag[(y - ny) * w + (x - nx)];
       final m2 = g.mag[(y + ny) * w + (x + nx)];
-      if (m >= m1 && m >= m2) out[i] = 1;
+      if (m >= m1 && m > m2) out[i] = 1;
     }
   }
   return out;
