@@ -176,6 +176,135 @@ List<EdgeChain> traceChains(Uint8List edge, int w, int h, {int minLen = 24}) {
   return out;
 }
 
+class Quad {
+  final List<(double, double)> corners;
+  Quad(this.corners);
+}
+
+(double, double)? _intersect(LineSeg s1, LineSeg s2) {
+  final d1x = s1.bx - s1.ax, d1y = s1.by - s1.ay;
+  final d2x = s2.bx - s2.ax, d2y = s2.by - s2.ay;
+  final den = d1x * d2y - d1y * d2x;
+  if (den.abs() < 1e-6) return null;
+  final t = ((s2.ax - s1.ax) * d2y - (s2.ay - s1.ay) * d2x) / den;
+  return (s1.ax + t * d1x, s1.ay + t * d1y);
+}
+
+double _normDeg(double d) {
+  var r = d % 180;
+  if (r < 0) r += 180;
+  return r;
+}
+
+List<Quad> quadsFromSegments(List<LineSeg> segs, int w, int h,
+    {double maxAngleDeg = 20, double minSide = 60, double maxSide = 900}) {
+  double angDiff(double a, double b) {
+    final d = _normDeg((a - b) * 180 / math.pi);
+    return d > 90 ? 180 - d : d;
+  }
+
+  final out = <Quad>[];
+  final n = segs.length;
+  for (var i = 0; i < n; i++) {
+    for (var j = i + 1; j < n; j++) {
+      if (angDiff(segs[i].angle, segs[j].angle) > maxAngleDeg) continue;
+      for (var k = 0; k < n; k++) {
+        if (k == i || k == j) continue;
+        if ((angDiff(segs[i].angle, segs[k].angle) - 90).abs() > maxAngleDeg) {
+          continue;
+        }
+        for (var l = k + 1; l < n; l++) {
+          if (l == i || l == j) continue;
+          if ((angDiff(segs[i].angle, segs[l].angle) - 90).abs() >
+              maxAngleDeg) {
+            continue;
+          }
+          if (angDiff(segs[k].angle, segs[l].angle) > maxAngleDeg) continue;
+          final p1 = _intersect(segs[i], segs[k]);
+          final p2 = _intersect(segs[i], segs[l]);
+          final p3 = _intersect(segs[j], segs[l]);
+          final p4 = _intersect(segs[j], segs[k]);
+          if (p1 == null || p2 == null || p3 == null || p4 == null) continue;
+          final corners = [p1, p2, p3, p4];
+          var ok = true;
+          for (var s = 0; s < 4; s++) {
+            final a = corners[s], b = corners[(s + 1) % 4];
+            final len = math.sqrt((a.$1 - b.$1) * (a.$1 - b.$1) +
+                (a.$2 - b.$2) * (a.$2 - b.$2));
+            if (len < minSide || len > maxSide) {
+              ok = false;
+              break;
+            }
+          }
+          if (!ok) continue;
+          if (!_nearSpan(p1, segs[i], segs[k]) ||
+              !_nearSpan(p2, segs[i], segs[l]) ||
+              !_nearSpan(p3, segs[j], segs[l]) ||
+              !_nearSpan(p4, segs[j], segs[k])) {
+            continue;
+          }
+          final area = _polyArea(corners);
+          if (area < w * h * 0.008 || area > w * h * 0.6) continue;
+          out.add(Quad(corners));
+        }
+      }
+    }
+  }
+  return _dedupeQuads(out);
+}
+
+bool _nearSpan((double, double) p, LineSeg a, LineSeg b, {double tol = 25}) {
+  double d((double, double) q, LineSeg s) {
+    final dx = s.bx - s.ax, dy = s.by - s.ay;
+    final l2 = dx * dx + dy * dy;
+    if (l2 == 0) return 1e9;
+    final t = ((q.$1 - s.ax) * dx + (q.$2 - s.ay) * dy) / l2;
+    if (t < -tol / math.sqrt(l2) || t > 1 + tol / math.sqrt(l2)) return 1e9;
+    return 0;
+  }
+
+  return d(p, a) == 0 && d(p, b) == 0;
+}
+
+double _polyArea(List<(double, double)> c) {
+  var s = 0.0;
+  for (var i = 0; i < c.length; i++) {
+    final a = c[i], b = c[(i + 1) % c.length];
+    s += a.$1 * b.$2 - b.$1 * a.$2;
+  }
+  return s.abs() / 2;
+}
+
+(double, double) _centroidQ(Quad q) {
+  var x = 0.0, y = 0.0;
+  for (final p in q.corners) {
+    x += p.$1;
+    y += p.$2;
+  }
+  return (x / q.corners.length, y / q.corners.length);
+}
+
+List<Quad> _dedupeQuads(List<Quad> qs) {
+  final kept = <Quad>[];
+  for (final q in qs) {
+    final c = _centroidQ(q);
+    final a = _polyArea(q.corners);
+    var dup = false;
+    for (final o in kept) {
+      final oc = _centroidQ(o);
+      final od = math.sqrt(
+          (c.$1 - oc.$1) * (c.$1 - oc.$1) + (c.$2 - oc.$2) * (c.$2 - oc.$2));
+      final oa = _polyArea(o.corners);
+      if (od < 20 && (a > oa ? a / oa : oa / a) < 1.3) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) kept.add(q);
+  }
+  return kept;
+}
+
 Uint8List nonMaxSuppress(GradMag g, {double minFrac = 0.85}) {
   final w = g.w, h = g.h;
   final out = Uint8List(w * h);

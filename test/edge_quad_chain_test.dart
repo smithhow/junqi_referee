@@ -56,4 +56,18 @@ void main() {
     expect(segs.first.len, closeTo(29, 2));
     expect(segs.first.angle.abs(), lessThan(0.2));
   });
+
+  test('quadsFromSegments builds a 200x120 axis-aligned rect', () {
+    const w = 400, h = 300;
+    final segs = [
+      const LineSeg(50, 50, 250, 50), // top
+      const LineSeg(50, 170, 250, 170), // bottom
+      const LineSeg(50, 50, 50, 170), // left
+      const LineSeg(250, 50, 250, 170), // right
+    ];
+    final quads = quadsFromSegments(segs, w, h, minSide: 40);
+    expect(quads.length, 1);
+    final q = quads.first.corners;
+    expect(q.length, 4);
+  });
 }
