@@ -13,6 +13,71 @@ class RegionQuad {
       this.maxX, this.maxY);
 }
 
+double otsuGradThreshold(GradMag g) {
+  final maxBin = g.max.ceil();
+  if (maxBin <= 0) return 0;
+  final bins = Int32List(maxBin + 1);
+  var total = 0;
+  for (var y = 1; y < g.h - 1; y++) {
+    for (var x = 1; x < g.w - 1; x++) {
+      final v = g.mag[y * g.w + x].round().clamp(0, maxBin);
+      bins[v]++;
+      total++;
+    }
+  }
+  if (total == 0) return 0;
+  var sum = 0.0;
+  for (var i = 0; i <= maxBin; i++) {
+    sum += i * bins[i];
+  }
+  var sumB = 0.0, wB = 0;
+  var best = -1.0, thr = 0;
+  for (var t = 0; t <= maxBin; t++) {
+    wB += bins[t];
+    if (wB == 0) continue;
+    final wF = total - wB;
+    if (wF == 0) break;
+    sumB += t * bins[t];
+    final mB = sumB / wB;
+    final mF = (sum - sumB) / wF;
+    final between = wB * wF * (mB - mF) * (mB - mF);
+    if (between > best) {
+      best = between;
+      thr = t;
+    }
+  }
+  return thr.toDouble();
+}
+
+Uint8List nonMaxSuppressAbs(GradMag g, double absThreshold) {
+  final w = g.w, h = g.h;
+  final out = Uint8List(w * h);
+  if (absThreshold <= 0) return out;
+  for (var y = 1; y < h - 1; y++) {
+    for (var x = 1; x < w - 1; x++) {
+      final i = y * w + x;
+      final m = g.mag[i];
+      if (m < absThreshold) continue;
+      final ax = g.gx[i].abs(), ay = g.gy[i].abs();
+      int nx, ny;
+      if (ax >= ay * 2) {
+        nx = 1;
+        ny = 0;
+      } else if (ay >= ax * 2) {
+        nx = 0;
+        ny = 1;
+      } else {
+        nx = g.gx[i] >= 0 ? 1 : -1;
+        ny = g.gy[i] >= 0 ? 1 : -1;
+      }
+      final m1 = g.mag[(y - ny) * w + (x - nx)];
+      final m2 = g.mag[(y + ny) * w + (x + nx)];
+      if (m >= m1 && m > m2) out[i] = 1;
+    }
+  }
+  return out;
+}
+
 List<RegionQuad> edgeRegions(
   Uint8List rgba,
   int w,
@@ -22,14 +87,48 @@ List<RegionQuad> edgeRegions(
   double minAreaFrac = 0.008,
   double maxAreaFrac = 0.20,
   double maxAspect = 2.6,
+  double? absThreshold,
 }) {
   final n = w * h;
   final g = colorSobel(rgba, w, h);
-  var wall = nonMaxSuppress(g, minFrac: minFrac);
-  for (var d = 0; d < dilate; d++) {
-    wall = _dilate(wall, w, h);
+
+  Uint8List wallFor(double thr) {
+    var wall = nonMaxSuppressAbs(g, thr);
+    for (var d = 0; d < dilate; d++) {
+      wall = _dilate(wall, w, h);
+    }
+    return wall;
   }
 
+  List<RegionQuad> regionsFor(double thr) => _regionsFromWall(
+      wallFor(thr), w, h, minAreaFrac, maxAreaFrac, maxAspect);
+
+  final primary = absThreshold ?? otsuGradThreshold(g);
+  final primaryWall = nonMaxSuppressAbs(g, primary);
+  var edgeCount = 0;
+  for (final v in primaryWall) {
+    if (v != 0) edgeCount++;
+  }
+  var regions = _regionsFromWall(
+      wallFor(primary), w, h, minAreaFrac, maxAreaFrac, maxAspect);
+  if (edgeCount < (n * 0.005).round() || regions.isEmpty) {
+    regions = regionsFor(0.25 * g.max);
+  }
+  if (regions.isEmpty) {
+    regions = regionsFor(minFrac * g.max);
+  }
+  return regions;
+}
+
+List<RegionQuad> _regionsFromWall(
+  Uint8List wall,
+  int w,
+  int h,
+  double minAreaFrac,
+  double maxAreaFrac,
+  double maxAspect,
+) {
+  final n = w * h;
   final minArea = (n * minAreaFrac).round();
   final maxArea = (n * maxAreaFrac).round();
   final visited = Uint8List(n);

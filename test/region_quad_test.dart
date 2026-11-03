@@ -15,6 +15,8 @@ void main() {
         rgba[o] = r; rgba[o + 1] = g; rgba[o + 2] = b; rgba[o + 3] = 255;
       }
     }
+    // Flat synthetic image yields too few Otsu edge pixels, so edgeRegions
+    // takes the relative-threshold fallback path (0.25 * max / minFrac).
     final regions = edgeRegions(rgba, w, h);
     expect(regions.every((r) => r.quad.length == 4), isTrue);
     final pieces = regions.where((r) => r.area > w * h * 0.02 && r.area < w * h * 0.15).toList();
