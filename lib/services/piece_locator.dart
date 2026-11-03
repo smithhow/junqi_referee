@@ -1608,16 +1608,9 @@ class LocatedPiece {
 /// 480 档最高（50/51），故取之。**不得凭直觉改这个值。**
 const int kWorkingLongSide = 480;
 
-/// Enable finite-segment endpoint assembly (tight per-piece quads) as the
-/// primary candidate source for located pieces.
-///
-/// 2026-10-17 prototype: two tight quads (blue+yellow) instead of the union.
-/// Downstream colour is read directly from the tight quad, so enabling this
-/// is no longer gated on the legacy PASS count.
-const bool kEnableTightQuadAssembly = true;
-
 /// 【主路径】用"边缘区域 → 相似相邻区域配对 → 四边形"定位棋子。
-/// 找不到一对可用棋子时直接跳过本张（不再回退旧路径）。
+/// 找不到一对可用棋子时直接跳过本张（不再回退旧路径）；设为 `false` 则整条
+/// 区域四边形主路径关闭，[PieceLocator.locate] 不再产出任何棋子。
 const bool kUseRegionQuads = true;
 
 class PieceLocator {
@@ -1708,35 +1701,45 @@ class PieceLocator {
     // 【主路径】边缘区域四边形：先聚出块状区域，再挑最像同一颗棋子的一对。
     if (kUseRegionQuads) {
       final regions = edgeRegions(rgba, w, h);
-      // 配对时先用 OCR 结果做校验，筛掉读不出军衔的区域。
-      final pair = await selectRegionPair(
-        regions,
-        (r) async => (await _confirmRect(
+      // 按 RegionQuad 实例缓存确认结果（含 null）：配对校验与最终取值共用
+      // 同一次 OCR，避免胜出的一对被重复识别两遍；也避免同一区域被反复扫描。
+      final confirmedCache = <RegionQuad, LocatedPiece?>{};
+      Future<LocatedPiece?> confirm(RegionQuad r) async {
+        if (confirmedCache.containsKey(r)) return confirmedCache[r];
+        final p = await _confirmRect(
           imagePath,
           _rectFromQuad(r.quad),
           back,
           origW,
           origH,
           trusted: true,
-        ))?.rawText,
+        );
+        confirmedCache[r] = p;
+        return p;
+      }
+
+      // 配对时先用 OCR 结果做校验，筛掉读不出军衔的区域。
+      final pair = await selectRegionPair(
+        regions,
+        (r) async => (await confirm(r))?.rawText,
       );
       if (pair != null) {
-        // 配对成功后再各确认一次，拿到最终的 LocatedPiece。
-        final confirmed = <LocatedPiece>[];
-        for (final r in [pair.a, pair.b]) {
-          final p = await _confirmRect(
-            imagePath,
-            _rectFromQuad(r.quad),
-            back,
-            origW,
-            origH,
-            trusted: true,
-          );
-          if (p != null) confirmed.add(p);
-        }
+        // 配对校验已确认这对区域可读，直接复用缓存里的 LocatedPiece。
+        // selectRegionPair 只在两者 rawText 都非空时返回，故缓存值必然非空。
+        final confirmed = <LocatedPiece>[
+          confirmedCache[pair.a]!,
+          confirmedCache[pair.b]!,
+        ];
         if (confirmed.length >= 2) {
-          _log('PieceLocator: region-quad path -> ${confirmed.length}');
-          return _topNonOverlapping(confirmed);
+          final top = _topNonOverlapping(confirmed);
+          // locate 的两颗棋子契约：不足两颗一律返回空，交由上游决定是否重试。
+          if (top.length < 2) {
+            _log('PieceLocator: region-quad top insufficient '
+                '(n=${top.length}), skip');
+            return const [];
+          }
+          _log('PieceLocator: region-quad path -> ${top.length}');
+          return top;
         }
         _log('PieceLocator: region-quad confirm insufficient '
             '(n=${confirmed.length}), skip');

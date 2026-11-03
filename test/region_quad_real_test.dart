@@ -15,6 +15,8 @@ void main() {
         .where((f) => f.path.toLowerCase().endsWith('.jpg'))
         .toList()
       ..sort((a, b) => a.path.compareTo(b.path));
+    // 图像目录缺失/为空时不能因为 0 == 0 而空过。
+    expect(files.length, 51, reason: 'SUM51 样本数应为 51');
 
     var twoPlus = 0, one = 0, zero = 0;
     final failing = <String>[];
@@ -64,6 +66,8 @@ void main() {
         })
         .toList()
       ..sort((a, b) => a.path.compareTo(b.path));
+    // 图像目录缺失/为空时不能因为 0 == 0 而空过。
+    expect(files.length, 18, reason: 'REAL18 样本数应为 18');
 
     var twoPlus = 0, one = 0, zero = 0;
     final failing = <String>[];

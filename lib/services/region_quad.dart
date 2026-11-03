@@ -78,6 +78,29 @@ Uint8List nonMaxSuppressAbs(GradMag g, double absThreshold) {
   return out;
 }
 
+/// 判定“边缘量偏少”的比例：主阈值边缘像素 < 该比例 × 总像素 时走兜底。
+const double _kLowEdgeFrac = 0.005;
+
+/// 稀疏边缘场景沿用旧的相对阈值兜底（相对 [GradMag.max]）。
+const double _kSparseFallbackFrac = 0.25;
+
+/// 主阈值不足两块时，放宽最小面积后按阈值升序尝试的相对阈值阶梯。
+const List<double> _kRelaxedThresholdFracs = [
+  0.04,
+  0.06,
+  0.08,
+  0.10,
+  0.12,
+  0.15,
+  0.18,
+  0.20,
+  0.25,
+  0.30,
+];
+
+/// 放宽后的最小面积比例（与调用方的 [minAreaFrac] 取较小者）。
+const double _kRelaxedMinAreaFrac = 0.002;
+
 List<RegionQuad> edgeRegions(
   Uint8List rgba,
   int w,
@@ -109,51 +132,52 @@ List<RegionQuad> edgeRegions(
   for (final v in primaryWall) {
     if (v != 0) edgeCount++;
   }
-  final lowEdges = edgeCount < (n * 0.005).round();
+  final lowEdges = edgeCount < (n * _kLowEdgeFrac).round();
 
-  var regions = _regionsFromWall(
+  final regions = _regionsFromWall(
       wallFor(primary), w, h, minAreaFrac, maxAreaFrac, maxAspect);
 
-  // 主阈值已给出至少两块区域且边缘量充足：保持原有行为直接返回。
-  if (regions.length >= 2 && !lowEdges) return regions;
-
-  // 边缘量偏少但主阈值已给出至少两块区域：沿用旧的相对阈值兜底。
-  if (regions.length >= 2) {
-    var fallback = regionsFor(0.25 * g.max);
-    if (fallback.isEmpty) fallback = regionsFor(minFrac * g.max);
-    return fallback;
-  }
-
-  // 主阈值不足两块：逐级降低相对阈值并放宽最小面积，取首个达到两块的结果。
-  // 旧逻辑只在区域为空时兜底，恰好只有一块时不会重试，部分真实图像因此漏检。
-  final relaxedMinArea = math.min(minAreaFrac, 0.002);
+  final relaxedMinArea = math.min(minAreaFrac, _kRelaxedMinAreaFrac);
   List<RegionQuad> relaxedFor(double thr) => _regionsFromWall(
       wallFor(thr), w, h, relaxedMinArea, maxAreaFrac, maxAspect);
 
+  // 显式阈值契约：不更换阈值，只允许“放宽最小面积”重试一次；且必须对区域数
+  // 单调不降——只有候选更多时才替换主结果，保证主结果 >=2 时不会被降级。
   if (absThreshold != null) {
-    // 调用方显式指定阈值时不擅自更换阈值，仅放宽最小面积后再试一次。
     final relaxed = relaxedFor(primary);
     return relaxed.length > regions.length ? relaxed : regions;
   }
 
+  // 主阈值边缘量充足且已给出至少两块区域：保持原有行为直接返回。
+  if (regions.length >= 2 && !lowEdges) return regions;
+
+  // 以下兜底共用“最大有效区域数”规则：只接受比当前更多的候选；平局保留更早
+  // 的候选（主阈值优先）。因此主结果 >=2 时绝不会被 0/1 块的兜底替换。
   var best = regions;
-  for (final thr in <double>[
-    primary,
-    0.30 * g.max,
-    0.25 * g.max,
-    0.20 * g.max,
-    0.18 * g.max,
-    0.15 * g.max,
-    0.12 * g.max,
-    0.10 * g.max,
-    0.08 * g.max,
-    0.06 * g.max,
-    0.04 * g.max,
-    minFrac * g.max,
-  ]) {
-    final candidate = relaxedFor(thr);
-    if (candidate.length >= 2) return candidate;
+  void consider(List<RegionQuad> candidate) {
     if (candidate.length > best.length) best = candidate;
+  }
+
+  // 边缘量偏少但主阈值已给出至少两块区域：沿用旧的相对阈值兜底，但仍走
+  // 最大计数规则（旧实现无条件返回该兜底，可能把 >=2 降级成 0/1）。
+  if (lowEdges) {
+    consider(regionsFor(_kSparseFallbackFrac * g.max));
+    consider(regionsFor(minFrac * g.max));
+  }
+
+  // 主阈值不足两块：放宽最小面积后按“阈值升序”逐级尝试。升序（低阈值→高阈值）
+  // 让我们先看到边缘更多的候选；最终仍取最大计数，故顺序只影响平局归属。
+  // 阈值集合会去重，并显式包含主阈值与 minFrac*g.max。
+  if (regions.length < 2) {
+    final thresholds = <double>{
+      primary,
+      for (final f in _kRelaxedThresholdFracs) f * g.max,
+      minFrac * g.max,
+    }.where((t) => t > 0).toList()
+      ..sort();
+    for (final thr in thresholds) {
+      consider(relaxedFor(thr));
+    }
   }
   return best;
 }
