@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:junqi_referee/services/edge_quad.dart';
@@ -85,5 +86,44 @@ void main() {
     ];
     final quads = quadsFromSegments(segs, w, h, minSide: 40);
     expect(quads.length, 1);
+    final c = quads.first.corners;
+    var area2 = 0.0;
+    for (var i = 0; i < c.length; i++) {
+      final a = c[i], b = c[(i + 1) % c.length];
+      area2 += a.$1 * b.$2 - b.$1 * a.$2;
+    }
+    expect(area2.abs() / 2, closeTo(300 * 200, 1)); // survivor is the outer
+  });
+
+  test('quadsFromSegments keeps adjacent partially overlapping quads', () {
+    const w = 600, h = 500;
+    final segs = [
+      const LineSeg(50, 50, 350, 50), // A top
+      const LineSeg(50, 350, 350, 350), // A bottom
+      const LineSeg(50, 50, 50, 350), // A left
+      const LineSeg(350, 50, 350, 350), // A right
+      const LineSeg(200, 150, 400, 150), // B top
+      const LineSeg(200, 250, 400, 250), // B bottom
+      const LineSeg(200, 150, 200, 250), // B left
+      const LineSeg(400, 150, 400, 250), // B right
+    ];
+    final quads = quadsFromSegments(segs, w, h);
+    expect(quads.length, 2);
+  });
+
+  test('quadsFromSegments rejects a quad with a 143-degree corner', () {
+    const w = 500, h = 400;
+    const jAng = 25 * math.pi / 180;
+    const lAng = 62 * math.pi / 180;
+    final jEnd = (100 + 200 * math.cos(jAng), 100 + 200 * math.sin(jAng));
+    final lEnd = (jEnd.$1 + (300 - jEnd.$2) / math.tan(lAng), 300.0);
+    final segs = [
+      const LineSeg(0, 300, 400, 300), // i: 0°
+      LineSeg(100, 100, jEnd.$1, jEnd.$2), // j: 25°
+      const LineSeg(100, 100, 100, 300), // k: 90°
+      LineSeg(jEnd.$1, jEnd.$2, lEnd.$1, lEnd.$2), // l: 62°
+    ];
+    final quads = quadsFromSegments(segs, w, h, maxAngleDeg: 30);
+    expect(quads, isEmpty);
   });
 }

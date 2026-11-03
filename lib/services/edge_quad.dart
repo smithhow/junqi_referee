@@ -220,7 +220,6 @@ List<Quad> quadsFromSegments(List<LineSeg> segs, int w, int h,
             continue;
           }
           if (angDiff(segs[k].angle, segs[l].angle) > maxAngleDeg) continue;
-          // 平行对与垂直对各自误差 ≤ maxAngleDeg，四角约 90°±maxAngleDeg（maxAngleDeg=20 时即 70°–110°）。
           final p1 = _intersect(segs[i], segs[k]);
           final p2 = _intersect(segs[i], segs[l]);
           final p3 = _intersect(segs[j], segs[l]);
@@ -228,6 +227,16 @@ List<Quad> quadsFromSegments(List<LineSeg> segs, int w, int h,
           if (p1 == null || p2 == null || p3 == null || p4 == null) continue;
           final corners = [p1, p2, p3, p4];
           var ok = true;
+          // 内角检查：四角均须落在 90°±maxAngleDeg（默认 70°–110°），同时保证凸性。
+          for (var s = 0; s < 4; s++) {
+            final ang = _cornerAngleDeg(corners[(s + 3) % 4], corners[s],
+                corners[(s + 1) % 4]);
+            if ((ang - 90).abs() > maxAngleDeg) {
+              ok = false;
+              break;
+            }
+          }
+          if (!ok) continue;
           for (var s = 0; s < 4; s++) {
             final a = corners[s], b = corners[(s + 1) % 4];
             final len = math.sqrt((a.$1 - b.$1) * (a.$1 - b.$1) +
@@ -254,7 +263,31 @@ List<Quad> quadsFromSegments(List<LineSeg> segs, int w, int h,
   return _dropContained(_dedupeQuads(out));
 }
 
+double _cornerAngleDeg(
+    (double, double) prev, (double, double) c, (double, double) next) {
+  final v1x = prev.$1 - c.$1, v1y = prev.$2 - c.$2;
+  final v2x = next.$1 - c.$1, v2y = next.$2 - c.$2;
+  final l1 = math.sqrt(v1x * v1x + v1y * v1y);
+  final l2 = math.sqrt(v2x * v2x + v2y * v2y);
+  if (l1 == 0 || l2 == 0) return 0;
+  var cos = (v1x * v2x + v1y * v2y) / (l1 * l2);
+  if (cos < -1) cos = -1;
+  if (cos > 1) cos = 1;
+  return math.acos(cos) * 180 / math.pi;
+}
+
 bool _pointInPoly((double, double) p, List<(double, double)> c) {
+  for (var i = 0; i < c.length; i++) {
+    final a = c[i], b = c[(i + 1) % c.length];
+    final dx = b.$1 - a.$1, dy = b.$2 - a.$2;
+    final l2 = dx * dx + dy * dy;
+    if (l2 == 0) continue;
+    final t = ((p.$1 - a.$1) * dx + (p.$2 - a.$2) * dy) / l2;
+    if (t < -1e-9 || t > 1 + 1e-9) continue;
+    final cx = a.$1 + t * dx, cy = a.$2 + t * dy;
+    final ex = p.$1 - cx, ey = p.$2 - cy;
+    if (ex * ex + ey * ey < 1e-6) return true; // 边界视为包含
+  }
   var inside = false;
   for (var i = 0, j = c.length - 1; i < c.length; j = i++) {
     final xi = c[i].$1, yi = c[i].$2;
@@ -270,13 +303,12 @@ bool _pointInPoly((double, double) p, List<(double, double)> c) {
 List<Quad> _dropContained(List<Quad> qs) {
   final kept = <Quad>[];
   for (final q in qs) {
-    final c = _centroidQ(q);
     final a = _polyArea(q.corners);
     var contained = false;
     for (final o in qs) {
       if (o == q) continue;
       if (_polyArea(o.corners) <= a) continue;
-      if (_pointInPoly(c, o.corners)) {
+      if (q.corners.every((p) => _pointInPoly(p, o.corners))) {
         contained = true;
         break;
       }
