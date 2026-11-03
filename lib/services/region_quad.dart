@@ -109,15 +109,53 @@ List<RegionQuad> edgeRegions(
   for (final v in primaryWall) {
     if (v != 0) edgeCount++;
   }
+  final lowEdges = edgeCount < (n * 0.005).round();
+
   var regions = _regionsFromWall(
       wallFor(primary), w, h, minAreaFrac, maxAreaFrac, maxAspect);
-  if (edgeCount < (n * 0.005).round() || regions.isEmpty) {
-    regions = regionsFor(0.25 * g.max);
+
+  // 主阈值已给出至少两块区域且边缘量充足：保持原有行为直接返回。
+  if (regions.length >= 2 && !lowEdges) return regions;
+
+  // 边缘量偏少但主阈值已给出至少两块区域：沿用旧的相对阈值兜底。
+  if (regions.length >= 2) {
+    var fallback = regionsFor(0.25 * g.max);
+    if (fallback.isEmpty) fallback = regionsFor(minFrac * g.max);
+    return fallback;
   }
-  if (regions.isEmpty) {
-    regions = regionsFor(minFrac * g.max);
+
+  // 主阈值不足两块：逐级降低相对阈值并放宽最小面积，取首个达到两块的结果。
+  // 旧逻辑只在区域为空时兜底，恰好只有一块时不会重试，部分真实图像因此漏检。
+  final relaxedMinArea = math.min(minAreaFrac, 0.002);
+  List<RegionQuad> relaxedFor(double thr) => _regionsFromWall(
+      wallFor(thr), w, h, relaxedMinArea, maxAreaFrac, maxAspect);
+
+  if (absThreshold != null) {
+    // 调用方显式指定阈值时不擅自更换阈值，仅放宽最小面积后再试一次。
+    final relaxed = relaxedFor(primary);
+    return relaxed.length > regions.length ? relaxed : regions;
   }
-  return regions;
+
+  var best = regions;
+  for (final thr in <double>[
+    primary,
+    0.30 * g.max,
+    0.25 * g.max,
+    0.20 * g.max,
+    0.18 * g.max,
+    0.15 * g.max,
+    0.12 * g.max,
+    0.10 * g.max,
+    0.08 * g.max,
+    0.06 * g.max,
+    0.04 * g.max,
+    minFrac * g.max,
+  ]) {
+    final candidate = relaxedFor(thr);
+    if (candidate.length >= 2) return candidate;
+    if (candidate.length > best.length) best = candidate;
+  }
+  return best;
 }
 
 List<RegionQuad> _regionsFromWall(
