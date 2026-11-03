@@ -1,6 +1,8 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+const int kEdgeWorkingLongSide = 480;
+
 class GradMag {
   final Float32List mag, gx, gy;
   final int w, h;
@@ -398,4 +400,16 @@ Uint8List nonMaxSuppress(GradMag g, {double minFrac = 0.85}) {
     }
   }
   return out;
+}
+
+List<Quad> detectQuads(Uint8List rgba, int w, int h,
+    {double minFrac = 0.85, int minChain = 24, double maxErr = 3.0}) {
+  final g = colorSobel(rgba, w, h);
+  final edge = nonMaxSuppress(g, minFrac: minFrac);
+  final chains = traceChains(edge, w, h, minLen: minChain);
+  final segs = <LineSeg>[];
+  for (final c in chains) {
+    segs.addAll(fitSegments(c, w, maxErr: maxErr));
+  }
+  return quadsFromSegments(segs, w, h);
 }
