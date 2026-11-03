@@ -70,4 +70,20 @@ void main() {
     final q = quads.first.corners;
     expect(q.length, 4);
   });
+
+  test('quadsFromSegments drops a smaller quad contained in a larger one', () {
+    const w = 400, h = 300;
+    final segs = [
+      const LineSeg(50, 50, 350, 50), // outer top
+      const LineSeg(50, 250, 350, 250), // outer bottom
+      const LineSeg(50, 50, 50, 250), // outer left
+      const LineSeg(350, 50, 350, 250), // outer right
+      const LineSeg(150, 120, 250, 120), // inner top
+      const LineSeg(150, 180, 250, 180), // inner bottom
+      const LineSeg(150, 120, 150, 180), // inner left
+      const LineSeg(250, 120, 250, 180), // inner right
+    ];
+    final quads = quadsFromSegments(segs, w, h, minSide: 40);
+    expect(quads.length, 1);
+  });
 }

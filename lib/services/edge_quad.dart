@@ -220,6 +220,7 @@ List<Quad> quadsFromSegments(List<LineSeg> segs, int w, int h,
             continue;
           }
           if (angDiff(segs[k].angle, segs[l].angle) > maxAngleDeg) continue;
+          // 平行对与垂直对各自误差 ≤ maxAngleDeg，四角约 90°±maxAngleDeg（maxAngleDeg=20 时即 70°–110°）。
           final p1 = _intersect(segs[i], segs[k]);
           final p2 = _intersect(segs[i], segs[l]);
           final p3 = _intersect(segs[j], segs[l]);
@@ -250,7 +251,39 @@ List<Quad> quadsFromSegments(List<LineSeg> segs, int w, int h,
       }
     }
   }
-  return _dedupeQuads(out);
+  return _dropContained(_dedupeQuads(out));
+}
+
+bool _pointInPoly((double, double) p, List<(double, double)> c) {
+  var inside = false;
+  for (var i = 0, j = c.length - 1; i < c.length; j = i++) {
+    final xi = c[i].$1, yi = c[i].$2;
+    final xj = c[j].$1, yj = c[j].$2;
+    if ((yi > p.$2) != (yj > p.$2) &&
+        p.$1 < (xj - xi) * (p.$2 - yi) / (yj - yi) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+List<Quad> _dropContained(List<Quad> qs) {
+  final kept = <Quad>[];
+  for (final q in qs) {
+    final c = _centroidQ(q);
+    final a = _polyArea(q.corners);
+    var contained = false;
+    for (final o in qs) {
+      if (o == q) continue;
+      if (_polyArea(o.corners) <= a) continue;
+      if (_pointInPoly(c, o.corners)) {
+        contained = true;
+        break;
+      }
+    }
+    if (!contained) kept.add(q);
+  }
+  return kept;
 }
 
 bool _nearSpan((double, double) p, LineSeg a, LineSeg b, {double tol = 25}) {
