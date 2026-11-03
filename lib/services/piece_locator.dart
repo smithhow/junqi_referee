@@ -12,6 +12,8 @@ import 'color_classifier.dart';
 import 'line_detector.dart';
 import 'blob_quad.dart';
 import 'ocr_service.dart';
+import 'pair_regions.dart';
+import 'region_quad.dart';
 
 /// 一个矩形候选。
 ///
@@ -1632,6 +1634,10 @@ const bool kEnableTightQuadAssembly = true;
 /// 默认关闭；经 51 张回放验证取色/OCR 不回退后再默认开启。
 const bool kUseBlobQuads = true;
 
+/// 【主路径】用"边缘区域 → 相似相邻区域配对 → 四边形"定位棋子。
+/// 先于色块/Hough 路径尝试，失败再回退。
+const bool kUseRegionQuads = true;
+
 class PieceLocator {
   PieceLocator({required OcrService ocr, required void Function(String) log})
     : _ocr = ocr,
@@ -1715,6 +1721,47 @@ class PieceLocator {
     } catch (e) {
       _log('PieceLocator: decode failed for $imagePath: $e');
       return [];
+    }
+
+    // 【主路径】边缘区域四边形：先聚出块状区域，再挑最像同一颗棋子的一对。
+    if (kUseRegionQuads) {
+      final regions = edgeRegions(rgba, w, h);
+      // 配对时先用 OCR 结果做校验，筛掉读不出军衔的区域。
+      final pair = await selectRegionPair(
+        regions,
+        (r) async => (await _confirmRect(
+          imagePath,
+          _rectFromQuad(r.quad),
+          back,
+          origW,
+          origH,
+          trusted: true,
+        ))?.rawText,
+      );
+      if (pair != null) {
+        // 配对成功后再各确认一次，拿到最终的 LocatedPiece。
+        final confirmed = <LocatedPiece>[];
+        for (final r in [pair.a, pair.b]) {
+          final p = await _confirmRect(
+            imagePath,
+            _rectFromQuad(r.quad),
+            back,
+            origW,
+            origH,
+            trusted: true,
+          );
+          if (p != null) confirmed.add(p);
+        }
+        if (confirmed.length >= 2) {
+          _log('PieceLocator: region-quad path -> ${confirmed.length}');
+          return _topNonOverlapping(confirmed);
+        }
+        _log('PieceLocator: region-quad confirm insufficient '
+            '(n=${confirmed.length}), legacy fallback');
+      } else {
+        _log('PieceLocator: region-quad no pair '
+            '(regions=${regions.length}), legacy fallback');
+      }
     }
 
     // 【实验】色块连续轮廓四边形：接缝共享、贴边、略内收。
