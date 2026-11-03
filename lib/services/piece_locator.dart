@@ -10,7 +10,6 @@ import '../utils/rank_mapping.dart';
 import '../utils/rank_voting.dart';
 import 'color_classifier.dart';
 import 'line_detector.dart';
-import 'blob_quad.dart';
 import 'ocr_service.dart';
 import 'pair_regions.dart';
 import 'region_quad.dart';
@@ -1235,19 +1234,6 @@ bool _pointInQuadPts(double x, double y, List<(double, double)> cs) {
   return inside;
 }
 
-bool _pointInOffsetQuad(Offset p, List<Offset> cs) {
-  var inside = false;
-  for (var i = 0, j = cs.length - 1; i < cs.length; j = i++) {
-    final xi = cs[i].dx, yi = cs[i].dy;
-    final xj = cs[j].dx, yj = cs[j].dy;
-    if ((yi > p.dy) != (yj > p.dy) &&
-        p.dx < (xj - xi) * (p.dy - yi) / (yj - yi) + xi) {
-      inside = !inside;
-    }
-  }
-  return inside;
-}
-
 /// 棋子底色分类（0=非底色, 1=blue, 2=green, 3=yellow, 4=white）。
 class _ColorBodies {
   final Uint8List labels;
@@ -1630,12 +1616,8 @@ const int kWorkingLongSide = 480;
 /// is no longer gated on the legacy PASS count.
 const bool kEnableTightQuadAssembly = true;
 
-/// 【实验】用"底色色块 → 连续像素外轮廓 → 四边形"作为定位框（接缝共享、贴边）。
-/// 默认关闭；经 51 张回放验证取色/OCR 不回退后再默认开启。
-const bool kUseBlobQuads = true;
-
 /// 【主路径】用"边缘区域 → 相似相邻区域配对 → 四边形"定位棋子。
-/// 先于色块/Hough 路径尝试，失败再回退。
+/// 找不到一对可用棋子时直接跳过本张（不再回退旧路径）。
 const bool kUseRegionQuads = true;
 
 class PieceLocator {
@@ -1757,239 +1739,15 @@ class PieceLocator {
           return _topNonOverlapping(confirmed);
         }
         _log('PieceLocator: region-quad confirm insufficient '
-            '(n=${confirmed.length}), legacy fallback');
+            '(n=${confirmed.length}), skip');
       } else {
         _log('PieceLocator: region-quad no pair '
-            '(regions=${regions.length}), legacy fallback');
+            '(regions=${regions.length}), skip');
       }
     }
 
-    // 【实验】色块连续轮廓四边形：接缝共享、贴边、略内收。
-    if (kUseBlobQuads) {
-      final bq = colorBlobQuads(rgba, w, h);
-      // 出框棋子（框角贴画面边）用色块最小外接矩形取色不稳，回退 Hough
-      // （Hough 的钳制路径已验证能处理出框）。
-      var anyBorder = false;
-      for (final q in bq.take(2)) {
-        for (final c in q) {
-          if (c.$1 <= 1 || c.$2 <= 1 || c.$1 >= w - 2 || c.$2 >= h - 2) {
-            anyBorder = true;
-            break;
-          }
-        }
-        if (anyBorder) break;
-      }
-      if (bq.length >= 2 && !anyBorder) {
-        final confirmed = <LocatedPiece>[];
-        for (final q in bq.take(2)) {
-          final p = await _confirmRect(
-            imagePath,
-            _rectFromQuad(q),
-            back,
-            origW,
-            origH,
-            trusted: true,
-          );
-          if (p != null) confirmed.add(p);
-        }
-        if (confirmed.length >= 2) {
-          _log('PieceLocator: blob-quad path -> ${confirmed.length}');
-          return _topNonOverlapping(confirmed);
-        }
-      }
-      _log('PieceLocator: blob-quad insufficient '
-          '(n=${bq.length}, border=$anyBorder), Hough fallback');
-    }
-
-    // 逐通道颜色梯度：能抓住以**色差**为主的边（如两枚相贴棋子的接缝），
-    // 灰度 Sobel 会漏掉它。其余流程（候选/打分/去重/配对）不变。
-    final grad = sobelGradientsColor(rgba, w, h);
-
-    // 标准 rho–theta Hough 有限线段：不依赖每像素梯度方向，能找回
-    // 两子相贴接缝（颜色边）这类被 [detectLines] 角度分桶拆散的线段。
-    // Hough 不依赖像素梯度方向，能找到接缝这类颜色边；detectLines 按方向
-    // 分桶，能补上 Hough 漏掉的整族边（实测短边相接并集缺 ~45° 法线族）。
-    final hough = detectHoughSegments(grad, w, h);
-    final oriented = detectLines(grad, w, h);
-    final lines = mergeLineSegments(hough, oriented);
-    _log('PieceLocator: ${hough.length}+${oriented.length}->${lines.length} '
-        'merged segments @${w}x$h');
-
-    // 限制线数，控制组矩形的 O(n⁴) 代价（不是排除法，只是限计算量）
-    // 限制线数，控制组矩形的 O(n⁴) 代价（不是排除法，只是限计算量）。
-    // 上限 40（原 80）：candidateRects 是 O(n⁴)，80→40 约快 16 倍；只影响
-    // 色块路径失败后的 Hough 回退，画面内棋子仍走快速的色块路径。
-    final picked = selectLinesForRects(lines, maxLines: 40);
-
-    // 尺寸阈值与主机原型同口径（工作长边 480 下：短边 45、长边 175）。
-    final scale = math.max(w, h) / 480.0;
-    final minSide = 45.0 * scale;
-    final maxSide = 175.0 * scale;
-
-    List<RectCandidate> rects;
-    var tightOrdered = false;
-    if (kEnableTightQuadAssembly) {
-      final scored =
-          candidateRects(
-                picked,
-                minSidePx: minSide,
-                maxSidePx: maxSide,
-                maxAspectRatio: 3.2,
-              )
-              .map((r) => scoreRect(r, grad, w, h))
-              .where((r) => r.score >= 0.35)
-              .toList();
-      final selected = selectTightPieceCandidates(scored, rgba, w, h);
-      if (selected.isEmpty) {
-        // 大框兜底没有价值：没有可信紧四边形就报少子，不再用错误框取色/裁字。
-        _log('PieceLocator: no trusted tight quad (${scored.length} candidates)');
-        return const [];
-      }
-      // 短边相接时先得到的是两颗棋子的并集（长宽比 ~2.8）。按内部颜色
-      // 过渡/内部边切成两颗，再走既有的逐子取色 + OCR。
-      final expanded = <RectCandidate>[];
-      for (final r in selected) {
-        final aspect = math.max(r.sideA, r.sideB) /
-            math.max(1e-6, math.min(r.sideA, r.sideB));
-        if (aspect > 2.0) {
-          final parts = splitUnionQuadBySeam(r, rgba, w, h);
-          if (parts.length == 2) {
-            for (final p in parts) {
-              final ps = scoreRect(p, grad, w, h);
-              expanded.add(ps.copyWith(score: math.max(ps.score, r.score)));
-            }
-            continue;
-          }
-        }
-        expanded.add(r);
-      }
-      rects = expanded;
-      tightOrdered = true;
-      _log('PieceLocator: tight ${scored.length}->${rects.length}');
-    } else {
-      rects =
-          _candidateRectsFromLines(
-                picked,
-                angleTolDeg: 12,
-                minSidePx: minSide,
-                maxSidePx: maxSide,
-              )
-              .map((r) => scoreRect(r, grad, w, h))
-              .where((r) => r.score >= 0.35)
-              .toList();
-      rects = suppressOverlaps(rects);
-    }
-    _log('PieceLocator: ${rects.length} rects after score+suppress');
-
-    // 按分数取前若干（限制 OCR 次数：每次 OCR 都要 IO + ML Kit）
-    if (!tightOrdered) {
-      rects.sort((a, b) => b.score.compareTo(a.score));
-    }
-    final top = rects.take(12).toList();
-
-    // Trust is judged against the typical selected piece size (median), so a
-    // text-local crop and a two-piece union both fail the area gate.
-    final topAreas = top.map((r) => r.area).toList()..sort();
-    final pairMaxArea =
-        topAreas.isEmpty ? 0.0 : topAreas[topAreas.length ~/ 2].toDouble();
-
-    // OCR 确认：**在原图坐标下**裁剪 + 识别
-    final confirmed = <LocatedPiece>[];
-    final confirmedIdx = <int>{};
-    for (var i = 0; i < top.length; i++) {
-      final trusted = tightOrdered &&
-          isTrustedTightQuad(top[i], rgba, w, h,
-              pairMaxArea: pairMaxArea);
-      // 没有可信紧四边形就不取色/裁字（大框兜底没有价值），直接报少子。
-      if (tightOrdered && !trusted) continue;
-      final p = await _confirmRect(
-        imagePath,
-        top[i],
-        back,
-        origW,
-        origH,
-        trusted: trusted,
-      );
-      if (p != null) {
-        confirmed.add(p);
-        confirmedIdx.add(i);
-      }
-    }
-
-    // Fallback for a tight quad whose per-quad OCR failed (embossed white-on-
-    // blue ranks are hard for ML Kit): use full-image OCR and assign a text
-    // line to a quad when the line centre lies strictly inside that *oriented*
-    // quad. Never use the quad's AABB: for rotated pieces it overlaps the
-    // neighbour (e.g. the green 团长 got the yellow 司令). A line inside a
-    // sibling oriented quad is always rejected, so the neighbour cannot leak.
-    if (confirmed.length < 2 && confirmed.length < top.length) {
-      List<RecognizedText> full = const [];
-      try {
-        full = await _ocr.processImage(imagePath);
-      } catch (_) {}
-      for (var i = 0; i < top.length && confirmed.length < 2; i++) {
-        if (confirmedIdx.contains(i)) continue;
-        // 只允许可信紧四边形参与全图 OCR 归属。
-        if (tightOrdered &&
-            !isTrustedTightQuad(top[i], rgba, w, h,
-                pairMaxArea: pairMaxArea)) {
-          continue;
-        }
-        final quad = _quadScaled(top[i], back);
-        final others = <List<Offset>>[
-          for (var j = 0; j < top.length; j++)
-            if (j != i) _quadScaled(top[j], back),
-        ];
-        final texts = <String>[];
-        for (final o in full) {
-          final c = o.boundingBox.center;
-          if (others.any((q) => _pointInOffsetQuad(c, q))) continue;
-          if (!_pointInOffsetQuad(c, quad)) continue;
-          final t = o.text.trim();
-          if (t.isNotEmpty) texts.add(t);
-        }
-        final valid = texts.where(hasValidRank).toList();
-        if (valid.isEmpty) {
-          for (var a = 0; a < texts.length; a++) {
-            for (var b = 0; b < texts.length; b++) {
-              if (a == b) continue;
-              final joined = texts[a] + texts[b];
-              if (hasValidRank(joined)) valid.add(joined);
-            }
-          }
-          final joinedAll = texts.join();
-          if (hasValidRank(joinedAll)) valid.add(joinedAll);
-        }
-        final rk = voteRankFromTexts(valid);
-        if (rk == Rank.unknown) continue;
-        _log('PieceLocator: full-image fallback rank for '
-            '${top[i].cx.toStringAsFixed(0)},${top[i].cy.toStringAsFixed(0)}');
-        confirmed.add(LocatedPiece(
-          rect: _rectScaled(top[i], back),
-          rawText: bestRawFromTexts(valid, rk),
-          rank: rk,
-          tightTrusted: tightOrdered,
-        ));
-      }
-    }
-
-    _log('PieceLocator: ${confirmed.length} confirmed pieces');
-
-    if (tightOrdered) {
-      // 只返回可信紧四边形；不信的（大框/并集/局部框）一律丢弃报少子。
-      final trustedConfirmed =
-          confirmed.where((p) => p.tightTrusted).toList(growable: false);
-      return _topNonOverlapping(trustedConfirmed);
-    }
-
-    final cand = confirmed.map((e) => e.rect).toList();
-    final pair = bestPair(cand);
-    // bestPair 选不出时**不再全量返回** `confirmed`（可�?9 �?�?下游过检）�?
-    // 兜底：按分数取两两互不重叠者，最�?2 颗（应用只需要两颗）。见 _topNonOverlapping�?
-    if (pair == null) return _topNonOverlapping(confirmed);
-    return confirmed
-        .where((e) => identical(e.rect, pair.$1) || identical(e.rect, pair.$2))
-        .toList();
+    // 单张找不到一对可用棋子则跳过往下（<2 张成功才由上层重试）。
+    return const [];
   }
 
   /// 对一个候选框做 OCR 军衔确认，成功返回 [LocatedPiece]，失败返回 null。
