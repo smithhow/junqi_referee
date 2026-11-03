@@ -16,6 +16,7 @@ void main() {
       }
     }
     final regions = edgeRegions(rgba, w, h);
+    expect(regions.every((r) => r.quad.length == 4), isTrue);
     final pieces = regions.where((r) => r.area > w * h * 0.02 && r.area < w * h * 0.15).toList();
     expect(pieces.length, greaterThanOrEqualTo(2));
     final a = pieces[0].area, b = pieces[1].area;

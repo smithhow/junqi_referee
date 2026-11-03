@@ -43,7 +43,6 @@ List<RegionQuad> edgeRegions(
     queue[qt++] = start;
     final pts = <(double, double)>[];
     var compSize = 0;
-    var touchBorder = false;
     var tooBig = false;
     var minX = w, minY = h, maxX = -1, maxY = -1;
     while (qh < qt) {
@@ -54,7 +53,6 @@ List<RegionQuad> edgeRegions(
       if (x > maxX) maxX = x;
       if (y < minY) minY = y;
       if (y > maxY) maxY = y;
-      if (x == 0 || y == 0 || x == w - 1 || y == h - 1) touchBorder = true;
       if (compSize > maxArea) tooBig = true;
       var isBoundary = (x == 0 || y == 0 || x == w - 1 || y == h - 1);
       for (var dy = -1; dy <= 1; dy++) {
@@ -90,12 +88,8 @@ List<RegionQuad> edgeRegions(
     final mn = sides.reduce(math.min);
     final mx = sides.reduce(math.max);
     if (mn <= 0 || mx / mn > maxAspect) continue;
-    final quad = touchBorder
-        ? rect
-        : _simplifyClosed(hull, 0.04 * _perimeter(hull));
-    if (quad.length < 3) continue;
     out.add(RegionQuad(
-        quad, compSize, mx / mn, minX, minY, maxX, maxY));
+        rect, compSize, mx / mn, minX, minY, maxX, maxY));
   }
 
   out.sort((a, b) => b.area.compareTo(a.area));
@@ -190,14 +184,6 @@ List<(double, double)> _minAreaRect(List<(double, double)> hull) {
   return best;
 }
 
-double _perimeter(List<(double, double)> pts) {
-  var s = 0.0;
-  for (var i = 0; i < pts.length; i++) {
-    s += math.sqrt(_d2(pts[i], pts[(i + 1) % pts.length]));
-  }
-  return s;
-}
-
 double _d2((double, double) a, (double, double) b) {
   final dx = a.$1 - b.$1, dy = a.$2 - b.$2;
   return dx * dx + dy * dy;
@@ -225,80 +211,3 @@ bool _pointInPoly((double, double) p, List<(double, double)> poly) {
   return inside;
 }
 
-List<(double, double)> _simplifyClosed(List<(double, double)> pts, double eps) {
-  if (pts.length <= 4) return pts;
-  var i0 = 0, i1 = 0;
-  var best = -1.0;
-  for (var i = 0; i < pts.length; i++) {
-    for (var j = i + 1; j < pts.length; j++) {
-      final d = _d2(pts[i], pts[j]);
-      if (d > best) {
-        best = d;
-        i0 = i;
-        i1 = j;
-      }
-    }
-  }
-  final a = <(double, double)>[];
-  for (var i = i0; i <= i1; i++) {
-    a.add(pts[i]);
-  }
-  final b = <(double, double)>[];
-  for (var i = i1; i < pts.length; i++) {
-    b.add(pts[i]);
-  }
-  for (var i = 0; i <= i0; i++) {
-    b.add(pts[i]);
-  }
-  final ra = _dp(a, eps);
-  final rb = _dp(b, eps);
-  final out = <(double, double)>[...ra];
-  for (var i = 1; i < rb.length - 1; i++) {
-    out.add(rb[i]);
-  }
-  return out;
-}
-
-List<(double, double)> _dp(List<(double, double)> pts, double eps) {
-  if (pts.length < 3) return pts;
-  final keep = List<bool>.filled(pts.length, false);
-  keep[0] = true;
-  keep[pts.length - 1] = true;
-  _dpRec(pts, 0, pts.length - 1, eps, keep);
-  return [
-    for (var i = 0; i < pts.length; i++)
-      if (keep[i]) pts[i]
-  ];
-}
-
-void _dpRec(
-    List<(double, double)> pts, int i, int j, double eps, List<bool> keep) {
-  if (j <= i + 1) return;
-  final a = pts[i], b = pts[j];
-  final dx = b.$1 - a.$1, dy = b.$2 - a.$2;
-  final len2 = dx * dx + dy * dy;
-  var maxD = -1.0;
-  var idx = -1;
-  for (var k = i + 1; k < j; k++) {
-    final p = pts[k];
-    double d;
-    if (len2 < 1e-9) {
-      d = math.sqrt(_d2(p, a));
-    } else {
-      final t = ((p.$1 - a.$1) * dx + (p.$2 - a.$2) * dy) / len2;
-      final tc = t.clamp(0.0, 1.0);
-      final projx = a.$1 + tc * dx, projy = a.$2 + tc * dy;
-      d = math.sqrt((p.$1 - projx) * (p.$1 - projx) +
-          (p.$2 - projy) * (p.$2 - projy));
-    }
-    if (d > maxD) {
-      maxD = d;
-      idx = k;
-    }
-  }
-  if (maxD > eps) {
-    keep[idx] = true;
-    _dpRec(pts, i, idx, eps, keep);
-    _dpRec(pts, idx, j, eps, keep);
-  }
-}
