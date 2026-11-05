@@ -45,6 +45,9 @@ class BlobRegion {
 ///
 /// 几何门槛之后做成对唯一性过滤（剔除手指/背景/孤立块），
 /// 再按面积降序最多返回 [maxCandidates] 个候选。
+///
+/// [applyPairFilter] 为 false 时跳过成对唯一性过滤与候选数截断，
+/// 仅按面积降序返回所有通过几何门槛的块；默认 true 保持生产行为。
 List<BlobRegion> colorBlobRegions(
   Uint8List rgba,
   int w,
@@ -56,6 +59,7 @@ List<BlobRegion> colorBlobRegions(
   double simplifyFrac = 0.04,
   double minQuadAreaRatio = 0.85,
   int maxCandidates = 5,
+  bool applyPairFilter = true,
 }) {
   final n = w * h;
   if (n <= 0) return const [];
@@ -91,6 +95,12 @@ List<BlobRegion> colorBlobRegions(
     final closed = _close3x3(mask, w, h);
     out.addAll(_regionsForCluster(closed, w, h, c, minArea, maxArea,
         maxAspect, simplifyFrac, minQuadAreaRatio));
+  }
+
+  // 对比实验的 raw 列表：跳过成对过滤与截断，仅按面积降序。
+  if (!applyPairFilter) {
+    out.sort((a, b) => b.area.compareTo(a.area));
+    return out;
   }
 
   // 成对唯一性过滤：只保留存在同伙的块。

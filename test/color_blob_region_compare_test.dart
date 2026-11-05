@@ -184,6 +184,12 @@ String _pct(int part, int total) {
   return '$part/$total';
 }
 
+/// 条件比例：分母为该方法候选 >=2 的图片数。
+String _pctRate(int part, int total) {
+  if (total == 0) return '0/0';
+  return '${_pct(part, total)} (${(part * 100 / total).round()}%)';
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final enabled = Platform.environment[_kCompareEnv] == '1';
@@ -196,10 +202,11 @@ void main() {
     outRoot.createSync(recursive: true);
     final detector = ColorDetector();
 
-    var edgeTotal = 0, blobTotal = 0;
-    var edgeTwoPlus = 0, blobTwoPlus = 0;
+    var edgeTotal = 0, blobTotal = 0, blobRawTotal = 0;
+    var edgeTwoPlus = 0, blobTwoPlus = 0, blobRawTwoPlus = 0;
     var edgePairFound = 0, blobPairFound = 0;
     var edgeColorKnown = 0, blobColorKnown = 0;
+    var edgeColorKnownTwoPlus = 0, blobColorKnownTwoPlus = 0;
     var blobFitSum = 0.0, blobFitCount = 0;
 
     final rows = <String>[];
@@ -211,11 +218,16 @@ void main() {
       final (rgba, w, h, origW, origH) = await _decodeWorking(bytes);
 
       final edge = edgeRegions(rgba, w, h);
+      // 原始色块候选：仅几何门槛，跳过成对过滤与截断。
+      final blobRaw = colorBlobRegions(rgba, w, h, applyPairFilter: false);
+      // 过滤后的色块候选：生产默认行为（成对唯一性 + 截断）。
       final blob = colorBlobRegions(rgba, w, h);
 
       edgeTotal += edge.length;
+      blobRawTotal += blobRaw.length;
       blobTotal += blob.length;
       if (edge.length >= 2) edgeTwoPlus++;
+      if (blobRaw.length >= 2) blobRawTwoPlus++;
       if (blob.length >= 2) blobTwoPlus++;
 
       // 几何成对：复用 selectRegionPair 的过滤条件，ocrValid 返回常量，不调用 ML Kit。
@@ -252,8 +264,14 @@ void main() {
       ];
       final edgeKnown = await _firstTwoColorKnown(detector, path, edgeCandidates);
       final blobKnown = await _firstTwoColorKnown(detector, path, blobCandidates);
-      if (edgeKnown) edgeColorKnown++;
-      if (blobKnown) blobColorKnown++;
+      if (edgeKnown) {
+        edgeColorKnown++;
+        if (edge.length >= 2) edgeColorKnownTwoPlus++;
+      }
+      if (blobKnown) {
+        blobColorKnown++;
+        if (blob.length >= 2) blobColorKnownTwoPlus++;
+      }
 
       // 贴合度：polygon 面积 / minAreaRect 面积；矩形法固定 1.0。
       for (final r in blob) {
@@ -271,6 +289,7 @@ void main() {
       rows.add(
           '| ${file.uri.pathSegments.last} | $dataset | ${edge.length} | '
           '${edge.length >= 2} | $edgePaired | $edgeKnown | '
+          '${blobRaw.length} | ${blobRaw.length >= 2} | '
           '${blob.length} | ${blob.length >= 2} | $blobPaired | $blobKnown |');
     }
 
@@ -282,23 +301,36 @@ void main() {
       ..writeln()
       ..writeln('样本数：$total（CAP51 + REAL18）')
       ..writeln()
-      ..writeln('| 指标 | 矩形法 edgeRegions | 色块法 colorBlobRegions |')
-      ..writeln('| --- | --- | --- |')
-      ..writeln('| 候选总数 | $edgeTotal | $blobTotal |')
+      ..writeln('> 口径说明：`edgeRegions` 与 `色块法（原始）` 均为原始候选；')
+      ..writeln('> `色块法（过滤）` 为 `applyPairFilter: true` 的生产返回，'
+          '已做成对唯一性过滤与 `maxCandidates` 截断。')
+      ..writeln('> 成对与取色指标均使用过滤后的色块候选（locator 实际可用口径）；'
+          '原始色块只报告候选数。')
+      ..writeln()
+      ..writeln('| 指标 | 矩形法 edgeRegions（原始） '
+          '| 色块法（原始，applyPairFilter:false） '
+          '| 色块法（过滤，applyPairFilter:true） |')
+      ..writeln('| --- | --- | --- | --- |')
+      ..writeln('| 候选总数 | $edgeTotal | $blobRawTotal | $blobTotal |')
       ..writeln('| 候选 >=2 的图片 | ${_pct(edgeTwoPlus, total)} | '
-          '${_pct(blobTwoPlus, total)} |')
-      ..writeln('| 几何可成对图片 | ${_pct(edgePairFound, total)} | '
+          '${_pct(blobRawTwoPlus, total)} | ${_pct(blobTwoPlus, total)} |')
+      ..writeln('| 几何可成对图片 | ${_pct(edgePairFound, total)} | — | '
           '${_pct(blobPairFound, total)} |')
-      ..writeln('| 前两块底色+字色均已知 | ${_pct(edgeColorKnown, total)} | '
+      ..writeln('| 双色已知 | ${_pct(edgeColorKnown, total)} | — | '
           '${_pct(blobColorKnown, total)} |')
-      ..writeln('| polygon/minAreaRect 面积比均值 | 1.000 '
+      ..writeln('| 双色已知（>=2 条件） '
+          '| ${_pctRate(edgeColorKnownTwoPlus, edgeTwoPlus)} | — '
+          '| ${_pctRate(blobColorKnownTwoPlus, blobTwoPlus)} |')
+      ..writeln('| polygon/minAreaRect 面积比均值 | 1.000 | — '
           '| ${blobFitMean.toStringAsFixed(3)} |')
       ..writeln()
       ..writeln('## 逐图明细')
       ..writeln()
       ..writeln('| 图片 | 数据集 | edge候选 | edge>=2 | edge成对 | edge双色已知 '
-          '| blob候选 | blob>=2 | blob成对 | blob双色已知 |')
-      ..writeln('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
+          '| blob原始候选 | blob原始>=2 | blob过滤候选 | blob过滤>=2 '
+          '| blob成对 | blob过滤双色已知 |')
+      ..writeln('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- '
+          '| --- | --- |')
       ..writeln(rows.join('\n'))
       ..writeln()
       ..writeln('叠加图目录：`${outRoot.path}\\overlays`（共 ${overlayPaths.length} 张）');
@@ -315,8 +347,12 @@ void main() {
     // 仅断言不变量：候选数非负，计数不超过样本数，指标为有限值。
     expect(edgeTotal, greaterThanOrEqualTo(0));
     expect(blobTotal, greaterThanOrEqualTo(0));
+    expect(blobRawTotal, greaterThanOrEqualTo(blobTotal));
     expect(edgeTwoPlus, lessThanOrEqualTo(total));
     expect(blobTwoPlus, lessThanOrEqualTo(total));
+    expect(blobRawTwoPlus, greaterThanOrEqualTo(blobTwoPlus));
+    expect(edgeColorKnownTwoPlus, lessThanOrEqualTo(edgeTwoPlus));
+    expect(blobColorKnownTwoPlus, lessThanOrEqualTo(blobTwoPlus));
     expect(blobFitMean.isFinite, isTrue);
     expect(mdFile.existsSync(), isTrue);
   },
