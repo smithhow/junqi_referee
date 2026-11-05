@@ -43,7 +43,8 @@ class BlobRegion {
 
 /// 无预设颜色名的色块提取：k-means 颜色聚类 → 每簇连通域 → 凸包 → 近似四边形。
 ///
-/// 本任务先返回所有通过几何门槛的块，暂不做成对过滤（Task 2 才加）。
+/// 几何门槛之后做成对唯一性过滤（剔除手指/背景/孤立块），
+/// 再按面积降序最多返回 [maxCandidates] 个候选。
 List<BlobRegion> colorBlobRegions(
   Uint8List rgba,
   int w,
@@ -92,9 +93,45 @@ List<BlobRegion> colorBlobRegions(
         maxAspect, simplifyFrac, minQuadAreaRatio));
   }
 
-  out.sort((a, b) => b.area.compareTo(a.area));
-  // maxCandidates 留给 Task 2 在成对/唯一性过滤后使用；Task 1 返回全部有效块。
-  return out;
+  // 成对唯一性过滤：只保留存在同伙的块。
+  final paired = <BlobRegion>[
+    for (var i = 0; i < out.length; i++)
+      if (_hasPartner(i, out)) out[i],
+  ];
+  paired.sort((a, b) => b.area.compareTo(a.area));
+  // 按面积降序最多保留 maxCandidates 个候选。
+  if (paired.length > maxCandidates) {
+    return paired.sublist(0, math.max(0, maxCandidates));
+  }
+  return paired;
+}
+
+/// 两个块外接矩形之间的最近距离；重叠时返回 0。
+double _bboxGap(BlobRegion a, BlobRegion b) {
+  final dx = math.max(0, math.max(a.minX - b.maxX, b.minX - a.maxX));
+  final dy = math.max(0, math.max(a.minY - b.maxY, b.minY - a.maxY));
+  return math.sqrt(dx * dx + dy * dy);
+}
+
+/// 判断第 [i] 个块是否存在配对块（用于剔除手指/背景/孤立块）。
+///
+/// 配对条件：面积比 >= 1/1.3、长宽比差 <= 0.4、外接矩形间距 < 10、
+/// 颜色簇不同、近似多边形顶点数差 <= 2。
+bool _hasPartner(int i, List<BlobRegion> all) {
+  final a = all[i];
+  for (var j = 0; j < all.length; j++) {
+    if (j == i) continue;
+    final b = all[j];
+    if (a.colorCluster == b.colorCluster) continue;
+    final minArea = math.min(a.area, b.area);
+    final maxArea = math.max(a.area, b.area);
+    if (minArea / maxArea < 1 / 1.3) continue;
+    if ((a.aspect - b.aspect).abs() > 0.4) continue;
+    if (_bboxGap(a, b) >= 10) continue;
+    if ((a.vertexCount - b.vertexCount).abs() > 2) continue;
+    return true;
+  }
+  return false;
 }
 
 /// 确定性 k-means 初始化。

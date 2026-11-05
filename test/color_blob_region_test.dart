@@ -29,13 +29,23 @@ Uint8List _sixBlobs({int w = 640, int h = 480}) {
     (220, 30, 40),
     (150, 90, 40),
   ];
+  // Task 2 起需要成对才保留：改为 3 对相邻块（水平间距 9px），
+  // 三对面积不同，用于验证成对过滤后的面积降序截断。
   const origins = <(int, int)>[
-    (50, 100),
-    (250, 100),
-    (450, 100),
-    (50, 300),
-    (250, 300),
-    (450, 300),
+    (80, 60),
+    (208, 60),
+    (80, 180),
+    (188, 180),
+    (80, 300),
+    (168, 300),
+  ];
+  const sizes = <(int, int)>[
+    (120, 72),
+    (120, 72),
+    (100, 60),
+    (100, 60),
+    (80, 48),
+    (80, 48),
   ];
   final rgba = Uint8List(w * h * 4);
   for (var y = 0; y < h; y++) {
@@ -43,7 +53,10 @@ Uint8List _sixBlobs({int w = 640, int h = 480}) {
       var r = 120, g = 120, b = 120;
       for (var i = 0; i < colors.length; i++) {
         final ox = origins[i].$1, oy = origins[i].$2;
-        if (x >= ox && x < ox + 100 && y >= oy && y < oy + 60) {
+        if (x >= ox &&
+            x < ox + sizes[i].$1 &&
+            y >= oy &&
+            y < oy + sizes[i].$2) {
           r = colors[i].$1;
           g = colors[i].$2;
           b = colors[i].$3;
@@ -71,6 +84,12 @@ Uint8List _chainedBlobs({int w = 640, int h = 480}) {
     (280, 180),
     (480, 180),
   ];
+  // Task 2 成对过滤需要不同颜色簇的同伙；给每个链式块下方放一个配对块。
+  const partnerColors = <(int, int, int)>[
+    (30, 30, 180),
+    (30, 170, 60),
+    (220, 30, 40),
+  ];
   final rgba = Uint8List(w * h * 4);
   for (var y = 0; y < h; y++) {
     for (var x = 0; x < w; x++) {
@@ -83,6 +102,48 @@ Uint8List _chainedBlobs({int w = 640, int h = 480}) {
           b = colors[i].$3;
           break;
         }
+        if (x >= ox && x < ox + 80 && y >= 248 && y < 308) {
+          r = partnerColors[i].$1;
+          g = partnerColors[i].$2;
+          b = partnerColors[i].$3;
+          break;
+        }
+      }
+      final o = (y * w + x) * 4;
+      rgba[o] = r;
+      rgba[o + 1] = g;
+      rgba[o + 2] = b;
+      rgba[o + 3] = 255;
+    }
+  }
+  return rgba;
+}
+
+Uint8List _withIsolatedBlob({int w = 640, int h = 480}) {
+  final rgba = _twoBlobs(w: w, h: h);
+  // 左下角一个 100x100 肤色方块：面积在带内、近似四边形，但没有同伙
+  for (var y = 360; y < 460; y++) {
+    for (var x = 20; x < 120; x++) {
+      final o = (y * w + x) * 4;
+      rgba[o] = 200;
+      rgba[o + 1] = 150;
+      rgba[o + 2] = 120;
+      rgba[o + 3] = 255;
+    }
+  }
+  return rgba;
+}
+
+Uint8List _twoDifferentArea({int w = 640, int h = 480}) {
+  final rgba = Uint8List(w * h * 4);
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      var r = 120, g = 120, b = 120;
+      if (y >= 150 && y <= 330 && x >= 80 && x <= 320) {
+        r = 230; g = 140; b = 20; // 240x180
+      }
+      if (y >= 150 && y <= 250 && x > 320 && x <= 560) {
+        r = 110; g = 60; b = 200; // 240x100，面积比 1.8
       }
       final o = (y * w + x) * 4;
       rgba[o] = r;
@@ -107,17 +168,61 @@ void main() {
     }
   });
 
-  test('超过 maxCandidates 时 Task 1 仍返回全部有效块', () {
+  test('超过 maxCandidates 时按面积降序保留 5 块', () {
     const w = 640, h = 480;
     final regions =
         colorBlobRegions(_sixBlobs(w: w, h: h), w, h, k: 8);
-    expect(regions.length, 6);
+    expect(regions.length, 5);
+    // 按面积降序：最小的一对（80x48）只保留一个，其余均较大。
+    for (var i = 1; i < regions.length; i++) {
+      expect(regions[i - 1].area, greaterThanOrEqualTo(regions[i].area));
+    }
+    expect(regions.where((r) => r.area <= 4000).length, 1);
   });
 
-  test('链式合并后 colorCluster 取组内最小簇 id', () {
+  test('孤立块（手指）被剔除，只留成对的两块', () {
     const w = 640, h = 480;
-    final regions = colorBlobRegions(_chainedBlobs(w: w, h: h), w, h);
-    expect(regions.length, 3);
-    expect(regions.map((r) => r.colorCluster).toSet(), {1});
+    final regions = colorBlobRegions(_withIsolatedBlob(w: w, h: h), w, h);
+    expect(regions.length, 2);
+  });
+
+  test('面积比>1.3 的两块不配对 -> 空', () {
+    const w = 640, h = 480;
+    final regions = colorBlobRegions(_twoDifferentArea(w: w, h: h), w, h);
+    expect(regions, isEmpty);
+  });
+
+  test('间距 50px 的两块不配对 -> 空', () {
+    const w = 640, h = 480;
+    final rgba = _twoBlobs(w: w, h: h);
+    // 把右块整体右移 50px（先清空再重绘）
+    for (var y = 0; y < h; y++) {
+      for (var x = 0; x < w; x++) {
+        final o = (y * w + x) * 4;
+        if (x > 320 && y >= 150 && y <= 330) {
+          rgba[o] = 120;
+          rgba[o + 1] = 120;
+          rgba[o + 2] = 120;
+        }
+        if (y >= 150 && y <= 330 && x >= 371 && x <= 611) {
+          rgba[o] = 110;
+          rgba[o + 1] = 60;
+          rgba[o + 2] = 200;
+        }
+      }
+    }
+    final regions = colorBlobRegions(rgba, w, h);
+    expect(regions, isEmpty);
+  });
+
+  test('链式合并后三块共享同一 colorCluster', () {
+    const w = 640, h = 480;
+    final regions = colorBlobRegions(_chainedBlobs(w: w, h: h), w, h,
+        k: 8, maxCandidates: 6);
+    expect(regions.length, 6);
+    // 上方三块来自链式合并的同一颜色簇；下方三块为各自不同色的配对块。
+    final chain = regions.where((r) => r.minY < 240).toList();
+    expect(chain.length, 3);
+    expect(chain.map((r) => r.colorCluster).toSet().length, 1);
   });
 }
