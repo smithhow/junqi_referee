@@ -8,6 +8,7 @@ import '../models/rank.dart';
 import '../utils/char_knowledge.dart';
 import '../utils/rank_mapping.dart';
 import '../utils/rank_voting.dart';
+import 'color_blob_region.dart';
 import 'color_classifier.dart';
 import 'line_detector.dart';
 import 'ocr_service.dart';
@@ -1613,6 +1614,14 @@ const int kWorkingLongSide = 480;
 /// 区域四边形主路径关闭，[PieceLocator.locate] 不再产出任何棋子。
 const bool kUseRegionQuads = true;
 
+/// 色块凸包实验开关：编译期默认关闭，主线仍走 [edgeRegions] 边缘路径。
+/// 通过 `--dart-define=USE_COLOR_BLOB_HULL=true` 启用；测试可改
+/// [debugUseColorBlobHull] 单独验证。
+const bool kUseColorBlobHull = bool.fromEnvironment('USE_COLOR_BLOB_HULL');
+
+/// 运行期可变开关，初值取自 [kUseColorBlobHull]。
+bool debugUseColorBlobHull = kUseColorBlobHull;
+
 class PieceLocator {
   PieceLocator({required OcrService ocr, required void Function(String) log})
     : _ocr = ocr,
@@ -1700,7 +1709,13 @@ class PieceLocator {
 
     // 【主路径】边缘区域四边形：先聚出块状区域，再挑最像同一颗棋子的一对。
     if (kUseRegionQuads) {
-      final regions = edgeRegions(rgba, w, h);
+      // 实验分支：色块凸包最小外接矩形；默认关闭，仍走边缘区域。
+      final regions = debugUseColorBlobHull
+          ? colorBlobRegions(rgba, w, h)
+                .map((b) => RegionQuad(b.minAreaRect, b.area, b.aspect,
+                    b.minX, b.minY, b.maxX, b.maxY))
+                .toList()
+          : edgeRegions(rgba, w, h);
       // 按 RegionQuad 实例缓存确认结果（含 null）：配对校验与最终取值共用
       // 同一次 OCR，避免胜出的一对被重复识别两遍；也避免同一区域被反复扫描。
       final confirmedCache = <RegionQuad, LocatedPiece?>{};
