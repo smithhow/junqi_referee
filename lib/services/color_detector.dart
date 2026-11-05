@@ -2203,7 +2203,11 @@ class ColorDetector {
             ColorClassifier.hueDistance(hsv.h, bgHsv.h) > 40.0;
         final brightNeutral = hsv.s < 0.18 && hsv.v > 0.6;
         final darker = hsv.v < bgHsv.v - 0.15 && hsv.s > 0.2;
-        if (hueHit || brightNeutral || darker) text.add(hsv);
+        // 近中性暗色（黑字）。black ink 的 s≈0，既不够 hueHit（s>0.25），
+        // 也不够 darker（s>0.2），旧逻辑会把它整体丢掉，导致 textN=0 →
+        // 直读失败 → 整颗棋子 unknown（黄底黑字工兵/地雷）。
+        final darkNeutral = hsv.v < bgHsv.v - 0.15 && hsv.s <= 0.20;
+        if (hueHit || brightNeutral || darker || darkNeutral) text.add(hsv);
       }
     }
     // Glare/text separation: if the glyph is chromatic (e.g. green on yellow),
