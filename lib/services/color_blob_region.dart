@@ -66,13 +66,10 @@ List<BlobRegion> colorBlobRegions(
   final labels = _assignLabels(rgba, n, centroids);
   final remap = _mergeCentroids(centroids);
 
-  // 按 remap 归一化标签：同一簇统一取较小簇 id。
+  // 按 remap 归一化标签：同一连通分量统一取最小簇 id。
   final clusterCount = centroids.length ~/ 3;
-  var maxLabel = 0;
   for (var i = 0; i < n; i++) {
-    final l = remap[labels[i]];
-    labels[i] = l;
-    if (l > maxLabel) maxLabel = l;
+    labels[i] = remap[labels[i]];
   }
 
   final minArea = (n * minAreaFrac).round();
@@ -96,9 +93,7 @@ List<BlobRegion> colorBlobRegions(
   }
 
   out.sort((a, b) => b.area.compareTo(a.area));
-  if (maxCandidates > 0 && out.length > maxCandidates) {
-    return out.sublist(0, maxCandidates);
-  }
+  // maxCandidates 留给 Task 2 在成对/唯一性过滤后使用；Task 1 返回全部有效块。
   return out;
 }
 
@@ -263,10 +258,36 @@ Uint8List _assignLabels(Uint8List rgba, int n, List<double> centroids) {
   return labels;
 }
 
-/// 合并欧氏距离 < [_kMergeDist] 的质心；标签取较小的簇 id（传递闭包）。
+/// 合并欧氏距离 < [_kMergeDist] 的质心；并查集求连通分量，标签取最小簇 id。
 List<int> _mergeCentroids(List<double> centroids) {
   final m = centroids.length ~/ 3;
-  final remap = List<int>.generate(m, (i) => i);
+  final parent = List<int>.generate(m, (i) => i);
+
+  int find(int x) {
+    var root = x;
+    while (parent[root] != root) {
+      root = parent[root];
+    }
+    while (parent[x] != x) {
+      final next = parent[x];
+      parent[x] = root;
+      x = next;
+    }
+    return root;
+  }
+
+  void union(int a, int b) {
+    final ra = find(a);
+    final rb = find(b);
+    if (ra == rb) return;
+    // 代表始终取较小 id，保证合并后标签最小。
+    if (ra < rb) {
+      parent[rb] = ra;
+    } else {
+      parent[ra] = rb;
+    }
+  }
+
   final limit = _kMergeDist * _kMergeDist;
   for (var i = 0; i < m; i++) {
     for (var j = i + 1; j < m; j++) {
@@ -274,16 +295,12 @@ List<int> _mergeCentroids(List<double> centroids) {
       final dg = centroids[i * 3 + 1] - centroids[j * 3 + 1];
       final db = centroids[i * 3 + 2] - centroids[j * 3 + 2];
       if (dr * dr + dg * dg + db * db < limit) {
-        final target = remap[i];
-        final from = remap[j];
-        if (target == from) continue;
-        for (var t = 0; t < m; t++) {
-          if (remap[t] == from) remap[t] = target;
-        }
+        union(i, j);
       }
     }
   }
-  return remap;
+
+  return List<int>.generate(m, find);
 }
 
 /// 3×3 闭运算：先膨胀后腐蚀，画面边界外按 0 处理。
@@ -420,7 +437,7 @@ List<BlobRegion> _regionsForCluster(
     final mx = sides.reduce(math.max);
     if (mn <= 0) continue;
     final aspect = mx / mn;
-    if (aspect < 1.0 || aspect > maxAspect) continue;
+    if (aspect > maxAspect) continue;
 
     final cen = _centroid(poly);
     if (cen.$1 < 0.05 * w ||
