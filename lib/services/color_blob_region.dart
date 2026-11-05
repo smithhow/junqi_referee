@@ -1,0 +1,630 @@
+// 颜色色块 / 凸包对照实验（Task 1）。
+//
+// 说明：本文件是实验分支的独立实现，不改动主线。
+// 其中 _convexHull / _minAreaRect / _d2 / _centroid / _pointInPoly 复制自
+// lib/services/region_quad.dart 的私有实现；_perimeter / _area /
+// _simplifyClosed / _dp / _dpRec 为该实验补齐的几何辅助函数。
+
+import 'dart:math' as math;
+import 'dart:typed_data';
+
+/// 聚类质心合并阈值（RGB 欧氏距离）。
+const double _kMergeDist = 12.0;
+
+/// k-means 最大迭代次数。
+const int _kMaxIter = 12;
+
+/// 质心移动量（灰阶）小于该值时提前收敛。
+const double _kMoveEps = 1.5;
+
+class BlobRegion {
+  /// 4~6 顶点，工作坐标。
+  final List<(double, double)> polygon;
+
+  /// 4 顶点，工作坐标。
+  final List<(double, double)> minAreaRect;
+
+  /// 连通域像素数。
+  final int area;
+
+  /// minAreaRect 长边/短边。
+  final double aspect;
+
+  final int minX, minY, maxX, maxY;
+
+  /// 该块所属的颜色聚类编号。
+  final int colorCluster;
+
+  BlobRegion(this.polygon, this.minAreaRect, this.area, this.aspect,
+      this.minX, this.minY, this.maxX, this.maxY, this.colorCluster);
+
+  int get vertexCount => polygon.length;
+}
+
+/// 无预设颜色名的色块提取：k-means 颜色聚类 → 每簇连通域 → 凸包 → 近似四边形。
+///
+/// 本任务先返回所有通过几何门槛的块，暂不做成对过滤（Task 2 才加）。
+List<BlobRegion> colorBlobRegions(
+  Uint8List rgba,
+  int w,
+  int h, {
+  int k = 6,
+  double minAreaFrac = 0.008,
+  double maxAreaFrac = 0.20,
+  double maxAspect = 2.6,
+  double simplifyFrac = 0.04,
+  double minQuadAreaRatio = 0.85,
+  int maxCandidates = 5,
+}) {
+  final n = w * h;
+  if (n <= 0) return const [];
+
+  final centroids = _initCentroids(rgba, n, math.max(1, k));
+  if (centroids.isEmpty) return const [];
+  _kmeans(rgba, n, centroids);
+
+  final labels = _assignLabels(rgba, n, centroids);
+  final remap = _mergeCentroids(centroids);
+
+  // 按 remap 归一化标签：同一簇统一取较小簇 id。
+  final clusterCount = centroids.length ~/ 3;
+  var maxLabel = 0;
+  for (var i = 0; i < n; i++) {
+    final l = remap[labels[i]];
+    labels[i] = l;
+    if (l > maxLabel) maxLabel = l;
+  }
+
+  final minArea = (n * minAreaFrac).round();
+  final maxArea = (n * maxAreaFrac).round();
+  final out = <BlobRegion>[];
+
+  for (var c = 0; c < clusterCount; c++) {
+    if (remap[c] != c) continue; // 仅处理合并后的代表簇
+    final mask = Uint8List(n);
+    var any = false;
+    for (var i = 0; i < n; i++) {
+      if (labels[i] == c) {
+        mask[i] = 1;
+        any = true;
+      }
+    }
+    if (!any) continue;
+    final closed = _close3x3(mask, w, h);
+    out.addAll(_regionsForCluster(closed, w, h, c, minArea, maxArea,
+        maxAspect, simplifyFrac, minQuadAreaRatio));
+  }
+
+  out.sort((a, b) => b.area.compareTo(a.area));
+  if (maxCandidates > 0 && out.length > maxCandidates) {
+    return out.sublist(0, maxCandidates);
+  }
+  return out;
+}
+
+/// 确定性 k-means 初始化。
+///
+/// 首个质心取全图像素中最接近均值颜色的像素；后续质心取“到已选质心最小距离”
+/// 最大的像素（farthest-point）；当最小距离为 0 时提前停止。
+List<double> _initCentroids(Uint8List rgba, int n, int k) {
+  var mr = 0.0, mg = 0.0, mb = 0.0;
+  for (var i = 0; i < n; i++) {
+    final o = i * 4;
+    mr += rgba[o];
+    mg += rgba[o + 1];
+    mb += rgba[o + 2];
+  }
+  mr /= n;
+  mg /= n;
+  mb /= n;
+
+  var bestIdx = 0;
+  var bestD = double.infinity;
+  for (var i = 0; i < n; i++) {
+    final o = i * 4;
+    final dr = rgba[o] - mr;
+    final dg = rgba[o + 1] - mg;
+    final db = rgba[o + 2] - mb;
+    final d = dr * dr + dg * dg + db * db;
+    if (d < bestD) {
+      bestD = d;
+      bestIdx = i;
+    }
+  }
+
+  final centroids = <double>[];
+  final o0 = bestIdx * 4;
+  centroids.addAll([
+    rgba[o0].toDouble(),
+    rgba[o0 + 1].toDouble(),
+    rgba[o0 + 2].toDouble(),
+  ]);
+
+  final minD = Float64List(n)..fillRange(0, n, double.infinity);
+  _updateMinDist(minD, rgba, n, centroids, 0);
+
+  var m = 1;
+  while (m < k) {
+    var farIdx = -1;
+    var farD = 0.0;
+    for (var i = 0; i < n; i++) {
+      if (minD[i] > farD) {
+        farD = minD[i];
+        farIdx = i;
+      }
+    }
+    if (farIdx < 0 || farD <= 0) break; // 距离为 0：所有像素已被覆盖
+    final o = farIdx * 4;
+    centroids.addAll([
+      rgba[o].toDouble(),
+      rgba[o + 1].toDouble(),
+      rgba[o + 2].toDouble(),
+    ]);
+    _updateMinDist(minD, rgba, n, centroids, m);
+    m++;
+  }
+  return centroids;
+}
+
+/// 用第 [ci] 个质心更新每个像素到已选质心的最小平方距离。
+void _updateMinDist(
+    Float64List minD, Uint8List rgba, int n, List<double> centroids, int ci) {
+  final cr = centroids[ci * 3];
+  final cg = centroids[ci * 3 + 1];
+  final cb = centroids[ci * 3 + 2];
+  for (var i = 0; i < n; i++) {
+    final o = i * 4;
+    final dr = rgba[o] - cr;
+    final dg = rgba[o + 1] - cg;
+    final db = rgba[o + 2] - cb;
+    final d = dr * dr + dg * dg + db * db;
+    if (d < minD[i]) minD[i] = d;
+  }
+}
+
+/// 迭代重心更新，最多 [_kMaxIter] 次；质心移动 < [_kMoveEps] 灰阶提前停止。
+void _kmeans(Uint8List rgba, int n, List<double> centroids) {
+  final m = centroids.length ~/ 3;
+  final sumR = Float64List(m);
+  final sumG = Float64List(m);
+  final sumB = Float64List(m);
+  final counts = Int32List(m);
+
+  for (var iter = 0; iter < _kMaxIter; iter++) {
+    sumR.fillRange(0, m, 0);
+    sumG.fillRange(0, m, 0);
+    sumB.fillRange(0, m, 0);
+    counts.fillRange(0, m, 0);
+
+    for (var i = 0; i < n; i++) {
+      final o = i * 4;
+      final r = rgba[o].toDouble();
+      final g = rgba[o + 1].toDouble();
+      final b = rgba[o + 2].toDouble();
+      var best = 0;
+      var bestD = double.infinity;
+      for (var c = 0; c < m; c++) {
+        final dr = r - centroids[c * 3];
+        final dg = g - centroids[c * 3 + 1];
+        final db = b - centroids[c * 3 + 2];
+        final d = dr * dr + dg * dg + db * db;
+        if (d < bestD) {
+          bestD = d;
+          best = c;
+        }
+      }
+      sumR[best] += r;
+      sumG[best] += g;
+      sumB[best] += b;
+      counts[best]++;
+    }
+
+    var maxMove = 0.0;
+    for (var c = 0; c < m; c++) {
+      if (counts[c] == 0) continue;
+      final nr = sumR[c] / counts[c];
+      final ng = sumG[c] / counts[c];
+      final nb = sumB[c] / counts[c];
+      final dr = nr - centroids[c * 3];
+      final dg = ng - centroids[c * 3 + 1];
+      final db = nb - centroids[c * 3 + 2];
+      final mv = math.sqrt(dr * dr + dg * dg + db * db);
+      if (mv > maxMove) maxMove = mv;
+      centroids[c * 3] = nr;
+      centroids[c * 3 + 1] = ng;
+      centroids[c * 3 + 2] = nb;
+    }
+    if (maxMove < _kMoveEps) break;
+  }
+}
+
+Uint8List _assignLabels(Uint8List rgba, int n, List<double> centroids) {
+  final m = centroids.length ~/ 3;
+  final labels = Uint8List(n);
+  for (var i = 0; i < n; i++) {
+    final o = i * 4;
+    final r = rgba[o].toDouble();
+    final g = rgba[o + 1].toDouble();
+    final b = rgba[o + 2].toDouble();
+    var best = 0;
+    var bestD = double.infinity;
+    for (var c = 0; c < m; c++) {
+      final dr = r - centroids[c * 3];
+      final dg = g - centroids[c * 3 + 1];
+      final db = b - centroids[c * 3 + 2];
+      final d = dr * dr + dg * dg + db * db;
+      if (d < bestD) {
+        bestD = d;
+        best = c;
+      }
+    }
+    labels[i] = best;
+  }
+  return labels;
+}
+
+/// 合并欧氏距离 < [_kMergeDist] 的质心；标签取较小的簇 id（传递闭包）。
+List<int> _mergeCentroids(List<double> centroids) {
+  final m = centroids.length ~/ 3;
+  final remap = List<int>.generate(m, (i) => i);
+  final limit = _kMergeDist * _kMergeDist;
+  for (var i = 0; i < m; i++) {
+    for (var j = i + 1; j < m; j++) {
+      final dr = centroids[i * 3] - centroids[j * 3];
+      final dg = centroids[i * 3 + 1] - centroids[j * 3 + 1];
+      final db = centroids[i * 3 + 2] - centroids[j * 3 + 2];
+      if (dr * dr + dg * dg + db * db < limit) {
+        final target = remap[i];
+        final from = remap[j];
+        if (target == from) continue;
+        for (var t = 0; t < m; t++) {
+          if (remap[t] == from) remap[t] = target;
+        }
+      }
+    }
+  }
+  return remap;
+}
+
+/// 3×3 闭运算：先膨胀后腐蚀，画面边界外按 0 处理。
+Uint8List _close3x3(Uint8List src, int w, int h) {
+  return _erode3(_dilate3(src, w, h), w, h);
+}
+
+Uint8List _dilate3(Uint8List src, int w, int h) {
+  final dst = Uint8List(w * h);
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      var on = false;
+      for (var dy = -1; dy <= 1 && !on; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+          final xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          if (src[yy * w + xx] != 0) {
+            on = true;
+            break;
+          }
+        }
+      }
+      dst[y * w + x] = on ? 1 : 0;
+    }
+  }
+  return dst;
+}
+
+Uint8List _erode3(Uint8List src, int w, int h) {
+  final dst = Uint8List(w * h);
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      var on = true;
+      for (var dy = -1; dy <= 1 && on; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+          final xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) {
+            on = false;
+            break;
+          }
+          if (src[yy * w + xx] == 0) {
+            on = false;
+            break;
+          }
+        }
+      }
+      dst[y * w + x] = on ? 1 : 0;
+    }
+  }
+  return dst;
+}
+
+/// 对单簇闭运算后的 mask 做 8 邻域连通域提取 + 几何门槛过滤。
+List<BlobRegion> _regionsForCluster(
+  Uint8List closed,
+  int w,
+  int h,
+  int cluster,
+  int minArea,
+  int maxArea,
+  double maxAspect,
+  double simplifyFrac,
+  double minQuadAreaRatio,
+) {
+  final n = w * h;
+  final visited = Uint8List(n);
+  final queue = Int32List(n);
+  final out = <BlobRegion>[];
+
+  for (var start = 0; start < n; start++) {
+    if (closed[start] == 0 || visited[start] != 0) continue;
+    visited[start] = 1;
+    var qh = 0, qt = 0;
+    queue[qt++] = start;
+
+    var compSize = 0;
+    var tooBig = false;
+    var minX = w, minY = h, maxX = -1, maxY = -1;
+    final boundary = <(double, double)>[];
+
+    while (qh < qt) {
+      final idx = queue[qh++];
+      compSize++;
+      final x = idx % w, y = idx ~/ w;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (compSize > maxArea) tooBig = true;
+
+      var isBoundary = (x == 0 || y == 0 || x == w - 1 || y == h - 1);
+      for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+          if (dx == 0 && dy == 0) continue;
+          final xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) {
+            isBoundary = true;
+            continue;
+          }
+          final ni = yy * w + xx;
+          if (closed[ni] == 0) {
+            isBoundary = true;
+          } else if (visited[ni] == 0) {
+            visited[ni] = 1;
+            queue[qt++] = ni;
+          }
+        }
+      }
+      if (isBoundary && !tooBig) {
+        boundary.add((x.toDouble(), y.toDouble()));
+      }
+    }
+
+    if (tooBig || compSize < minArea || compSize > maxArea) continue;
+    if (boundary.length < 4) continue;
+
+    final hull = _convexHull(boundary);
+    if (hull.length < 3) continue;
+
+    final poly = _simplifyClosed(hull, simplifyFrac * _perimeter(hull));
+    if (poly.length < 4 || poly.length > 6) continue;
+
+    final rect = _minAreaRect(hull);
+    if (rect.length != 4) continue;
+    final rectArea = _area(rect);
+    if (rectArea <= 0) continue;
+    if (_area(poly) / rectArea < minQuadAreaRatio) continue;
+
+    final sides = <double>[
+      for (var i = 0; i < 4; i++)
+        math.sqrt(_d2(rect[i], rect[(i + 1) % 4])),
+    ];
+    final mn = sides.reduce(math.min);
+    final mx = sides.reduce(math.max);
+    if (mn <= 0) continue;
+    final aspect = mx / mn;
+    if (aspect < 1.0 || aspect > maxAspect) continue;
+
+    final cen = _centroid(poly);
+    if (cen.$1 < 0.05 * w ||
+        cen.$1 > 0.95 * w ||
+        cen.$2 < 0.05 * h ||
+        cen.$2 > 0.95 * h) {
+      continue;
+    }
+
+    out.add(BlobRegion(
+        poly, rect, compSize, aspect, minX, minY, maxX, maxY, cluster));
+  }
+  return out;
+}
+
+// ---- 以下几何辅助函数复制/补齐自 region_quad.dart 的私有实现 ----
+
+List<(double, double)> _convexHull(List<(double, double)> pts) {
+  final p = [...pts]
+    ..sort((a, b) =>
+        a.$1 != b.$1 ? a.$1.compareTo(b.$1) : a.$2.compareTo(b.$2));
+  if (p.length < 3) return p;
+  double cross((double, double) o, (double, double) a, (double, double) b) =>
+      (a.$1 - o.$1) * (b.$2 - o.$2) - (a.$2 - o.$2) * (b.$1 - o.$1);
+  final lower = <(double, double)>[];
+  for (final q in p) {
+    while (lower.length >= 2 &&
+        cross(lower[lower.length - 2], lower.last, q) <= 0) {
+      lower.removeLast();
+    }
+    lower.add(q);
+  }
+  final upper = <(double, double)>[];
+  for (final q in p.reversed) {
+    while (upper.length >= 2 &&
+        cross(upper[upper.length - 2], upper.last, q) <= 0) {
+      upper.removeLast();
+    }
+    upper.add(q);
+  }
+  lower.removeLast();
+  upper.removeLast();
+  return [...lower, ...upper];
+}
+
+List<(double, double)> _minAreaRect(List<(double, double)> hull) {
+  if (hull.length < 3) return hull;
+  var bestArea = double.infinity;
+  var best = <(double, double)>[];
+  for (var i = 0; i < hull.length; i++) {
+    final a = hull[i], b = hull[(i + 1) % hull.length];
+    final ang = math.atan2(b.$2 - a.$2, b.$1 - a.$1);
+    final ca = math.cos(ang), sa = math.sin(ang);
+    var minX = double.infinity, minY = double.infinity;
+    var maxX = -double.infinity, maxY = -double.infinity;
+    for (final p in hull) {
+      final x = p.$1 * ca + p.$2 * sa;
+      final y = -p.$1 * sa + p.$2 * ca;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    final ar = (maxX - minX) * (maxY - minY);
+    if (ar < bestArea) {
+      bestArea = ar;
+      (double, double) back(double x, double y) =>
+          (x * ca - y * sa, x * sa + y * ca);
+      best = [
+        back(minX, minY),
+        back(maxX, minY),
+        back(maxX, maxY),
+        back(minX, maxY),
+      ];
+    }
+  }
+  return best;
+}
+
+double _d2((double, double) a, (double, double) b) {
+  final dx = a.$1 - b.$1, dy = a.$2 - b.$2;
+  return dx * dx + dy * dy;
+}
+
+(double, double) _centroid(List<(double, double)> q) {
+  var x = 0.0, y = 0.0;
+  for (final p in q) {
+    x += p.$1;
+    y += p.$2;
+  }
+  return (x / q.length, y / q.length);
+}
+
+// 保留以对齐 region_quad 的私有几何辅助，Task 2 成对过滤可能用到。
+// ignore: unused_element
+bool _pointInPoly((double, double) p, List<(double, double)> poly) {
+  var inside = false;
+  for (var i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    final xi = poly[i].$1, yi = poly[i].$2;
+    final xj = poly[j].$1, yj = poly[j].$2;
+    if (((yi > p.$2) != (yj > p.$2)) &&
+        (p.$1 < (xj - xi) * (p.$2 - yi) / (yj - yi) + xi)) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+/// 闭合多边形周长。
+double _perimeter(List<(double, double)> poly) {
+  if (poly.length < 2) return 0;
+  var sum = 0.0;
+  for (var i = 0; i < poly.length; i++) {
+    sum += math.sqrt(_d2(poly[i], poly[(i + 1) % poly.length]));
+  }
+  return sum;
+}
+
+/// 多边形面积（鞋带公式，取绝对值）。
+double _area(List<(double, double)> poly) {
+  if (poly.length < 3) return 0;
+  var a = 0.0;
+  for (var i = 0; i < poly.length; i++) {
+    final j = (i + 1) % poly.length;
+    a += poly[i].$1 * poly[j].$2 - poly[j].$1 * poly[i].$2;
+  }
+  return a.abs() / 2;
+}
+
+/// 闭合多边形 Douglas–Peucker 简化。
+///
+/// 先找相距最远的两点把环拆成两条链，分别 DP 后拼接。
+List<(double, double)> _simplifyClosed(
+    List<(double, double)> pts, double eps) {
+  final n = pts.length;
+  if (n <= 3) return [...pts];
+
+  var i0 = 0, i1 = 0;
+  var best = -1.0;
+  for (var i = 0; i < n; i++) {
+    for (var j = i + 1; j < n; j++) {
+      final d = _d2(pts[i], pts[j]);
+      if (d > best) {
+        best = d;
+        i0 = i;
+        i1 = j;
+      }
+    }
+  }
+
+  final chain1 = pts.sublist(i0, i1 + 1);
+  final chain2 = <(double, double)>[
+    ...pts.sublist(i1),
+    ...pts.sublist(0, i0 + 1),
+  ];
+  final s1 = _dp(chain1, eps);
+  final s2 = _dp(chain2, eps);
+
+  final out = <(double, double)>[...s1];
+  for (var i = 1; i < s2.length - 1; i++) {
+    out.add(s2[i]);
+  }
+  return out;
+}
+
+List<(double, double)> _dp(List<(double, double)> pts, double eps) {
+  final n = pts.length;
+  if (n < 3) return [...pts];
+  final keep = List<bool>.filled(n, false);
+  keep[0] = true;
+  keep[n - 1] = true;
+  _dpRec(pts, 0, n - 1, eps, keep);
+  final out = <(double, double)>[];
+  for (var i = 0; i < n; i++) {
+    if (keep[i]) out.add(pts[i]);
+  }
+  return out;
+}
+
+void _dpRec(List<(double, double)> pts, int first, int last, double eps,
+    List<bool> keep) {
+  if (last <= first + 1) return;
+  final a = pts[first], b = pts[last];
+  final dx = b.$1 - a.$1, dy = b.$2 - a.$2;
+  final len2 = dx * dx + dy * dy;
+
+  var maxD = -1.0;
+  var idx = -1;
+  for (var i = first + 1; i < last; i++) {
+    double d;
+    if (len2 == 0) {
+      d = math.sqrt(_d2(pts[i], a));
+    } else {
+      final cross = dx * (pts[i].$2 - a.$2) - dy * (pts[i].$1 - a.$1);
+      d = cross.abs() / math.sqrt(len2);
+    }
+    if (d > maxD) {
+      maxD = d;
+      idx = i;
+    }
+  }
+  if (maxD > eps && idx > first) {
+    keep[idx] = true;
+    _dpRec(pts, first, idx, eps, keep);
+    _dpRec(pts, idx, last, eps, keep);
+  }
+}
