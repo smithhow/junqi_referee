@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:junqi_referee/services/color_blob_region.dart';
@@ -157,6 +158,53 @@ Uint8List _twoDifferentArea({int w = 640, int h = 480}) {
   return rgba;
 }
 
+Uint8List _containedBlobPair({int w = 640, int h = 480}) {
+  final rgba = Uint8List(w * h * 4);
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      var r = 120, g = 120, b = 120;
+      // 左侧大块与右侧大块：同尺寸、相邻 9px，正常成为一对。
+      if (x >= 60 && x <= 259 && y >= 120 && y <= 299) {
+        r = 230; g = 140; b = 20;
+      }
+      if (x >= 268 && x <= 467 && y >= 120 && y <= 299) {
+        r = 110; g = 60; b = 200;
+      }
+      // 左侧大块内部的一对小块：若不做包含过滤，它们自身也能配对。
+      if (x >= 100 && x <= 149 && y >= 160 && y <= 209) {
+        r = 30; g = 170; b = 60;
+      }
+      if (x >= 158 && x <= 207 && y >= 160 && y <= 209) {
+        r = 220; g = 30; b = 40;
+      }
+      final o = (y * w + x) * 4;
+      rgba[o] = r;
+      rgba[o + 1] = g;
+      rgba[o + 2] = b;
+      rgba[o + 3] = 255;
+    }
+  }
+  return rgba;
+}
+
+/// 判断 [a] 在 [all] 中是否仍有配对块（复现成对过滤的几何条件）。
+bool _hasPartnerIn(List<BlobRegion> all, BlobRegion a) {
+  for (final b in all) {
+    if (identical(a, b)) continue;
+    if (a.colorCluster == b.colorCluster) continue;
+    final mn = math.min(a.area, b.area);
+    final mx = math.max(a.area, b.area);
+    if (mx == 0 || mn / mx < 1 / 1.3) continue;
+    if ((a.aspect - b.aspect).abs() > 0.4) continue;
+    final dx = math.max(0, math.max(a.minX - b.maxX, b.minX - a.maxX));
+    final dy = math.max(0, math.max(a.minY - b.maxY, b.minY - a.maxY));
+    if (math.sqrt(dx * dx + dy * dy) >= 10) continue;
+    if ((a.vertexCount - b.vertexCount).abs() > 2) continue;
+    return true;
+  }
+  return false;
+}
+
 void main() {
   test('无预设颜色：两块相邻橙/紫块 → 2 个近似四边形', () {
     const w = 640, h = 480;
@@ -170,16 +218,37 @@ void main() {
     }
   });
 
-  test('超过 maxCandidates 时按面积降序保留 5 块', () {
+  test('超过 maxCandidates 时按整对截断，保留 4 块', () {
     const w = 640, h = 480;
     final regions =
         colorBlobRegions(_sixBlobs(w: w, h: h), w, h, k: 8);
-    expect(regions.length, 5);
-    // 按面积降序：最小的一对（80x48）只保留一个，其余均较大。
+    // maxCandidates=5 向下取偶数得到有效上限 4，只保留两对较大的块。
+    expect(regions.length, 4);
     for (var i = 1; i < regions.length; i++) {
       expect(regions[i - 1].area, greaterThanOrEqualTo(regions[i].area));
     }
-    expect(regions.where((r) => r.area <= 4000).length, 1);
+    expect(regions.where((r) => r.area <= 4000), isEmpty);
+  });
+
+  test('截断后每个候选仍保留自己的配对块', () {
+    const w = 640, h = 480;
+    final regions = colorBlobRegions(_sixBlobs(w: w, h: h), w, h,
+        k: 8, maxCandidates: 5);
+    expect(regions.length, 4);
+    for (final r in regions) {
+      expect(_hasPartnerIn(regions, r), isTrue,
+          reason: 'area=${r.area} cluster=${r.colorCluster} 的块在截断后失去了配对块');
+    }
+  });
+
+  test('被大块包含的小块在成对过滤前被剔除', () {
+    const w = 640, h = 480;
+    final regions = colorBlobRegions(_containedBlobPair(w: w, h: h), w, h,
+        k: 8, maxCandidates: 4);
+    // 左侧大块内部的一对小块质心落在左侧大块多边形内，应被剔除；
+    // 只剩左右两个大块。
+    expect(regions.length, 2);
+    expect(regions.every((r) => r.area > 10000), isTrue);
   });
 
   test('孤立块（手指）被剔除，只留成对的两块', () {

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'dart:ui' show Offset, Rect;
@@ -95,22 +96,40 @@ List<Offset> _scaleCorners(
   ];
 }
 
-/// 用同一套几何条件判断候选能否成对；[ocrValid] 返回常量，不触发 OCR。
-Future<bool> _canPair(List<RegionQuad> regions) async {
-  if (regions.length < 2) return false;
-  final pair = await selectRegionPair(regions, (_) async => 'X');
-  return pair != null;
+/// 独立几何配对判定：直接按原始色块候选的几何条件判断能否成对，
+/// 不依赖生产成对过滤的结果。
+bool _rawGeometricPair(List<BlobRegion> blobs) {
+  for (var i = 0; i < blobs.length; i++) {
+    for (var j = i + 1; j < blobs.length; j++) {
+      final a = blobs[i], b = blobs[j];
+      if (a.colorCluster == b.colorCluster) continue;
+      final mn = math.min(a.area, b.area);
+      final mx = math.max(a.area, b.area);
+      if (mx <= 0 || mn / mx < 1 / 1.3) continue;
+      if ((a.aspect - b.aspect).abs() > 0.4) continue;
+      final dx = math.max(0, math.max(a.minX - b.maxX, b.minX - a.maxX));
+      final dy = math.max(0, math.max(a.minY - b.maxY, b.minY - a.maxY));
+      if (math.sqrt(dx * dx + dy * dy) >= 10) continue;
+      if ((a.vertexCount - b.vertexCount).abs() > 2) continue;
+      return true;
+    }
+  }
+  return false;
 }
 
-/// 分析前两个候选的底色与字色是否都已知。
-Future<bool> _firstTwoColorKnown(
+/// 对 [selectRegionPair] 选中的一对执行取色；任一区域底/字色未知即视为未知。
+Future<bool> _pairColorKnown(
   ColorDetector detector,
   String path,
-  List<(Rect, List<Offset>)> candidates,
+  RegionPair? pair,
+  double backX,
+  double backY,
 ) async {
-  if (candidates.length < 2) return false;
-  for (var i = 0; i < 2; i++) {
-    final (bbox, corners) = candidates[i];
+  if (pair == null) return false;
+  for (final r in [pair.a, pair.b]) {
+    final bbox = Rect.fromLTRB(r.minX * backX, r.minY * backY,
+        r.maxX * backX, r.maxY * backY);
+    final corners = _scaleCorners(r.quad, backX, backY);
     final analysis = await detector.analyzeColor(
       path,
       bbox,
@@ -125,11 +144,12 @@ Future<bool> _firstTwoColorKnown(
   return true;
 }
 
-/// 保存叠加图：色块多边形（蓝）+ minAreaRect（红）。
+/// 保存叠加图：原始色块多边形（橙）+ 过滤后多边形（蓝）+ minAreaRect（红）。
 Future<String> _saveOverlay(
   String path,
   ui.Image image,
-  List<BlobRegion> regions,
+  List<BlobRegion> rawRegions,
+  List<BlobRegion> filteredRegions,
   double backX,
   double backY,
 ) async {
@@ -138,6 +158,10 @@ Future<String> _saveOverlay(
   final canvas = ui.Canvas(recorder, ui.Rect.fromLTWH(0, 0, w, h));
   canvas.drawImage(image, ui.Offset.zero, ui.Paint());
 
+  final orange = ui.Paint()
+    ..style = ui.PaintingStyle.stroke
+    ..strokeWidth = 2
+    ..color = const ui.Color(0xFFFF9800);
   final blue = ui.Paint()
     ..style = ui.PaintingStyle.stroke
     ..strokeWidth = 3
@@ -147,18 +171,25 @@ Future<String> _saveOverlay(
     ..strokeWidth = 2
     ..color = const ui.Color(0xFFF44336);
 
-  for (final r in regions) {
-    // 色块近似多边形（蓝）
-    final polyPath = ui.Path();
-    final poly = _scaleCorners(r.polygon, backX, backY);
-    polyPath.moveTo(poly.first.dx, poly.first.dy);
-    for (var i = 1; i < poly.length; i++) {
-      polyPath.lineTo(poly[i].dx, poly[i].dy);
+  void drawPolygons(List<BlobRegion> regions, ui.Paint paint) {
+    for (final r in regions) {
+      final polyPath = ui.Path();
+      final poly = _scaleCorners(r.polygon, backX, backY);
+      polyPath.moveTo(poly.first.dx, poly.first.dy);
+      for (var i = 1; i < poly.length; i++) {
+        polyPath.lineTo(poly[i].dx, poly[i].dy);
+      }
+      polyPath.close();
+      canvas.drawPath(polyPath, paint);
     }
-    polyPath.close();
-    canvas.drawPath(polyPath, blue);
+  }
 
-    // 最小外接矩形（红）
+  // 原始候选（橙）先画，过滤后候选（蓝）覆盖在上层。
+  drawPolygons(rawRegions, orange);
+  drawPolygons(filteredRegions, blue);
+
+  for (final r in filteredRegions) {
+    // 过滤后候选的最小外接矩形（红）
     final rectPath = ui.Path();
     final rect = _scaleCorners(r.minAreaRect, backX, backY);
     rectPath.moveTo(rect.first.dx, rect.first.dy);
@@ -184,7 +215,7 @@ String _pct(int part, int total) {
   return '$part/$total';
 }
 
-/// 条件比例：分母为该方法候选 >=2 的图片数。
+/// 条件比例：分母为该方法由 selectRegionPair 选中成对的图片数。
 String _pctRate(int part, int total) {
   if (total == 0) return '0/0';
   return '${_pct(part, total)} (${(part * 100 / total).round()}%)';
@@ -194,7 +225,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final enabled = Platform.environment[_kCompareEnv] == '1';
 
-  test('edge vs color-blob comparison over 51+18 images', () async {
+  test('edge vs color-blob offline proxy over collected images', () async {
     final images = _collectImages();
     if (images.isEmpty) return;
 
@@ -204,9 +235,9 @@ void main() {
 
     var edgeTotal = 0, blobTotal = 0, blobRawTotal = 0;
     var edgeTwoPlus = 0, blobTwoPlus = 0, blobRawTwoPlus = 0;
-    var edgePairFound = 0, blobPairFound = 0;
-    var edgeColorKnown = 0, blobColorKnown = 0;
-    var edgeColorKnownTwoPlus = 0, blobColorKnownTwoPlus = 0;
+    var edgePairSelected = 0, blobPairSelected = 0;
+    var blobRawGeomPair = 0;
+    var edgePairColorKnown = 0, blobPairColorKnown = 0;
     var blobFitSum = 0.0, blobFitCount = 0;
 
     final rows = <String>[];
@@ -230,48 +261,33 @@ void main() {
       if (blobRaw.length >= 2) blobRawTwoPlus++;
       if (blob.length >= 2) blobTwoPlus++;
 
-      // 几何成对：复用 selectRegionPair 的过滤条件，ocrValid 返回常量，不调用 ML Kit。
+      // 几何/selected-pair 取色：selectRegionPair 的 ocrValid 返回常量，
+      // 不调用 ML Kit / OCR；色块侧使用 minAreaRect 作为选中四边形。
       final edgeQuads = edge;
       final blobQuads = <RegionQuad>[
         for (final r in blob)
-          RegionQuad(r.polygon, r.area, r.aspect, r.minX, r.minY, r.maxX,
+          RegionQuad(r.minAreaRect, r.area, r.aspect, r.minX, r.minY, r.maxX,
               r.maxY),
       ];
-      final edgePaired = await _canPair(edgeQuads);
-      final blobPaired = await _canPair(blobQuads);
-      if (edgePaired) edgePairFound++;
-      if (blobPaired) blobPairFound++;
+      final edgePair = await selectRegionPair(edgeQuads, (_) async => 'X');
+      final blobPair = await selectRegionPair(blobQuads, (_) async => 'X');
+      if (edgePair != null) edgePairSelected++;
+      if (blobPair != null) blobPairSelected++;
+
+      // 原始色块独立几何成对：本地复现条件，不依赖过滤结果。
+      final blobRawPaired = _rawGeometricPair(blobRaw);
+      if (blobRawPaired) blobRawGeomPair++;
 
       // 原图坐标缩放系数。
       final backX = w == 0 ? 1.0 : origW / w;
       final backY = h == 0 ? 1.0 : origH / h;
 
-      final edgeCandidates = <(Rect, List<Offset>)>[
-        for (final r in edge.take(2))
-          (
-            Rect.fromLTRB(r.minX * backX, r.minY * backY, r.maxX * backX,
-                r.maxY * backY),
-            _scaleCorners(r.quad, backX, backY),
-          ),
-      ];
-      final blobCandidates = <(Rect, List<Offset>)>[
-        for (final r in blob.take(2))
-          (
-            Rect.fromLTRB(r.minX * backX, r.minY * backY, r.maxX * backX,
-                r.maxY * backY),
-            _scaleCorners(r.minAreaRect, backX, backY),
-          ),
-      ];
-      final edgeKnown = await _firstTwoColorKnown(detector, path, edgeCandidates);
-      final blobKnown = await _firstTwoColorKnown(detector, path, blobCandidates);
-      if (edgeKnown) {
-        edgeColorKnown++;
-        if (edge.length >= 2) edgeColorKnownTwoPlus++;
-      }
-      if (blobKnown) {
-        blobColorKnown++;
-        if (blob.length >= 2) blobColorKnownTwoPlus++;
-      }
+      final edgeKnown =
+          await _pairColorKnown(detector, path, edgePair, backX, backY);
+      final blobKnown =
+          await _pairColorKnown(detector, path, blobPair, backX, backY);
+      if (edgeKnown) edgePairColorKnown++;
+      if (blobKnown) blobPairColorKnown++;
 
       // 贴合度：polygon 面积 / minAreaRect 面积；矩形法固定 1.0。
       for (final r in blob) {
@@ -282,30 +298,40 @@ void main() {
         }
       }
 
-      // 只对色块法画叠加图。
+      // 只对色块法画叠加图：原始候选（橙）+ 过滤后候选（蓝/红）。
       final original = await _decodeOriginal(bytes);
-      overlayPaths.add(await _saveOverlay(path, original, blob, backX, backY));
+      overlayPaths.add(
+          await _saveOverlay(path, original, blobRaw, blob, backX, backY));
 
       rows.add(
           '| ${file.uri.pathSegments.last} | $dataset | ${edge.length} | '
-          '${edge.length >= 2} | $edgePaired | $edgeKnown | '
-          '${blobRaw.length} | ${blobRaw.length >= 2} | '
-          '${blob.length} | ${blob.length >= 2} | $blobPaired | $blobKnown |');
+          '${edge.length >= 2} | ${edgePair != null} | $edgeKnown | '
+          '${blobRaw.length} | ${blobRaw.length >= 2} | $blobRawPaired | '
+          '${blob.length} | ${blob.length >= 2} | ${blobPair != null} | '
+          '$blobKnown |');
     }
 
     final total = images.length;
+    final capCount = images.where((e) => e.$2 == 'CAP51').length;
+    final realCount = images.where((e) => e.$2 == 'REAL18').length;
     final blobFitMean = blobFitCount == 0 ? 0.0 : blobFitSum / blobFitCount;
 
     final buffer = StringBuffer()
       ..writeln('# 色块法 vs 矩形法 对比报告')
       ..writeln()
-      ..writeln('样本数：$total（CAP51 + REAL18）')
+      ..writeln('样本数：$total（CAP$capCount + REAL$realCount）')
       ..writeln()
-      ..writeln('> 口径说明：`edgeRegions` 与 `色块法（原始）` 均为原始候选；')
-      ..writeln('> `色块法（过滤）` 为 `applyPairFilter: true` 的生产返回，'
-          '已做成对唯一性过滤与 `maxCandidates` 截断。')
-      ..writeln('> 成对与取色指标均使用过滤后的色块候选（locator 实际可用口径）；'
-          '原始色块只报告候选数。')
+      ..writeln('> 口径说明：本报告是离线候选/几何/取色代理，'
+          '不运行 PieceLocator/_confirmRect/OCR 排名确认。')
+      ..writeln('> `edgeRegions` 与 `色块法（原始）` 均为原始候选；')
+      ..writeln('> `色块法（过滤）` 为 `applyPairFilter: true` 的生产默认返回，'
+          '已做包含过滤、成对唯一性过滤与整对截断。')
+      ..writeln('> 几何成对：edge 用 `selectRegionPair`（ocrValid 返回常量）；'
+          '原始色块用本地独立几何判定；过滤后色块行是按构造成立（post-filter），'
+          '不作为独立指标。')
+      ..writeln('> 取色：对每种方法由 `selectRegionPair` 选中的那一对的两个区域调用 '
+          '`ColorDetector`；任一块底/字色未知即记为未知。'
+          '条件分母为该方法选中成对的图片数。')
       ..writeln()
       ..writeln('| 指标 | 矩形法 edgeRegions（原始） '
           '| 色块法（原始，applyPairFilter:false） '
@@ -314,23 +340,32 @@ void main() {
       ..writeln('| 候选总数 | $edgeTotal | $blobRawTotal | $blobTotal |')
       ..writeln('| 候选 >=2 的图片 | ${_pct(edgeTwoPlus, total)} | '
           '${_pct(blobRawTwoPlus, total)} | ${_pct(blobTwoPlus, total)} |')
-      ..writeln('| 几何可成对图片 | ${_pct(edgePairFound, total)} | — | '
-          '${_pct(blobPairFound, total)} |')
-      ..writeln('| 双色已知 | ${_pct(edgeColorKnown, total)} | — | '
-          '${_pct(blobColorKnown, total)} |')
-      ..writeln('| 双色已知（>=2 条件） '
-          '| ${_pctRate(edgeColorKnownTwoPlus, edgeTwoPlus)} | — '
-          '| ${_pctRate(blobColorKnownTwoPlus, blobTwoPlus)} |')
+      ..writeln('| 独立几何可成对图片 | ${_pct(edgePairSelected, total)} | '
+          '${_pct(blobRawGeomPair, total)} | — |')
+      ..writeln('| 成对过滤后仍可成对（按构造成立，post-filter） | — | — | '
+          '${_pct(blobPairSelected, total)} |')
+      ..writeln('| selectRegionPair 选中成对图片 | '
+          '${_pct(edgePairSelected, total)} | — | '
+          '${_pct(blobPairSelected, total)} |')
+      ..writeln('| 选中对取色已知（绝对） | ${_pct(edgePairColorKnown, total)} '
+          '| — | ${_pct(blobPairColorKnown, total)} |')
+      ..writeln('| 选中对取色已知（条件：选中成对） | '
+          '${_pctRate(edgePairColorKnown, edgePairSelected)} | — '
+          '| ${_pctRate(blobPairColorKnown, blobPairSelected)} |')
       ..writeln('| polygon/minAreaRect 面积比均值 | 1.000 | — '
           '| ${blobFitMean.toStringAsFixed(3)} |')
       ..writeln()
+      ..writeln('> 叠加图：橙色 = 原始候选多边形，蓝色 = 过滤后候选多边形，'
+          '红色 = 过滤后候选 minAreaRect；未标注逐块剔除原因。')
+      ..writeln()
       ..writeln('## 逐图明细')
       ..writeln()
-      ..writeln('| 图片 | 数据集 | edge候选 | edge>=2 | edge成对 | edge双色已知 '
-          '| blob原始候选 | blob原始>=2 | blob过滤候选 | blob过滤>=2 '
-          '| blob成对 | blob过滤双色已知 |')
+      ..writeln('| 图片 | 数据集 | edge候选 | edge>=2 | edge选中成对 '
+          '| edge选中对取色已知 | blob原始候选 | blob原始>=2 | blob原始独立成对 '
+          '| blob过滤候选 | blob过滤>=2 | blob过滤成对(构造) '
+          '| blob选中对取色已知 |')
       ..writeln('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- '
-          '| --- | --- |')
+          '| --- | --- | --- |')
       ..writeln(rows.join('\n'))
       ..writeln()
       ..writeln('叠加图目录：`${outRoot.path}\\overlays`（共 ${overlayPaths.length} 张）');
@@ -351,8 +386,11 @@ void main() {
     expect(edgeTwoPlus, lessThanOrEqualTo(total));
     expect(blobTwoPlus, lessThanOrEqualTo(total));
     expect(blobRawTwoPlus, greaterThanOrEqualTo(blobTwoPlus));
-    expect(edgeColorKnownTwoPlus, lessThanOrEqualTo(edgeTwoPlus));
-    expect(blobColorKnownTwoPlus, lessThanOrEqualTo(blobTwoPlus));
+    expect(blobRawGeomPair, lessThanOrEqualTo(total));
+    expect(edgePairSelected, lessThanOrEqualTo(total));
+    expect(blobPairSelected, lessThanOrEqualTo(total));
+    expect(edgePairColorKnown, lessThanOrEqualTo(edgePairSelected));
+    expect(blobPairColorKnown, lessThanOrEqualTo(blobPairSelected));
     expect(blobFitMean.isFinite, isTrue);
     expect(mdFile.existsSync(), isTrue);
   },

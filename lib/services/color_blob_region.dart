@@ -97,23 +97,85 @@ List<BlobRegion> colorBlobRegions(
         maxAspect, simplifyFrac, minQuadAreaRatio));
   }
 
-  // 对比实验的 raw 列表：跳过成对过滤与截断，仅按面积降序。
+  // 对比实验的 raw 列表：跳过包含过滤、成对过滤与截断，仅按面积降序。
   if (!applyPairFilter) {
-    out.sort((a, b) => b.area.compareTo(a.area));
+    out.sort(_compareAreaDesc);
     return out;
   }
 
+  // 包含过滤：质心落在更大候选多边形内的小块先剔除，
+  // 与边缘路径的 contained-region removal 保持一致。
+  final candidates = _removeContained(out);
+
   // 成对唯一性过滤：只保留存在同伙的块。
   final paired = <BlobRegion>[
-    for (var i = 0; i < out.length; i++)
-      if (_hasPartner(i, out)) out[i],
+    for (var i = 0; i < candidates.length; i++)
+      if (_hasPartner(i, candidates)) candidates[i],
   ];
-  paired.sort((a, b) => b.area.compareTo(a.area));
-  // 按面积降序最多保留 maxCandidates 个候选。
-  if (paired.length > maxCandidates) {
-    return paired.sublist(0, math.max(0, maxCandidates));
+  paired.sort(_compareAreaDesc);
+
+  // 按整对截断：有效上限取偶数，保证不会拆散一对。
+  if (maxCandidates <= 0) return paired;
+  final cap = maxCandidates.isEven ? maxCandidates : maxCandidates - 1;
+  if (cap <= 0) return const [];
+
+  final kept = <BlobRegion>[];
+  final keptSet = <BlobRegion>{};
+  for (final r in paired) {
+    if (keptSet.contains(r)) continue;
+    if (kept.length >= cap) break;
+    BlobRegion? partner;
+    for (final p in paired) {
+      if (identical(p, r)) continue;
+      if (_isPartner(r, p)) {
+        partner = p;
+        break;
+      }
+    }
+    if (partner == null) continue;
+    if (keptSet.contains(partner)) {
+      // 配对块已在结果中，单独补上当前块即可保持成对完整。
+      kept.add(r);
+      keptSet.add(r);
+    } else {
+      // 一对要么整体加入，要么整体不加入。
+      if (kept.length + 2 > cap) continue;
+      kept.add(r);
+      kept.add(partner);
+      keptSet.add(r);
+      keptSet.add(partner);
+    }
   }
-  return paired;
+  kept.sort(_compareAreaDesc);
+  return kept;
+}
+
+/// 稳定排序：面积降序，再按 minY、minX、colorCluster 升序。
+int _compareAreaDesc(BlobRegion a, BlobRegion b) {
+  final c = b.area.compareTo(a.area);
+  if (c != 0) return c;
+  final y = a.minY.compareTo(b.minY);
+  if (y != 0) return y;
+  final x = a.minX.compareTo(b.minX);
+  if (x != 0) return x;
+  return a.colorCluster.compareTo(b.colorCluster);
+}
+
+/// 包含过滤：质心落在更大的候选多边形内则剔除（镜像边缘路径）。
+///
+/// 仅用于成对过滤分支；raw 列表仍保留全部几何有效块。
+List<BlobRegion> _removeContained(List<BlobRegion> all) {
+  final kept = <BlobRegion>[];
+  for (final r in all) {
+    final c = _centroid(r.polygon);
+    final contained = all.any((o) =>
+        !identical(o, r) &&
+        o.area > r.area * 1.1 &&
+        o.polygon.length >= 3 &&
+        _pointInPoly(c, o.polygon));
+    if (!contained) kept.add(r);
+  }
+  return kept;
 }
 
 /// 两个块外接矩形之间的最近距离；重叠时返回 0。
@@ -131,17 +193,21 @@ bool _hasPartner(int i, List<BlobRegion> all) {
   final a = all[i];
   for (var j = 0; j < all.length; j++) {
     if (j == i) continue;
-    final b = all[j];
-    if (a.colorCluster == b.colorCluster) continue;
-    final minArea = math.min(a.area, b.area);
-    final maxArea = math.max(a.area, b.area);
-    if (minArea / maxArea < 1 / 1.3) continue;
-    if ((a.aspect - b.aspect).abs() > 0.4) continue;
-    if (_bboxGap(a, b) >= 10) continue;
-    if ((a.vertexCount - b.vertexCount).abs() > 2) continue;
-    return true;
+    if (_isPartner(a, all[j])) return true;
   }
   return false;
+}
+
+/// 两个块是否满足配对条件。
+bool _isPartner(BlobRegion a, BlobRegion b) {
+  if (a.colorCluster == b.colorCluster) return false;
+  final minArea = math.min(a.area, b.area);
+  final maxArea = math.max(a.area, b.area);
+  if (maxArea <= 0 || minArea / maxArea < 1 / 1.3) return false;
+  if ((a.aspect - b.aspect).abs() > 0.4) return false;
+  if (_bboxGap(a, b) >= 10) return false;
+  if ((a.vertexCount - b.vertexCount).abs() > 2) return false;
+  return true;
 }
 
 /// 确定性 k-means 初始化。
@@ -578,8 +644,7 @@ double _d2((double, double) a, (double, double) b) {
   return (x / q.length, y / q.length);
 }
 
-// 保留以对齐 region_quad 的私有几何辅助，Task 2 成对过滤可能用到。
-// ignore: unused_element
+// 与 region_quad 的私有几何辅助保持一致，用于包含过滤。
 bool _pointInPoly((double, double) p, List<(double, double)> poly) {
   var inside = false;
   for (var i = 0, j = poly.length - 1; i < poly.length; j = i++) {
