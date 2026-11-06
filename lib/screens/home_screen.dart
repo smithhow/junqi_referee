@@ -16,6 +16,7 @@ import '../services/contour_detector.dart';
 import '../services/flip_detector.dart';
 import '../services/history_service.dart';
 import '../services/ocr_service.dart';
+import '../services/piece_locator.dart';
 import '../services/rectangle_detector.dart';
 import '../services/referee_service.dart';
 export '../services/referee_service.dart' show LandmineRule;
@@ -75,7 +76,7 @@ class _HomeScreenState extends State<HomeScreen> {
     log: _log,
     isMounted: () => mounted,
     checkGameOver: _checkGameOver,
-    continuePlaying: _continuePlaying,
+    continuePlaying: () => _continuePlaying(afterRound: true),
     showDebugDialog: (photos, overlays) {
       if (mounted) {
         setState(() => _cameraReady = true);
@@ -96,6 +97,10 @@ class _HomeScreenState extends State<HomeScreen> {
   // 翻转感知器（sensors_plus 加速度计）
   final FlipDetector _flipDetector = FlipDetector();
 
+  // 参考帧净空校验：倒扣后、放棋子前拍；若已拍到棋子则重拍。
+  late final PieceLocator _referenceLocator =
+      PieceLocator(ocr: _ocrService, log: _log);
+
   // 自动检测控制器
   late final DetectionController _detectionController = DetectionController(
     camera: _cameraService,
@@ -104,6 +109,10 @@ class _HomeScreenState extends State<HomeScreen> {
     onCapture: _callReferee,
     onRefresh: () { if (mounted) setState(() {}); },
     onReferenceFrame: (path) { _refereeRunner.allDebugPhotos.add(path); },
+    isReferenceEmpty: (path) async {
+      final located = await _referenceLocator.locate(path);
+      return located.isEmpty;
+    },
   );
 
   // OCR 处理器
@@ -452,7 +461,7 @@ class _HomeScreenState extends State<HomeScreen> {
     debugPrint('Debug log copied to clipboard (${text.length} chars)');
   }
 
-  void _continuePlaying() {
+  void _continuePlaying({bool afterRound = false}) {
     _warEnded = false;
     _refereeRunner.warEnded = false;
     _detectionController.warEnded = false;
@@ -462,7 +471,14 @@ class _HomeScreenState extends State<HomeScreen> {
       _refereeRunner.lastResult = null;
       _detectionController.detectionCount = 0;
     });
-    _restartDetectionAfterFaceDown();
+    if (afterRound) {
+      // 同一倒扣姿势自动续局：复用净空参考帧，不重拍。
+      debugPrint('Continue after round: reuse reference frame');
+      _detectionController.start(takeReference: false);
+    } else {
+      // 玩家拿起手机后选择继续，或战争结束后重新开始：等待新的倒扣并重拍净空照。
+      _restartDetectionAfterFaceDown();
+    }
   }
 
   /// 继续战争后：先等用户把手机**重新倒扣并稳定**，再拍净空照启动检测。
@@ -1290,7 +1306,7 @@ Widget _buildWelcome() {
     if (_refereeRunner.lastResult == null) return const SizedBox.shrink();
     return ResultOverlay(
       result: _refereeRunner.lastResult!,
-      onContinue: _continuePlaying,
+      onContinue: () => _continuePlaying(afterRound: true),
       onEndGame: () {
         setState(() => _refereeRunner.state = AppState.gameOver);
       },

@@ -22,6 +22,7 @@ class DetectionController {
     this.onCapture,
     this.onRefresh,
     this.onReferenceFrame,
+    this.isReferenceEmpty,
   });
 
   final CameraService camera;
@@ -36,6 +37,12 @@ class DetectionController {
 
   /// 参考帧拍完后通知 home_screen（用于 _allDebugPhotos 管理）
   final void Function(String path)? onReferenceFrame;
+
+  /// 参考帧是否为净空（无棋子）。为 null 时跳过校验（兼容旧调用）。
+  ///
+  /// 参考帧必须是“倒扣后、放棋子前”的净空照；若校验失败，会重拍，
+  /// 避免把棋子拍进参考帧后每轮都看不见静止棋子。
+  final Future<bool> Function(String path)? isReferenceEmpty;
 
   // ===== 战争结束标记（由 home_screen 设置） =====
   bool warEnded = false;
@@ -58,15 +65,54 @@ class DetectionController {
   bool get isCapturing => _capturing;
   bool get inCooldown => _cooldown;
 
-  /// 开始自动检测（先拍参考帧）
-  void start() {
+  /// 开始自动检测。
+  ///
+  /// [takeReference] = true：新倒扣会话，拍一张净空参考帧；
+  /// [takeReference] = false：同一倒扣姿势下的续局，复用已有净空参考帧。
+  /// 只有参考帧不存在时才回退到重拍。
+  void start({bool takeReference = true}) {
     if (warEnded) return;
     _stopped = false;
     _startTime = DateTime.now();
     detectionCount = 0;
-    detector.clearReference();
-    debugPrint('DetectionController: started');
-    _takeReferenceFrame();
+    if (takeReference || !detector.hasReference) {
+      detector.clearReference();
+      debugPrint('DetectionController: started (new reference)');
+      _takeReferenceFrame();
+      return;
+    }
+    debugPrint('DetectionController: resumed (reuse reference)');
+    _resumeWithReference();
+  }
+
+  /// 续局复用净空参考帧。
+  ///
+  /// 先播报提示，再等画面回到净空（上一轮棋子被拿开），避免刚续局就把
+  /// 上一轮残留棋子当成新目标立刻误触发。最多等约 4 秒；超时则照常开始。
+  Future<void> _resumeWithReference() async {
+    try {
+      await tts.speak(AppConstants.ttsCharge);
+    } catch (_) {}
+    if (warEnded) return;
+    var emptied = false;
+    for (var i = 0; i < 8; i++) {
+      final imagePath = await camera.captureFrame();
+      if (imagePath == null) break;
+      lastDetectionFrame = imagePath;
+      final result = await detector.detectFromPath(imagePath);
+      onRefresh?.call();
+      if (result != null && !result.objectDetected) {
+        emptied = true;
+        break;
+      }
+      await Future.delayed(const Duration(milliseconds: 300));
+      if (warEnded) return;
+    }
+    if (warEnded) return;
+    if (!emptied) {
+      debugPrint('DetectionController: resume empty-scene wait timeout');
+    }
+    _scheduleNext();
   }
 
   /// 停止检测循环
@@ -104,10 +150,35 @@ class DetectionController {
       try { await camera.turnOff(); } catch (_) {}
       await Future.delayed(const Duration(milliseconds: 100));
 
-      final imagePath = await camera.captureFrame();
+      String? imagePath;
+      String? lastImage;
+      var accepted = false;
+      for (var attempt = 0; attempt < 5; attempt++) {
+        final captured = await camera.captureFrame();
+        if (captured == null) break;
+        lastImage = captured;
+        final empty = isReferenceEmpty == null
+            ? true
+            : await isReferenceEmpty!(captured);
+        if (empty) {
+          imagePath = captured;
+          accepted = true;
+          break;
+        }
+        debugPrint('DetectionController: reference not empty '
+            '(attempt ${attempt + 1}/5), retake');
+        await Future.delayed(const Duration(milliseconds: 300));
+        if (warEnded) return;
+      }
+      // 校验器连续失败时退回最后一帧，避免永久卡在拍参考帧；至少保证可继续使用。
+      imagePath ??= lastImage;
       if (imagePath == null) {
         _scheduleNext(phase: 'retry_reference');
         return;
+      }
+      if (!accepted) {
+        debugPrint('DetectionController: reference still not empty, '
+            'using last frame');
       }
       referenceFramePath = imagePath;
       onReferenceFrame?.call(imagePath);
