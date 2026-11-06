@@ -110,47 +110,82 @@ List<BlobRegion> colorBlobRegions(
   // 与边缘路径的 contained-region removal 保持一致。
   final candidates = _removeContained(out);
 
-  // 成对唯一性过滤：只保留存在同伙的块。
-  final paired = <BlobRegion>[
-    for (var i = 0; i < candidates.length; i++)
-      if (_hasPartner(i, candidates)) candidates[i],
-  ];
-  paired.sort(_compareAreaDesc);
+  // 成对唯一性：取“互相是对方最佳伙伴”的配对，避免假块抢走真块。
+  final pairs = _mutualBestPairs(candidates);
+  pairs.sort((a, b) {
+    final s = b.score.compareTo(a.score);
+    if (s != 0) return s;
+    // 分数相同时优先保留更大的那一对，保证截断结果稳定。
+    final am = math.max(a.a.matchArea, a.b.matchArea);
+    final bm = math.max(b.a.matchArea, b.b.matchArea);
+    return bm.compareTo(am);
+  });
+
+  if (maxCandidates <= 0) {
+    final all = <BlobRegion>[];
+    for (final p in pairs) {
+      all.add(p.a);
+      all.add(p.b);
+    }
+    all.sort(_compareAreaDesc);
+    return all;
+  }
 
   // 按整对截断：有效上限取偶数，保证不会拆散一对。
-  if (maxCandidates <= 0) return paired;
   final cap = maxCandidates.isEven ? maxCandidates : maxCandidates - 1;
   if (cap <= 0) return const [];
 
   final kept = <BlobRegion>[];
-  final keptSet = <BlobRegion>{};
-  for (final r in paired) {
-    if (keptSet.contains(r)) continue;
-    if (kept.length >= cap) break;
-    BlobRegion? partner;
-    for (final p in paired) {
-      if (identical(p, r)) continue;
-      if (_isPartner(r, p)) {
-        partner = p;
-        break;
-      }
-    }
-    if (partner == null) continue;
-    if (keptSet.contains(partner)) {
-      // 配对块已在结果中，单独补上当前块即可保持成对完整。
-      kept.add(r);
-      keptSet.add(r);
-    } else {
-      // 一对要么整体加入，要么整体不加入。
-      if (kept.length + 2 > cap) continue;
-      kept.add(r);
-      kept.add(partner);
-      keptSet.add(r);
-      keptSet.add(partner);
-    }
+  for (final p in pairs) {
+    if (kept.length + 2 > cap) break;
+    kept.add(p.a);
+    kept.add(p.b);
   }
   kept.sort(_compareAreaDesc);
   return kept;
+}
+
+/// 一对互相最佳匹配的候选。
+typedef _BlobPair = ({BlobRegion a, BlobRegion b, double score});
+
+/// 互相是对方最高分配偶的块对。
+List<_BlobPair> _mutualBestPairs(List<BlobRegion> all) {
+  final n = all.length;
+  final bestJ = List<int>.filled(n, -1);
+  final bestScore = List<double>.filled(n, -1);
+  for (var i = 0; i < n; i++) {
+    for (var j = 0; j < n; j++) {
+      if (i == j) continue;
+      final s = _pairScore(all[i], all[j]);
+      if (s != null && s > bestScore[i]) {
+        bestScore[i] = s;
+        bestJ[i] = j;
+      }
+    }
+  }
+  final out = <_BlobPair>[];
+  for (var i = 0; i < n; i++) {
+    final j = bestJ[i];
+    if (j > i && bestJ[j] == i) {
+      out.add((a: all[i], b: all[j], score: bestScore[i]));
+    }
+  }
+  return out;
+}
+
+/// 配对分数：面积比 + 长宽比接近 + 相邻 + 顶点数接近；不满足硬条件返回 null。
+double? _pairScore(BlobRegion a, BlobRegion b) {
+  if (!_isPartner(a, b)) return null;
+  final minArea = math.min(a.matchArea, b.matchArea);
+  final maxArea = math.max(a.matchArea, b.matchArea);
+  final ratio = maxArea <= 0 ? 0.0 : minArea / maxArea;
+  final aspectDiff = (a.aspect - b.aspect).abs();
+  final gap = _bboxGap(a, b);
+  final vertexDiff = (a.vertexCount - b.vertexCount).abs();
+  return ratio +
+      1 / (1 + aspectDiff) +
+      1 / (1 + gap) +
+      1 / (1 + vertexDiff);
 }
 
 /// 稳定排序：面积降序，再按 minY、minX、colorCluster 升序。
@@ -188,20 +223,10 @@ double _bboxGap(BlobRegion a, BlobRegion b) {
   return math.sqrt(dx * dx + dy * dy);
 }
 
-/// 判断第 [i] 个块是否存在配对块（用于剔除手指/背景/孤立块）。
+/// 两个块是否满足配对硬条件。
 ///
-/// 配对条件：面积比 >= 1/1.3、长宽比差 <= 0.4、外接矩形间距 < 10、
+/// 条件：面积比 >= 1/1.3、长宽比差 <= 0.4、外接矩形间距 < 10、
 /// 颜色簇不同、近似多边形顶点数差 <= 2。
-bool _hasPartner(int i, List<BlobRegion> all) {
-  final a = all[i];
-  for (var j = 0; j < all.length; j++) {
-    if (j == i) continue;
-    if (_isPartner(a, all[j])) return true;
-  }
-  return false;
-}
-
-/// 两个块是否满足配对条件。
 bool _isPartner(BlobRegion a, BlobRegion b) {
   if (a.colorCluster == b.colorCluster) return false;
   final minArea = math.min(a.matchArea, b.matchArea);
@@ -534,24 +559,25 @@ List<BlobRegion> _regionsForCluster(
       }
     }
 
-    if (tooBig || compSize < minArea || compSize > maxArea) continue;
+    if (tooBig) continue;
     if (boundary.length < 4) continue;
 
     final hull = _convexHull(boundary);
     if (hull.length < 3) continue;
 
     final poly = _simplifyClosed(hull, simplifyFrac * _perimeter(hull));
-    if (poly.length < 4 || poly.length > 6) continue;
+    // 出框棋子被画面截断时，DP 可能只剩 3 个顶点；它仍可能是完整可读的棋子。
+    // 贴边块允许 3~6 顶点；画面内仍要求 4~6。
+    final minVertices = touchBorder ? 3 : 4;
+    if (poly.length < minVertices || poly.length > 6) continue;
 
     final rect = _minAreaRect(hull);
     if (rect.length != 4) continue;
     final rectArea = _area(rect);
     if (rectArea <= 0) continue;
-    // 出框棋子被画面截掉一个角时，DP 结果通常是 5 边形，且面积/外接矩形比
-    // 会低于 0.85；这是物理形状，不是坏块，允许较宽的门槛。
-    final quadThreshold =
-        touchBorder ? math.min(minQuadAreaRatio, 0.78) : minQuadAreaRatio;
-    if (_area(poly) / rectArea < quadThreshold) continue;
+    // 出框块的可见面本来就不完整，DP/矩形比会很低；以红色 minRect 为准，
+    // 不再用这个比值删贴边块。画面内块仍保留近似四边形门槛。
+    if (!touchBorder && _area(poly) / rectArea < minQuadAreaRatio) continue;
 
     final sides = <double>[
       for (var i = 0; i < 4; i++)
@@ -572,6 +598,8 @@ List<BlobRegion> _regionsForCluster(
     }
 
     final matchArea = _matchArea(poly, w, h, touchBorder);
+    // 面积带也用 matchArea（与配对口径一致）；连通域像素数会被文字/高光压低。
+    if (matchArea < minArea || matchArea > maxArea) continue;
     out.add(BlobRegion(poly, rect, compSize, matchArea, aspect, minX, minY,
         maxX, maxY, cluster));
   }

@@ -37,8 +37,8 @@ void _expectBlobInvariants(BlobRegion r, int w, int h, String ctx) {
   final minArea = (n * _kMinAreaFrac).round();
   final maxArea = (n * _kMaxAreaFrac).round();
 
-  // 近似多边形顶点数 4~6。
-  expect(r.polygon.length, inInclusiveRange(4, 6), reason: '$ctx polygon');
+  // 近似多边形顶点数：贴边块允许 3~6，画面内 4~6。
+  expect(r.polygon.length, inInclusiveRange(3, 6), reason: '$ctx polygon');
   expect(r.vertexCount, r.polygon.length, reason: '$ctx vertexCount');
   // 最小外接矩形固定 4 个顶点。
   expect(r.minAreaRect.length, 4, reason: '$ctx minAreaRect');
@@ -46,9 +46,9 @@ void _expectBlobInvariants(BlobRegion r, int w, int h, String ctx) {
   expect(r.aspect, greaterThanOrEqualTo(1.0 - 1e-9), reason: '$ctx aspect');
   expect(r.aspect, lessThanOrEqualTo(_kMaxAspect + 1e-9),
       reason: '$ctx aspect');
-  // 连通域面积落在配置区间内。
-  expect(r.area, greaterThanOrEqualTo(minArea), reason: '$ctx area');
-  expect(r.area, lessThanOrEqualTo(maxArea), reason: '$ctx area');
+  // 配对/面积带使用 matchArea（不是连通域像素数）。
+  expect(r.matchArea, greaterThanOrEqualTo(minArea), reason: '$ctx matchArea');
+  expect(r.matchArea, lessThanOrEqualTo(maxArea), reason: '$ctx matchArea');
   // 外接框必须自洽（坐标已缩放到工作尺寸）。
   expect(r.minX, lessThanOrEqualTo(r.maxX), reason: '$ctx bbox');
   expect(r.minY, lessThanOrEqualTo(r.maxY), reason: '$ctx bbox');
@@ -129,6 +129,26 @@ void main() {
     expect(regions.length, 2);
     final a = regions[0].matchArea, b = regions[1].matchArea;
     expect(math.min(a, b) / math.max(a, b), greaterThan(0.9));
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
+  test('CAP3588: raw 已包含出框3边形绿棋（配对待修）', () async {
+    final file = File(
+        r'D:\junqi_referee\junqi_refereeimages\CAP3588541894171389027.jpg');
+    if (!file.existsSync()) return;
+    final (rgba, w, h) = await _decodeToWorking(await file.readAsBytes());
+    final raw = colorBlobRegions(rgba, w, h, applyPairFilter: false);
+    expect(raw.any((r) => r.vertexCount == 3 && r.minY <= 2), isTrue);
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
+  test('CAP5362: 阴影被 matchArea 上限删除，出框绿棋进入 raw', () async {
+    final file = File(
+        r'D:\junqi_referee\junqi_refereeimages\CAP5362457389882348020.jpg');
+    if (!file.existsSync()) return;
+    final (rgba, w, h) = await _decodeToWorking(await file.readAsBytes());
+    final raw = colorBlobRegions(rgba, w, h, applyPairFilter: false);
+    final maxArea = (w * h * _kMaxAreaFrac).round();
+    expect(raw.every((r) => r.matchArea <= maxArea), isTrue);
+    expect(raw.any((r) => r.minY <= 2), isTrue);
   }, timeout: const Timeout(Duration(minutes: 5)));
 
   test('CAP1252: 出框5边形允许，并按补全面积与蓝块成对', () async {
