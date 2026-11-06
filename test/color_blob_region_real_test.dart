@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -109,7 +110,40 @@ Future<void> _runSet(
   }
 }
 
+double _polyArea(List<(double, double)> poly) {
+  var s = 0.0;
+  for (var i = 0; i < poly.length; i++) {
+    final a = poly[i], b = poly[(i + 1) % poly.length];
+    s += a.$1 * b.$2 - b.$1 * a.$2;
+  }
+  return s.abs() / 2;
+}
+
 void main() {
+  test('CAP1199: 配对面积按多边形算，两块应成对', () async {
+    final file = File(
+        r'D:\junqi_referee\junqi_refereeimages\CAP1199683250429291404.jpg');
+    if (!file.existsSync()) return;
+    final (rgba, w, h) = await _decodeToWorking(await file.readAsBytes());
+    final regions = colorBlobRegions(rgba, w, h);
+    expect(regions.length, 2);
+    final a = regions[0].matchArea, b = regions[1].matchArea;
+    expect(math.min(a, b) / math.max(a, b), greaterThan(0.9));
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
+  test('CAP1252: 出框5边形允许，并按补全面积与蓝块成对', () async {
+    final file = File(
+        r'D:\junqi_referee\junqi_refereeimages\CAP1252322357370569611.jpg');
+    if (!file.existsSync()) return;
+    final (rgba, w, h) = await _decodeToWorking(await file.readAsBytes());
+    final regions = colorBlobRegions(rgba, w, h);
+    expect(regions.length, 2);
+    final cut = regions.firstWhere((r) => r.vertexCount == 5);
+    final visible = _polyArea(cut.polygon);
+    expect(cut.matchArea, greaterThan(visible * 1.02),
+        reason: 'missing corner should be completed for area matching');
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
   test('color blob regions over 51 CAP images: invariants hold', () async {
     final dir = Directory(r'D:\junqi_referee\junqi_refereeimages');
     if (!dir.existsSync()) return;

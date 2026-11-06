@@ -24,8 +24,11 @@ class BlobRegion {
   /// 4 顶点，工作坐标。
   final List<(double, double)> minAreaRect;
 
-  /// 连通域像素数。
+  /// 连通域像素数（用于调试/显示；不能直接当棋子面积做配对）。
   final int area;
+
+  /// 配对用的面积：正常块为多边形面积；出框块按可见边补全缺失角后估算。
+  final double matchArea;
 
   /// minAreaRect 长边/短边。
   final double aspect;
@@ -35,8 +38,8 @@ class BlobRegion {
   /// 该块所属的颜色聚类编号。
   final int colorCluster;
 
-  BlobRegion(this.polygon, this.minAreaRect, this.area, this.aspect,
-      this.minX, this.minY, this.maxX, this.maxY, this.colorCluster);
+  BlobRegion(this.polygon, this.minAreaRect, this.area, this.matchArea,
+      this.aspect, this.minX, this.minY, this.maxX, this.maxY, this.colorCluster);
 
   int get vertexCount => polygon.length;
 }
@@ -152,7 +155,7 @@ List<BlobRegion> colorBlobRegions(
 
 /// 稳定排序：面积降序，再按 minY、minX、colorCluster 升序。
 int _compareAreaDesc(BlobRegion a, BlobRegion b) {
-  final c = b.area.compareTo(a.area);
+  final c = b.matchArea.compareTo(a.matchArea);
   if (c != 0) return c;
   final y = a.minY.compareTo(b.minY);
   if (y != 0) return y;
@@ -170,7 +173,7 @@ List<BlobRegion> _removeContained(List<BlobRegion> all) {
     final c = _centroid(r.polygon);
     final contained = all.any((o) =>
         !identical(o, r) &&
-        o.area > r.area * 1.1 &&
+        o.matchArea > r.matchArea * 1.1 &&
         o.polygon.length >= 3 &&
         _pointInPoly(c, o.polygon));
     if (!contained) kept.add(r);
@@ -201,8 +204,8 @@ bool _hasPartner(int i, List<BlobRegion> all) {
 /// 两个块是否满足配对条件。
 bool _isPartner(BlobRegion a, BlobRegion b) {
   if (a.colorCluster == b.colorCluster) return false;
-  final minArea = math.min(a.area, b.area);
-  final maxArea = math.max(a.area, b.area);
+  final minArea = math.min(a.matchArea, b.matchArea);
+  final maxArea = math.max(a.matchArea, b.matchArea);
   if (maxArea <= 0 || minArea / maxArea < 1 / 1.3) return false;
   if ((a.aspect - b.aspect).abs() > 0.4) return false;
   if (_bboxGap(a, b) >= 10) return false;
@@ -491,6 +494,7 @@ List<BlobRegion> _regionsForCluster(
 
     var compSize = 0;
     var tooBig = false;
+    var touchBorder = false;
     var minX = w, minY = h, maxX = -1, maxY = -1;
     final boundary = <(double, double)>[];
 
@@ -504,13 +508,16 @@ List<BlobRegion> _regionsForCluster(
       if (y > maxY) maxY = y;
       if (compSize > maxArea) tooBig = true;
 
-      var isBoundary = (x == 0 || y == 0 || x == w - 1 || y == h - 1);
+      // 出框块的色块常因抗锯齿/闭运算停在离边界 1~2px 处，这里放宽到 2px。
+      var isBoundary = (x <= 2 || y <= 2 || x >= w - 3 || y >= h - 3);
+      if (isBoundary) touchBorder = true;
       for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
           if (dx == 0 && dy == 0) continue;
           final xx = x + dx, yy = y + dy;
           if (xx < 0 || yy < 0 || xx >= w || yy >= h) {
             isBoundary = true;
+            touchBorder = true;
             continue;
           }
           final ni = yy * w + xx;
@@ -540,7 +547,11 @@ List<BlobRegion> _regionsForCluster(
     if (rect.length != 4) continue;
     final rectArea = _area(rect);
     if (rectArea <= 0) continue;
-    if (_area(poly) / rectArea < minQuadAreaRatio) continue;
+    // 出框棋子被画面截掉一个角时，DP 结果通常是 5 边形，且面积/外接矩形比
+    // 会低于 0.85；这是物理形状，不是坏块，允许较宽的门槛。
+    final quadThreshold =
+        touchBorder ? math.min(minQuadAreaRatio, 0.78) : minQuadAreaRatio;
+    if (_area(poly) / rectArea < quadThreshold) continue;
 
     final sides = <double>[
       for (var i = 0; i < 4; i++)
@@ -560,10 +571,76 @@ List<BlobRegion> _regionsForCluster(
       continue;
     }
 
-    out.add(BlobRegion(
-        poly, rect, compSize, aspect, minX, minY, maxX, maxY, cluster));
+    final matchArea = _matchArea(poly, w, h, touchBorder);
+    out.add(BlobRegion(poly, rect, compSize, matchArea, aspect, minX, minY,
+        maxX, maxY, cluster));
   }
   return out;
+}
+
+/// 配对用面积。
+///
+/// 普通块直接用多边形面积（不是连通域像素数：文字/高光/反光会把
+/// 像素数显著压低，导致“看起来一样大”的两块面积比失真）。
+/// 出框块如果被画面截掉一个角，用可见边延长线补出缺失角，再加三角形面积。
+double _matchArea(
+    List<(double, double)> poly, int w, int h, bool touchBorder) {
+  final visible = _area(poly);
+  if (!touchBorder || poly.length < 4) return visible;
+  final completed = _completeMissingCorner(poly, w, h);
+  return completed ?? visible;
+}
+
+/// 补全被画面截掉的角：找到唯一的“贴边”边，延长它两侧的棋子边，
+/// 交点即缺失角；返回可见多边形面积 + 缺失三角形面积。
+double? _completeMissingCorner(
+    List<(double, double)> poly, int w, int h) {
+  const tol = 2.5;
+  final n = poly.length;
+  bool onLeft((double, double) p) => p.$1 <= tol;
+  bool onRight((double, double) p) => p.$1 >= w - 1 - tol;
+  bool onTop((double, double) p) => p.$2 <= tol;
+  bool onBottom((double, double) p) => p.$2 >= h - 1 - tol;
+
+  var frameEdges = <int>[];
+  for (var i = 0; i < n; i++) {
+    final a = poly[i], b = poly[(i + 1) % n];
+    if ((onLeft(a) && onLeft(b)) ||
+        (onRight(a) && onRight(b)) ||
+        (onTop(a) && onTop(b)) ||
+        (onBottom(a) && onBottom(b))) {
+      frameEdges.add(i);
+    }
+  }
+  if (frameEdges.length != 1) return null; // 多边截断/完整贴边：不强行补
+  final k = frameEdges.first;
+  final a = poly[k], b = poly[(k + 1) % n];
+  final prev = poly[(k - 1 + n) % n];
+  final next = poly[(k + 2) % n];
+  final m = _lineIntersection(prev, a, b, next);
+  if (m == null) return null;
+  // 缺失角应在画面外；若在画面内，说明不是我们要补的截角。
+  if (m.$1 > tol && m.$1 < w - 1 - tol && m.$2 > tol && m.$2 < h - 1 - tol) {
+    return null;
+  }
+  final tri = _area([a, b, m]);
+  final visible = _area(poly);
+  if (tri <= 0 || tri > visible * 1.5) return null;
+  return visible + tri;
+}
+
+/// 两条直线 p1-p2 与 p3-p4 的交点；平行时返回 null。
+(double, double)? _lineIntersection(
+    (double, double) p1,
+    (double, double) p2,
+    (double, double) p3,
+    (double, double) p4) {
+  final dx1 = p2.$1 - p1.$1, dy1 = p2.$2 - p1.$2;
+  final dx2 = p4.$1 - p3.$1, dy2 = p4.$2 - p3.$2;
+  final den = dx1 * dy2 - dy1 * dx2;
+  if (den.abs() < 1e-9) return null;
+  final t = ((p3.$1 - p1.$1) * dy2 - (p3.$2 - p1.$2) * dx2) / den;
+  return (p1.$1 + t * dx1, p1.$2 + t * dy1);
 }
 
 // ---- 以下几何辅助函数复制/补齐自 region_quad.dart 的私有实现 ----

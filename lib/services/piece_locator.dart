@@ -1712,9 +1712,10 @@ class PieceLocator {
       // 实验分支：色块凸包最小外接矩形；默认关闭，仍走边缘区域。
       final regions = debugUseColorBlobHull
           ? colorBlobRegions(rgba, w, h)
-                .map((b) => RegionQuad(b.minAreaRect, b.area, b.aspect,
-                    b.minX, b.minY, b.maxX, b.maxY))
-                .toList()
+              // 配对面积用 matchArea（多边形/补全面积），不能用连通域像素数。
+              .map((b) => RegionQuad(b.minAreaRect, b.matchArea.round(),
+                  b.aspect, b.minX, b.minY, b.maxX, b.maxY))
+              .toList()
           : edgeRegions(rgba, w, h);
       // 按 RegionQuad 实例缓存确认结果（含 null）：配对校验与最终取值共用
       // 同一次 OCR，避免胜出的一对被重复识别两遍；也避免同一区域被反复扫描。

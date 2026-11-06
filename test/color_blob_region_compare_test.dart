@@ -266,8 +266,8 @@ void main() {
       final edgeQuads = edge;
       final blobQuads = <RegionQuad>[
         for (final r in blob)
-          RegionQuad(r.minAreaRect, r.area, r.aspect, r.minX, r.minY, r.maxX,
-              r.maxY),
+          RegionQuad(r.minAreaRect, r.matchArea.round(), r.aspect, r.minX,
+              r.minY, r.maxX, r.maxY),
       ];
       final edgePair = await selectRegionPair(edgeQuads, (_) async => 'X');
       final blobPair = await selectRegionPair(blobQuads, (_) async => 'X');
