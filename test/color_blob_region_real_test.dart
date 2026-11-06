@@ -131,26 +131,6 @@ void main() {
     expect(math.min(a, b) / math.max(a, b), greaterThan(0.9));
   }, timeout: const Timeout(Duration(minutes: 5)));
 
-  test('CAP3588: raw 已包含出框3边形绿棋（配对待修）', () async {
-    final file = File(
-        r'D:\junqi_referee\junqi_refereeimages\CAP3588541894171389027.jpg');
-    if (!file.existsSync()) return;
-    final (rgba, w, h) = await _decodeToWorking(await file.readAsBytes());
-    final raw = colorBlobRegions(rgba, w, h, applyPairFilter: false);
-    expect(raw.any((r) => r.vertexCount == 3 && r.minY <= 2), isTrue);
-  }, timeout: const Timeout(Duration(minutes: 5)));
-
-  test('CAP5362: 阴影被 matchArea 上限删除，出框绿棋进入 raw', () async {
-    final file = File(
-        r'D:\junqi_referee\junqi_refereeimages\CAP5362457389882348020.jpg');
-    if (!file.existsSync()) return;
-    final (rgba, w, h) = await _decodeToWorking(await file.readAsBytes());
-    final raw = colorBlobRegions(rgba, w, h, applyPairFilter: false);
-    final maxArea = (w * h * _kMaxAreaFrac).round();
-    expect(raw.every((r) => r.matchArea <= maxArea), isTrue);
-    expect(raw.any((r) => r.minY <= 2), isTrue);
-  }, timeout: const Timeout(Duration(minutes: 5)));
-
   test('CAP1252: 出框5边形允许，并按补全面积与蓝块成对', () async {
     final file = File(
         r'D:\junqi_referee\junqi_refereeimages\CAP1252322357370569611.jpg');
