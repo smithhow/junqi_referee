@@ -38,8 +38,13 @@ class BlobRegion {
   /// 该块所属的颜色聚类编号。
   final int colorCluster;
 
+  /// 环形色块：反光把面拆成外圈+内部异簇。环形块以 minAreaRect 为边界，
+  /// 周边环带取底色，内部反光/文字保留，最终由 OCR 验真。
+  final bool ring;
+
   BlobRegion(this.polygon, this.minAreaRect, this.area, this.matchArea,
-      this.aspect, this.minX, this.minY, this.maxX, this.maxY, this.colorCluster);
+      this.aspect, this.minX, this.minY, this.maxX, this.maxY, this.colorCluster,
+      {this.ring = false});
 
   int get vertexCount => polygon.length;
 }
@@ -208,6 +213,8 @@ List<BlobRegion> _removeContained(List<BlobRegion> all) {
     final c = _centroid(r.polygon);
     final contained = all.any((o) =>
         !identical(o, r) &&
+        // 环形块（背景/手的外圈）不能把真实实心棋子“包含”掉。
+        !(o.ring && !r.ring) &&
         o.matchArea > r.matchArea * 1.1 &&
         o.polygon.length >= 3 &&
         _pointInPoly(c, o.polygon));
@@ -231,7 +238,9 @@ bool _isPartner(BlobRegion a, BlobRegion b) {
   if (a.colorCluster == b.colorCluster) return false;
   final minArea = math.min(a.matchArea, b.matchArea);
   final maxArea = math.max(a.matchArea, b.matchArea);
-  if (maxArea <= 0 || minArea / maxArea < 1 / 1.3) return false;
+  // 环形块（反光拆面）常因透视/外圈比伙伴大很多，放宽面积比。
+  final minRatio = (a.ring || b.ring) ? 1 / 2.5 : 1 / 1.3;
+  if (maxArea <= 0 || minArea / maxArea < minRatio) return false;
   if ((a.aspect - b.aspect).abs() > 0.4) return false;
   if (_bboxGap(a, b) >= 10) return false;
   if ((a.vertexCount - b.vertexCount).abs() > 2) return false;
@@ -577,8 +586,6 @@ List<BlobRegion> _regionsForCluster(
     if (rectArea <= 0) continue;
     // 出框块的可见面本来就不完整，DP/矩形比会很低；以红色 minRect 为准，
     // 不再用这个比值删贴边块。画面内块仍保留近似四边形门槛。
-    if (!touchBorder && _area(poly) / rectArea < minQuadAreaRatio) continue;
-
     final sides = <double>[
       for (var i = 0; i < 4; i++)
         math.sqrt(_d2(rect[i], rect[(i + 1) % 4])),
@@ -588,6 +595,26 @@ List<BlobRegion> _regionsForCluster(
     if (mn <= 0) continue;
     final aspect = mx / mn;
     if (aspect > maxAspect) continue;
+
+    // 环形色块：外圈像素数远小于外接矩形（中间是反光/文字的另一簇）。
+    // 用 minRect 作为整颗棋子边界，不卡 DP/矩形比，也不强求连续边；
+    // 最终由 OCR 军衔 + 周边环带取色验真（手/阴影环没有文字会被淘汰）。
+    final fill = rectArea <= 0 ? 1.0 : compSize / rectArea;
+    if (fill < 0.35 && compSize >= minArea) {
+      final rcen = _centroid(rect);
+      if (rcen.$1 < 0.05 * w ||
+          rcen.$1 > 0.95 * w ||
+          rcen.$2 < 0.05 * h ||
+          rcen.$2 > 0.95 * h) {
+        continue;
+      }
+      if (rectArea < minArea || rectArea > maxArea) continue;
+      out.add(BlobRegion(rect, rect, compSize, rectArea, aspect, minX, minY,
+          maxX, maxY, cluster, ring: true));
+      continue;
+    }
+
+    if (!touchBorder && _area(poly) / rectArea < minQuadAreaRatio) continue;
 
     final cen = _centroid(poly);
     if (cen.$1 < 0.05 * w ||

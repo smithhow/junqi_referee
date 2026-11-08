@@ -108,6 +108,21 @@ class FakeOcr extends OcrService {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('色块分支：反光环形绿棋与外圈黄棋 locate 出两颗', () async {
+    final prev = debugUseColorBlobHull;
+    addTearDown(() => debugUseColorBlobHull = prev);
+    debugUseColorBlobHull = true;
+    const path =
+        r'D:\junqi_referee\junqi_refereeimages\CAP4128584716829488826.jpg';
+    if (!File(path).existsSync()) return;
+
+    final ocr = FakeOcr();
+    final out = await PieceLocator(ocr: ocr, log: (_) {}).locate(path);
+
+    expect(out.length, 2);
+    expect(ocr.quadScans.length, lessThanOrEqualTo(4));
+  });
+
   test('色块分支：非预设色两块都能被 locate 选为两颗', () async {
     final prev = debugUseColorBlobHull;
     addTearDown(() => debugUseColorBlobHull = prev);

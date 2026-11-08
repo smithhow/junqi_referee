@@ -131,6 +131,18 @@ void main() {
     expect(math.min(a, b) / math.max(a, b), greaterThan(0.9));
   }, timeout: const Timeout(Duration(minutes: 5)));
 
+  test('CAP412858: 反光环形绿棋以 minRect 与外圈保留', () async {
+    final file = File(
+        r'D:\junqi_referee\junqi_refereeimages\CAP4128584716829488826.jpg');
+    if (!file.existsSync()) return;
+    final (rgba, w, h) = await _decodeToWorking(await file.readAsBytes());
+    final regions = colorBlobRegions(rgba, w, h);
+    expect(regions.length, 2);
+    final ring = regions.firstWhere((r) => r.ring);
+    expect(ring.vertexCount, 4);
+    expect(ring.matchArea, greaterThan(ring.area));
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
   test('CAP1252: 出框5边形允许，并按补全面积与蓝块成对', () async {
     final file = File(
         r'D:\junqi_referee\junqi_refereeimages\CAP1252322357370569611.jpg');

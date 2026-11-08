@@ -17,8 +17,9 @@ class RegionPair {
 /// 两者都非空即返回，否则返回 null。
 Future<RegionPair?> selectRegionPair(
   List<RegionQuad> regions,
-  Future<String?> Function(RegionQuad) ocrValid,
-) async {
+  Future<String?> Function(RegionQuad) ocrValid, {
+  double minAreaRatio = 1 / 1.3,
+}) async {
   if (regions.length < 2) return null;
 
   final candidates = <_Candidate>[];
@@ -27,7 +28,7 @@ Future<RegionPair?> selectRegionPair(
       final a = regions[i], b = regions[j];
       // 面积比过小说明尺寸差异大，不视为同一颗棋子
       final ratio = _areaRatio(a.area, b.area);
-      if (ratio < 1 / 1.3) continue;
+      if (ratio < minAreaRatio) continue;
       // 长宽比差异过大说明形状不同
       final aspectDiff = (a.aspect - b.aspect).abs();
       if (aspectDiff > 0.4) continue;

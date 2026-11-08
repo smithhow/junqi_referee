@@ -1738,6 +1738,8 @@ class PieceLocator {
       final pair = await selectRegionPair(
         regions,
         (r) async => (await confirm(r))?.rawText,
+        // 色块分支的环形块（反光拆面）面积差可能较大，放宽配对比。
+        minAreaRatio: debugUseColorBlobHull ? 1 / 2.5 : 1 / 1.3,
       );
       if (pair != null) {
         // 配对校验已确认这对区域可读，直接复用缓存里的 LocatedPiece。
