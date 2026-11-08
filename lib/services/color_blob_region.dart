@@ -101,7 +101,8 @@ List<BlobRegion> colorBlobRegions(
     }
     if (!any) continue;
     final closed = _close3x3(mask, w, h);
-    out.addAll(_regionsForCluster(closed, w, h, c, minArea, maxArea,
+    out.addAll(_regionsForCluster(
+        closed, rgba, w, h, c, minArea, maxArea,
         maxAspect, simplifyFrac, minQuadAreaRatio));
   }
 
@@ -506,6 +507,7 @@ Uint8List _erode3(Uint8List src, int w, int h) {
 /// 对单簇闭运算后的 mask 做 8 邻域连通域提取 + 几何门槛过滤。
 List<BlobRegion> _regionsForCluster(
   Uint8List closed,
+  Uint8List rgba,
   int w,
   int h,
   int cluster,
@@ -601,16 +603,46 @@ List<BlobRegion> _regionsForCluster(
     // 最终由 OCR 军衔 + 周边环带取色验真（手/阴影环没有文字会被淘汰）。
     final fill = rectArea <= 0 ? 1.0 : compSize / rectArea;
     if (fill < 0.35 && compSize >= minArea) {
-      final rcen = _centroid(rect);
+      // 先用“与环主色接近”过滤边界，去掉连到手指的颜色桥；
+      // 再沿矩形两轴 2% 分位内收，去掉剩余离群点。
+      final med = _medianBoundaryColor(rgba, w, boundary);
+      final clean = <(double, double)>[
+        for (final p in boundary)
+          if (_colorDist(rgba, w, p, med) <= 70) p,
+      ];
+      final use = clean.length >= 6 ? clean : boundary;
+      final baseRect = clean.length >= 6
+          ? _minAreaRect(_convexHull(clean))
+          : rect;
+      final tq = _trimQuad(use, baseRect, 0.02);
+      final tArea = _area(tq);
+      final rcen = _centroid(tq);
       if (rcen.$1 < 0.05 * w ||
           rcen.$1 > 0.95 * w ||
           rcen.$2 < 0.05 * h ||
           rcen.$2 > 0.95 * h) {
         continue;
       }
-      if (rectArea < minArea || rectArea > maxArea) continue;
-      out.add(BlobRegion(rect, rect, compSize, rectArea, aspect, minX, minY,
-          maxX, maxY, cluster, ring: true));
+      if (tArea < minArea || tArea > maxArea) continue;
+      final tsides = <double>[
+        for (var i = 0; i < 4; i++)
+          math.sqrt(_d2(tq[i], tq[(i + 1) % 4])),
+      ];
+      final tmn = tsides.reduce(math.min);
+      final tmx = tsides.reduce(math.max);
+      if (tmn <= 0 || tmx / tmn > maxAspect) continue;
+      var tx0 = tq[0].$1, tx1 = tq[0].$1;
+      var ty0 = tq[0].$2, ty1 = tq[0].$2;
+      for (final p in tq) {
+        if (p.$1 < tx0) tx0 = p.$1;
+        if (p.$1 > tx1) tx1 = p.$1;
+        if (p.$2 < ty0) ty0 = p.$2;
+        if (p.$2 > ty1) ty1 = p.$2;
+      }
+      out.add(BlobRegion(tq, tq, compSize, tArea, tmx / tmn,
+          tx0.round().clamp(0, w - 1), ty0.round().clamp(0, h - 1),
+          tx1.round().clamp(0, w - 1), ty1.round().clamp(0, h - 1), cluster,
+          ring: true));
       continue;
     }
 
@@ -631,6 +663,75 @@ List<BlobRegion> _regionsForCluster(
         maxX, maxY, cluster));
   }
   return out;
+}
+
+/// 边界像素的中位 RGB。
+(int, int, int) _medianBoundaryColor(
+    Uint8List rgba, int w, List<(double, double)> pts) {
+  final rs = <int>[], gs = <int>[], bs = <int>[];
+  for (final p in pts) {
+    final x = p.$1.round(), y = p.$2.round();
+    if (x < 0 || y < 0 || x >= w) continue;
+    final o = (y * w + x) * 4;
+    if (o + 2 >= rgba.length) continue;
+    rs.add(rgba[o]);
+    gs.add(rgba[o + 1]);
+    bs.add(rgba[o + 2]);
+  }
+  int med(List<int> v) {
+    if (v.isEmpty) return 0;
+    v.sort();
+    return v[v.length ~/ 2];
+  }
+
+  return (med(rs), med(gs), med(bs));
+}
+
+/// 像素颜色与参考色的欧氏距离。
+double _colorDist(
+    Uint8List rgba, int w, (double, double) p, (int, int, int) ref) {
+  final x = p.$1.round(), y = p.$2.round();
+  if (x < 0 || y < 0 || x >= w) return double.infinity;
+  final o = (y * w + x) * 4;
+  if (o + 2 >= rgba.length) return double.infinity;
+  final dr = rgba[o] - ref.$1;
+  final dg = rgba[o + 1] - ref.$2;
+  final db = rgba[o + 2] - ref.$3;
+  return math.sqrt((dr * dr + dg * dg + db * db).toDouble());
+}
+
+/// 沿矩形两轴按分位内收，丢掉离群边界像素（如连到手指的细桥）。
+List<(double, double)> _trimQuad(
+    List<(double, double)> boundary,
+    List<(double, double)> rect,
+    double trim) {
+  if (boundary.length < 8 || rect.length != 4) return rect;
+  final c = _centroid(rect);
+  var ux = rect[1].$1 - rect[0].$1;
+  var uy = rect[1].$2 - rect[0].$2;
+  final ul = math.sqrt(ux * ux + uy * uy);
+  if (ul < 1e-6) return rect;
+  ux /= ul;
+  uy /= ul;
+  final vx = -uy, vy = ux;
+  final us = <double>[], vs = <double>[];
+  for (final p in boundary) {
+    final dx = p.$1 - c.$1, dy = p.$2 - c.$2;
+    us.add(dx * ux + dy * uy);
+    vs.add(dx * vx + dy * vy);
+  }
+  us.sort();
+  vs.sort();
+  final i0 = (us.length * trim).floor().clamp(0, us.length - 1).toInt();
+  final i1 =
+      (us.length * (1 - trim)).ceil().clamp(0, us.length - 1).toInt() - 1;
+  if (i1 <= i0) return rect;
+  final umin = us[i0], umax = us[i1];
+  final vmin = vs[i0], vmax = vs[i1];
+  if (umax - umin < 2 || vmax - vmin < 2) return rect;
+  (double, double) pt(double u, double v) =>
+      (c.$1 + u * ux + v * vx, c.$2 + u * uy + v * vy);
+  return [pt(umin, vmin), pt(umax, vmin), pt(umax, vmax), pt(umin, vmax)];
 }
 
 /// 配对用面积。
