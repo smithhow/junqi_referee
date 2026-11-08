@@ -1,45 +1,45 @@
-// 颜色色块 / 凸包对照实验（Task 1）。
+// 颜色色块 / 凸包对照实验（Task 1）�?
 //
-// 说明：本文件是实验分支的独立实现，不改动主线。
-// 其中 _convexHull / _minAreaRect / _d2 / _centroid / _pointInPoly 复制自
+// 说明：本文件是实验分支的独立实现，不改动主线�?
+// 其中 _convexHull / _minAreaRect / _d2 / _centroid / _pointInPoly 复制�?
 // lib/services/region_quad.dart 的私有实现；_perimeter / _area /
-// _simplifyClosed / _dp / _dpRec 为该实验补齐的几何辅助函数。
+// _simplifyClosed / _dp / _dpRec 为该实验补齐的几何辅助函数�?
 
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-/// 聚类质心合并阈值（RGB 欧氏距离）。
+/// 聚类质心合并阈值（RGB 欧氏距离）�?
 const double _kMergeDist = 12.0;
 
-/// k-means 最大迭代次数。
+/// k-means 最大迭代次数�?
 const int _kMaxIter = 12;
 
-/// 质心移动量（灰阶）小于该值时提前收敛。
+/// 质心移动量（灰阶）小于该值时提前收敛�?
 const double _kMoveEps = 1.5;
 
 class BlobRegion {
-  /// 4~6 顶点，工作坐标。
+  /// 4~6 顶点，工作坐标�?
   final List<(double, double)> polygon;
 
-  /// 4 顶点，工作坐标。
+  /// 4 顶点，工作坐标�?
   final List<(double, double)> minAreaRect;
 
-  /// 连通域像素数（用于调试/显示；不能直接当棋子面积做配对）。
+  /// 连通域像素数（用于调试/显示；不能直接当棋子面积做配对）�?
   final int area;
 
-  /// 配对用的面积：正常块为多边形面积；出框块按可见边补全缺失角后估算。
+  /// 配对用的面积：正常块为多边形面积；出框块按可见边补全缺失角后估算�?
   final double matchArea;
 
-  /// minAreaRect 长边/短边。
+  /// minAreaRect 长边/短边�?
   final double aspect;
 
   final int minX, minY, maxX, maxY;
 
-  /// 该块所属的颜色聚类编号。
+  /// 该块所属的颜色聚类编号�?
   final int colorCluster;
 
-  /// 环形色块：反光把面拆成外圈+内部异簇。环形块以 minAreaRect 为边界，
-  /// 周边环带取底色，内部反光/文字保留，最终由 OCR 验真。
+  /// 环形色块：反光把面拆成外�?内部异簇。环形块�?minAreaRect 为边界，
+  /// 周边环带取底色，内部反光/文字保留，最终由 OCR 验真�?
   final bool ring;
 
   BlobRegion(this.polygon, this.minAreaRect, this.area, this.matchArea,
@@ -49,13 +49,13 @@ class BlobRegion {
   int get vertexCount => polygon.length;
 }
 
-/// 无预设颜色名的色块提取：k-means 颜色聚类 → 每簇连通域 → 凸包 → 近似四边形。
+/// 无预设颜色名的色块提取：k-means 颜色聚类 �?每簇连通域 �?凸包 �?近似四边形�?
 ///
-/// 几何门槛之后做成对唯一性过滤（剔除手指/背景/孤立块），
-/// 再按面积降序最多返回 [maxCandidates] 个候选。
+/// 几何门槛之后做成对唯一性过滤（剔除手指/背景/孤立块）�?
+/// 再按面积降序最多返�?[maxCandidates] 个候选�?
 ///
-/// [applyPairFilter] 为 false 时跳过成对唯一性过滤与候选数截断，
-/// 仅按面积降序返回所有通过几何门槛的块；默认 true 保持生产行为。
+/// [applyPairFilter] �?false 时跳过成对唯一性过滤与候选数截断�?
+/// 仅按面积降序返回所有通过几何门槛的块；默�?true 保持生产行为�?
 List<BlobRegion> colorBlobRegions(
   Uint8List rgba,
   int w,
@@ -68,6 +68,8 @@ List<BlobRegion> colorBlobRegions(
   double minQuadAreaRatio = 0.85,
   int maxCandidates = 5,
   bool applyPairFilter = true,
+  double ringTrim = 0.01,
+  double ringColorDist = 90,
 }) {
   final n = w * h;
   if (n <= 0) return const [];
@@ -79,7 +81,7 @@ List<BlobRegion> colorBlobRegions(
   final labels = _assignLabels(rgba, n, centroids);
   final remap = _mergeCentroids(centroids);
 
-  // 按 remap 归一化标签：同一连通分量统一取最小簇 id。
+  // �?remap 归一化标签：同一连通分量统一取最小簇 id�?
   final clusterCount = centroids.length ~/ 3;
   for (var i = 0; i < n; i++) {
     labels[i] = remap[labels[i]];
@@ -101,27 +103,26 @@ List<BlobRegion> colorBlobRegions(
     }
     if (!any) continue;
     final closed = _close3x3(mask, w, h);
-    out.addAll(_regionsForCluster(
-        closed, rgba, w, h, c, minArea, maxArea,
-        maxAspect, simplifyFrac, minQuadAreaRatio));
+    out.addAll(_regionsForCluster(closed, rgba, w, h, c, minArea, maxArea,
+        maxAspect, simplifyFrac, minQuadAreaRatio, ringTrim, ringColorDist));
   }
 
-  // 对比实验的 raw 列表：跳过包含过滤、成对过滤与截断，仅按面积降序。
+  // 对比实验�?raw 列表：跳过包含过滤、成对过滤与截断，仅按面积降序�?
   if (!applyPairFilter) {
     out.sort(_compareAreaDesc);
     return out;
   }
 
   // 包含过滤：质心落在更大候选多边形内的小块先剔除，
-  // 与边缘路径的 contained-region removal 保持一致。
+  // 与边缘路径的 contained-region removal 保持一致�?
   final candidates = _removeContained(out);
 
-  // 成对唯一性：取“互相是对方最佳伙伴”的配对，避免假块抢走真块。
+  // 成对唯一性：取“互相是对方最佳伙伴”的配对，避免假块抢走真块�?
   final pairs = _mutualBestPairs(candidates);
   pairs.sort((a, b) {
     final s = b.score.compareTo(a.score);
     if (s != 0) return s;
-    // 分数相同时优先保留更大的那一对，保证截断结果稳定。
+    // 分数相同时优先保留更大的那一对，保证截断结果稳定�?
     final am = math.max(a.a.matchArea, a.b.matchArea);
     final bm = math.max(b.a.matchArea, b.b.matchArea);
     return bm.compareTo(am);
@@ -137,7 +138,7 @@ List<BlobRegion> colorBlobRegions(
     return all;
   }
 
-  // 按整对截断：有效上限取偶数，保证不会拆散一对。
+  // 按整对截断：有效上限取偶数，保证不会拆散一对�?
   final cap = maxCandidates.isEven ? maxCandidates : maxCandidates - 1;
   if (cap <= 0) return const [];
 
@@ -151,10 +152,10 @@ List<BlobRegion> colorBlobRegions(
   return kept;
 }
 
-/// 一对互相最佳匹配的候选。
+/// 一对互相最佳匹配的候选�?
 typedef _BlobPair = ({BlobRegion a, BlobRegion b, double score});
 
-/// 互相是对方最高分配偶的块对。
+/// 互相是对方最高分配偶的块对�?
 List<_BlobPair> _mutualBestPairs(List<BlobRegion> all) {
   final n = all.length;
   final bestJ = List<int>.filled(n, -1);
@@ -179,7 +180,7 @@ List<_BlobPair> _mutualBestPairs(List<BlobRegion> all) {
   return out;
 }
 
-/// 配对分数：面积比 + 长宽比接近 + 相邻 + 顶点数接近；不满足硬条件返回 null。
+/// 配对分数：面积比 + 长宽比接�?+ 相邻 + 顶点数接近；不满足硬条件返回 null�?
 double? _pairScore(BlobRegion a, BlobRegion b) {
   if (!_isPartner(a, b)) return null;
   final minArea = math.min(a.matchArea, b.matchArea);
@@ -194,7 +195,7 @@ double? _pairScore(BlobRegion a, BlobRegion b) {
       1 / (1 + vertexDiff);
 }
 
-/// 稳定排序：面积降序，再按 minY、minX、colorCluster 升序。
+/// 稳定排序：面积降序，再按 minY、minX、colorCluster 升序�?
 int _compareAreaDesc(BlobRegion a, BlobRegion b) {
   final c = b.matchArea.compareTo(a.matchArea);
   if (c != 0) return c;
@@ -205,16 +206,16 @@ int _compareAreaDesc(BlobRegion a, BlobRegion b) {
   return a.colorCluster.compareTo(b.colorCluster);
 }
 
-/// 包含过滤：质心落在更大的候选多边形内则剔除（镜像边缘路径）。
+/// 包含过滤：质心落在更大的候选多边形内则剔除（镜像边缘路径）�?
 ///
-/// 仅用于成对过滤分支；raw 列表仍保留全部几何有效块。
+/// 仅用于成对过滤分支；raw 列表仍保留全部几何有效块�?
 List<BlobRegion> _removeContained(List<BlobRegion> all) {
   final kept = <BlobRegion>[];
   for (final r in all) {
     final c = _centroid(r.polygon);
     final contained = all.any((o) =>
         !identical(o, r) &&
-        // 环形块（背景/手的外圈）不能把真实实心棋子“包含”掉。
+        // 环形块（背景/手的外圈）不能把真实实心棋子“包含”掉�?
         !(o.ring && !r.ring) &&
         o.matchArea > r.matchArea * 1.1 &&
         o.polygon.length >= 3 &&
@@ -224,22 +225,22 @@ List<BlobRegion> _removeContained(List<BlobRegion> all) {
   return kept;
 }
 
-/// 两个块外接矩形之间的最近距离；重叠时返回 0。
+/// 两个块外接矩形之间的最近距离；重叠时返�?0�?
 double _bboxGap(BlobRegion a, BlobRegion b) {
   final dx = math.max(0, math.max(a.minX - b.maxX, b.minX - a.maxX));
   final dy = math.max(0, math.max(a.minY - b.maxY, b.minY - a.maxY));
   return math.sqrt(dx * dx + dy * dy);
 }
 
-/// 两个块是否满足配对硬条件。
+/// 两个块是否满足配对硬条件�?
 ///
-/// 条件：面积比 >= 1/1.3、长宽比差 <= 0.4、外接矩形间距 < 10、
-/// 颜色簇不同、近似多边形顶点数差 <= 2。
+/// 条件：面积比 >= 1/1.3、长宽比�?<= 0.4、外接矩形间�?< 10�?
+/// 颜色簇不同、近似多边形顶点数差 <= 2�?
 bool _isPartner(BlobRegion a, BlobRegion b) {
   if (a.colorCluster == b.colorCluster) return false;
   final minArea = math.min(a.matchArea, b.matchArea);
   final maxArea = math.max(a.matchArea, b.matchArea);
-  // 环形块（反光拆面）常因透视/外圈比伙伴大很多，放宽面积比。
+  // 环形块（反光拆面）常因透视/外圈比伙伴大很多，放宽面积比�?
   final minRatio = (a.ring || b.ring) ? 1 / 2.5 : 1 / 1.3;
   if (maxArea <= 0 || minArea / maxArea < minRatio) return false;
   if ((a.aspect - b.aspect).abs() > 0.4) return false;
@@ -248,10 +249,10 @@ bool _isPartner(BlobRegion a, BlobRegion b) {
   return true;
 }
 
-/// 确定性 k-means 初始化。
+/// 确定�?k-means 初始化�?
 ///
-/// 首个质心取全图像素中最接近均值颜色的像素；后续质心取“到已选质心最小距离”
-/// 最大的像素（farthest-point）；当最小距离为 0 时提前停止。
+/// 首个质心取全图像素中最接近均值颜色的像素；后续质心取“到已选质心最小距离�?
+/// 最大的像素（farthest-point）；当最小距离为 0 时提前停止�?
 List<double> _initCentroids(Uint8List rgba, int n, int k) {
   var mr = 0.0, mg = 0.0, mb = 0.0;
   for (var i = 0; i < n; i++) {
@@ -299,7 +300,7 @@ List<double> _initCentroids(Uint8List rgba, int n, int k) {
         farIdx = i;
       }
     }
-    if (farIdx < 0 || farD <= 0) break; // 距离为 0：所有像素已被覆盖
+    if (farIdx < 0 || farD <= 0) break; // 距离�?0：所有像素已被覆�?
     final o = farIdx * 4;
     centroids.addAll([
       rgba[o].toDouble(),
@@ -312,7 +313,7 @@ List<double> _initCentroids(Uint8List rgba, int n, int k) {
   return centroids;
 }
 
-/// 用第 [ci] 个质心更新每个像素到已选质心的最小平方距离。
+/// 用第 [ci] 个质心更新每个像素到已选质心的最小平方距离�?
 void _updateMinDist(
     Float64List minD, Uint8List rgba, int n, List<double> centroids, int ci) {
   final cr = centroids[ci * 3];
@@ -328,7 +329,7 @@ void _updateMinDist(
   }
 }
 
-/// 迭代重心更新，最多 [_kMaxIter] 次；质心移动 < [_kMoveEps] 灰阶提前停止。
+/// 迭代重心更新，最�?[_kMaxIter] 次；质心移动 < [_kMoveEps] 灰阶提前停止�?
 void _kmeans(Uint8List rgba, int n, List<double> centroids) {
   final m = centroids.length ~/ 3;
   final sumR = Float64List(m);
@@ -409,7 +410,7 @@ Uint8List _assignLabels(Uint8List rgba, int n, List<double> centroids) {
   return labels;
 }
 
-/// 合并欧氏距离 < [_kMergeDist] 的质心；并查集求连通分量，标签取最小簇 id。
+/// 合并欧氏距离 < [_kMergeDist] 的质心；并查集求连通分量，标签取最小簇 id�?
 List<int> _mergeCentroids(List<double> centroids) {
   final m = centroids.length ~/ 3;
   final parent = List<int>.generate(m, (i) => i);
@@ -431,7 +432,7 @@ List<int> _mergeCentroids(List<double> centroids) {
     final ra = find(a);
     final rb = find(b);
     if (ra == rb) return;
-    // 代表始终取较小 id，保证合并后标签最小。
+    // 代表始终取较�?id，保证合并后标签最小�?
     if (ra < rb) {
       parent[rb] = ra;
     } else {
@@ -454,7 +455,7 @@ List<int> _mergeCentroids(List<double> centroids) {
   return List<int>.generate(m, find);
 }
 
-/// 3×3 闭运算：先膨胀后腐蚀，画面边界外按 0 处理。
+/// 3×3 闭运算：先膨胀后腐蚀，画面边界外�?0 处理�?
 Uint8List _close3x3(Uint8List src, int w, int h) {
   return _erode3(_dilate3(src, w, h), w, h);
 }
@@ -504,7 +505,7 @@ Uint8List _erode3(Uint8List src, int w, int h) {
   return dst;
 }
 
-/// 对单簇闭运算后的 mask 做 8 邻域连通域提取 + 几何门槛过滤。
+/// 对单簇闭运算后的 mask �?8 邻域连通域提取 + 几何门槛过滤�?
 List<BlobRegion> _regionsForCluster(
   Uint8List closed,
   Uint8List rgba,
@@ -516,6 +517,8 @@ List<BlobRegion> _regionsForCluster(
   double maxAspect,
   double simplifyFrac,
   double minQuadAreaRatio,
+  double ringTrim,
+  double ringColorDist,
 ) {
   final n = w * h;
   final visited = Uint8List(n);
@@ -544,7 +547,7 @@ List<BlobRegion> _regionsForCluster(
       if (y > maxY) maxY = y;
       if (compSize > maxArea) tooBig = true;
 
-      // 出框块的色块常因抗锯齿/闭运算停在离边界 1~2px 处，这里放宽到 2px。
+      // 出框块的色块常因抗锯�?闭运算停在离边界 1~2px 处，这里放宽�?2px�?
       var isBoundary = (x <= 2 || y <= 2 || x >= w - 3 || y >= h - 3);
       if (isBoundary) touchBorder = true;
       for (var dy = -1; dy <= 1; dy++) {
@@ -577,8 +580,8 @@ List<BlobRegion> _regionsForCluster(
     if (hull.length < 3) continue;
 
     final poly = _simplifyClosed(hull, simplifyFrac * _perimeter(hull));
-    // 出框棋子被画面截断时，DP 可能只剩 3 个顶点；它仍可能是完整可读的棋子。
-    // 贴边块允许 3~6 顶点；画面内仍要求 4~6。
+    // 出框棋子被画面截断时，DP 可能只剩 3 个顶点；它仍可能是完整可读的棋子�?
+    // 贴边块允�?3~6 顶点；画面内仍要�?4~6�?
     final minVertices = touchBorder ? 3 : 4;
     if (poly.length < minVertices || poly.length > 6) continue;
 
@@ -586,8 +589,8 @@ List<BlobRegion> _regionsForCluster(
     if (rect.length != 4) continue;
     final rectArea = _area(rect);
     if (rectArea <= 0) continue;
-    // 出框块的可见面本来就不完整，DP/矩形比会很低；以红色 minRect 为准，
-    // 不再用这个比值删贴边块。画面内块仍保留近似四边形门槛。
+    // 出框块的可见面本来就不完整，DP/矩形比会很低；以红色 minRect 为准�?
+    // 不再用这个比值删贴边块。画面内块仍保留近似四边形门槛�?
     final sides = <double>[
       for (var i = 0; i < 4; i++)
         math.sqrt(_d2(rect[i], rect[(i + 1) % 4])),
@@ -598,23 +601,25 @@ List<BlobRegion> _regionsForCluster(
     final aspect = mx / mn;
     if (aspect > maxAspect) continue;
 
-    // 环形色块：外圈像素数远小于外接矩形（中间是反光/文字的另一簇）。
-    // 用 minRect 作为整颗棋子边界，不卡 DP/矩形比，也不强求连续边；
-    // 最终由 OCR 军衔 + 周边环带取色验真（手/阴影环没有文字会被淘汰）。
+    // 环形色块：外圈像素数远小于外接矩形（中间是反�?文字的另一簇）�?
+    // �?minRect 作为整颗棋子边界，不�?DP/矩形比，也不强求连续边；
+    // 最终由 OCR 军衔 + 周边环带取色验真（手/阴影环没有文字会被淘汰）�?
     final fill = rectArea <= 0 ? 1.0 : compSize / rectArea;
     if (fill < 0.35 && compSize >= minArea) {
-      // 先用“与环主色接近”过滤边界，去掉连到手指的颜色桥；
-      // 再沿矩形两轴 2% 分位内收，去掉剩余离群点。
+      // 先用“与环主色接近”过滤边界，去掉连到手指的颜色桥�?
+      // 再沿矩形两轴 2% 分位内收，去掉剩余离群点�?
       final med = _medianBoundaryColor(rgba, w, boundary);
       final clean = <(double, double)>[
         for (final p in boundary)
-          if (_colorDist(rgba, w, p, med) <= 70) p,
+          if (_colorDist(rgba, w, p, med) <= ringColorDist) p,
       ];
       final use = clean.length >= 6 ? clean : boundary;
       final baseRect = clean.length >= 6
           ? _minAreaRect(_convexHull(clean))
           : rect;
-      final tq = _trimQuad(use, baseRect, 0.02);
+      final tq = ringTrim <= 0
+          ? baseRect
+          : _trimQuad(use, baseRect, ringTrim);
       final tArea = _area(tq);
       final rcen = _centroid(tq);
       if (rcen.$1 < 0.05 * w ||
@@ -657,7 +662,7 @@ List<BlobRegion> _regionsForCluster(
     }
 
     final matchArea = _matchArea(poly, w, h, touchBorder);
-    // 面积带也用 matchArea（与配对口径一致）；连通域像素数会被文字/高光压低。
+    // 面积带也�?matchArea（与配对口径一致）；连通域像素数会被文�?高光压低�?
     if (matchArea < minArea || matchArea > maxArea) continue;
     out.add(BlobRegion(poly, rect, compSize, matchArea, aspect, minX, minY,
         maxX, maxY, cluster));
@@ -665,7 +670,7 @@ List<BlobRegion> _regionsForCluster(
   return out;
 }
 
-/// 边界像素的中位 RGB。
+/// 边界像素的中�?RGB�?
 (int, int, int) _medianBoundaryColor(
     Uint8List rgba, int w, List<(double, double)> pts) {
   final rs = <int>[], gs = <int>[], bs = <int>[];
@@ -687,7 +692,7 @@ List<BlobRegion> _regionsForCluster(
   return (med(rs), med(gs), med(bs));
 }
 
-/// 像素颜色与参考色的欧氏距离。
+/// 像素颜色与参考色的欧氏距离�?
 double _colorDist(
     Uint8List rgba, int w, (double, double) p, (int, int, int) ref) {
   final x = p.$1.round(), y = p.$2.round();
@@ -700,7 +705,7 @@ double _colorDist(
   return math.sqrt((dr * dr + dg * dg + db * db).toDouble());
 }
 
-/// 沿矩形两轴按分位内收，丢掉离群边界像素（如连到手指的细桥）。
+/// 沿矩形两轴按分位内收，丢掉离群边界像素（如连到手指的细桥）�?
 List<(double, double)> _trimQuad(
     List<(double, double)> boundary,
     List<(double, double)> rect,
@@ -734,11 +739,11 @@ List<(double, double)> _trimQuad(
   return [pt(umin, vmin), pt(umax, vmin), pt(umax, vmax), pt(umin, vmax)];
 }
 
-/// 配对用面积。
+/// 配对用面积�?
 ///
 /// 普通块直接用多边形面积（不是连通域像素数：文字/高光/反光会把
-/// 像素数显著压低，导致“看起来一样大”的两块面积比失真）。
-/// 出框块如果被画面截掉一个角，用可见边延长线补出缺失角，再加三角形面积。
+/// 像素数显著压低，导致“看起来一样大”的两块面积比失真）�?
+/// 出框块如果被画面截掉一个角，用可见边延长线补出缺失角，再加三角形面积�?
 double _matchArea(
     List<(double, double)> poly, int w, int h, bool touchBorder) {
   final visible = _area(poly);
@@ -747,8 +752,8 @@ double _matchArea(
   return completed ?? visible;
 }
 
-/// 补全被画面截掉的角：找到唯一的“贴边”边，延长它两侧的棋子边，
-/// 交点即缺失角；返回可见多边形面积 + 缺失三角形面积。
+/// 补全被画面截掉的角：找到唯一的“贴边”边，延长它两侧的棋子边�?
+/// 交点即缺失角；返回可见多边形面积 + 缺失三角形面积�?
 double? _completeMissingCorner(
     List<(double, double)> poly, int w, int h) {
   const tol = 2.5;
@@ -768,14 +773,14 @@ double? _completeMissingCorner(
       frameEdges.add(i);
     }
   }
-  if (frameEdges.length != 1) return null; // 多边截断/完整贴边：不强行补
+  if (frameEdges.length != 1) return null; // 多边截断/完整贴边：不强行�?
   final k = frameEdges.first;
   final a = poly[k], b = poly[(k + 1) % n];
   final prev = poly[(k - 1 + n) % n];
   final next = poly[(k + 2) % n];
   final m = _lineIntersection(prev, a, b, next);
   if (m == null) return null;
-  // 缺失角应在画面外；若在画面内，说明不是我们要补的截角。
+  // 缺失角应在画面外；若在画面内，说明不是我们要补的截角�?
   if (m.$1 > tol && m.$1 < w - 1 - tol && m.$2 > tol && m.$2 < h - 1 - tol) {
     return null;
   }
@@ -785,7 +790,7 @@ double? _completeMissingCorner(
   return visible + tri;
 }
 
-/// 两条直线 p1-p2 与 p3-p4 的交点；平行时返回 null。
+/// 两条直线 p1-p2 �?p3-p4 的交点；平行时返�?null�?
 (double, double)? _lineIntersection(
     (double, double) p1,
     (double, double) p2,
@@ -799,7 +804,7 @@ double? _completeMissingCorner(
   return (p1.$1 + t * dx1, p1.$2 + t * dy1);
 }
 
-// ---- 以下几何辅助函数复制/补齐自 region_quad.dart 的私有实现 ----
+// ---- 以下几何辅助函数复制/补齐�?region_quad.dart 的私有实�?----
 
 List<(double, double)> _convexHull(List<(double, double)> pts) {
   final p = [...pts]
@@ -877,7 +882,7 @@ double _d2((double, double) a, (double, double) b) {
   return (x / q.length, y / q.length);
 }
 
-// 与 region_quad 的私有几何辅助保持一致，用于包含过滤。
+// �?region_quad 的私有几何辅助保持一致，用于包含过滤�?
 bool _pointInPoly((double, double) p, List<(double, double)> poly) {
   var inside = false;
   for (var i = 0, j = poly.length - 1; i < poly.length; j = i++) {
@@ -891,7 +896,7 @@ bool _pointInPoly((double, double) p, List<(double, double)> poly) {
   return inside;
 }
 
-/// 闭合多边形周长。
+/// 闭合多边形周长�?
 double _perimeter(List<(double, double)> poly) {
   if (poly.length < 2) return 0;
   var sum = 0.0;
@@ -901,7 +906,7 @@ double _perimeter(List<(double, double)> poly) {
   return sum;
 }
 
-/// 多边形面积（鞋带公式，取绝对值）。
+/// 多边形面积（鞋带公式，取绝对值）�?
 double _area(List<(double, double)> poly) {
   if (poly.length < 3) return 0;
   var a = 0.0;
@@ -912,9 +917,9 @@ double _area(List<(double, double)> poly) {
   return a.abs() / 2;
 }
 
-/// 闭合多边形 Douglas–Peucker 简化。
+/// 闭合多边�?Douglas–Peucker 简化�?
 ///
-/// 先找相距最远的两点把环拆成两条链，分别 DP 后拼接。
+/// 先找相距最远的两点把环拆成两条链，分别 DP 后拼接�?
 List<(double, double)> _simplifyClosed(
     List<(double, double)> pts, double eps) {
   final n = pts.length;
@@ -990,3 +995,4 @@ void _dpRec(List<(double, double)> pts, int first, int last, double eps,
     _dpRec(pts, idx, last, eps, keep);
   }
 }
+
