@@ -69,7 +69,7 @@ List<BlobRegion> colorBlobRegions(
   int maxCandidates = 5,
   bool applyPairFilter = true,
   double ringTrim = 0.0,
-  double ringColorDist = 90,
+  double ringColorDist = 60,
 }) {
   final n = w * h;
   if (n <= 0) return const [];
@@ -995,5 +995,6 @@ void _dpRec(List<(double, double)> pts, int first, int last, double eps,
     _dpRec(pts, idx, last, eps, keep);
   }
 }
+
 
 
