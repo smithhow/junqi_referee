@@ -108,7 +108,7 @@ test('pair by length width ratio only', () {
 - [ ] **Step 2: Run test to verify it fails**
 
 - [ ] **Step 3: Implement**
-移除面积比，使用最长边与次短边计算 w/h 比，打分。
+移除面积比，使用两端近似直角边作为长宽，通常最长边与两端直角边计算 w/h 比，打分。
 
 - [ ] **Step 4: Run test**
 Expected PASS
