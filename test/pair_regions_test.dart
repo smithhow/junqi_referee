@@ -43,10 +43,10 @@ void main() {
     expect(await selectRegionPair([a, b], allValid), isNull);
   });
 
-  test('minRect 面积比超过 1.3 不配对', () async {
+  test('面积比不再使用，长宽比相同仍配对', () async {
     final a = region(0, 0, 100, 100, area: 10000);
     final b = region(105, 0, 223, 118, area: 14000);
-    expect(await selectRegionPair([a, b], allValid), isNull);
+    expect(await selectRegionPair([a, b], allValid), isNotNull);
   });
 
   test('面积比用 minRect，不用连通域像素数', () async {
