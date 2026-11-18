@@ -20,7 +20,7 @@ class SideColorSegmenter {
     final segs = <WallSegment>[];
     for (final comp in comps) {
       if (comp.length < 8) continue;
-      final pts = comp.map((i) => (i % w).toDouble(), (i ~/ w).toDouble()).toList();
+      final pts = comp.map((i) => ((i % w).toDouble(), (i ~/ w).toDouble())).toList();
       final line = _fitLine(pts);
       if (line == null) continue;
       final x0 = line.$1, y0 = line.$2, x1 = line.$3, y1 = line.$4;
@@ -36,23 +36,28 @@ class SideColorSegmenter {
     final len = math.sqrt(dx*dx + dy*dy);
     if (len < 1) return false;
     final nx = -dy/len, ny = dx/len;
-    final labs = <int>[];
+    final sideColors = <List<int>>[];
     for (final sign in [1.0, -1.0]) {
-      var cnt = 0;
-      var lab = 0;
-      for (var k = -4; k <= 4; k+=2) {
-        final px = (mx + dx*k/len*5 + nx*sign*8).round();
-        final py = (my + dy*k/len*5 + ny*sign*8).round();
-        if (px < 0 || py < 0 || px >= w || py >= h) continue;
-        final i = (py*w + px)*4;
-        final r = rgba[i], g = rgba[i+1], b = rgba[i+2];
-        final labi = _surfLab(r,g,b);
-        lab += labi;
-        cnt++;
+      final rs = <int>[], gs = <int>[], bs = <int>[];
+      for (final along in const [-4.0, 0.0, 4.0]) {
+        for (final off in const [7.0, 10.0]) {
+          final px = (mx + dx*along/len*4 + nx*sign*off).round();
+          final py = (my + dy*along/len*4 + ny*sign*off).round();
+          if (px < 0 || py < 0 || px >= w || py >= h) continue;
+          final i = (py*w + px)*4;
+          rs.add(rgba[i]); gs.add(rgba[i+1]); bs.add(rgba[i+2]);
+        }
       }
-      if (cnt > 0) labs.add(lab ~/ cnt);
+      if (rs.isEmpty) continue;
+      rs.sort(); gs.sort(); bs.sort();
+      sideColors.add([rs[rs.length~/2], gs[gs.length~/2], bs[bs.length~/2]]);
     }
-    return labs.length == 2 && labs[0] != labs[1];
+    if (sideColors.length < 2) return false;
+    final c0 = sideColors[0], c1 = sideColors[1];
+    final dist = math.sqrt(
+      math.pow(c0[0]-c1[0],2) + math.pow(c0[1]-c1[1],2) + math.pow(c0[2]-c1[2],2)
+    );
+    return dist > 40;
   }
 
   int _surfLab(int r,int g,int b) {
