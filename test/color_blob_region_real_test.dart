@@ -143,6 +143,27 @@ void main() {
     expect(ring.matchArea, greaterThan(ring.area));
   }, timeout: const Timeout(Duration(minutes: 5)));
 
+  test('CAP5402: 近似四边形门槛不应丢掉绿棋', () async {
+    final file = File(
+        r'D:\junqi_referee\junqi_refereeimages\CAP5402836410673998358.jpg');
+    if (!file.existsSync()) return;
+    final (rgba, w, h) = await _decodeToWorking(await file.readAsBytes());
+    final regions = colorBlobRegions(rgba, w, h);
+    expect(regions.length, 2);
+    expect(regions.any((r) => r.colorCluster == 8), isTrue,
+        reason: '绿棋应恢复为候选');
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
+  test('CAP9214: 背景环不能删除真棋子环', () async {
+    final file = File(
+        r'D:\junqi_referee\junqi_refereeimages\CAP9214872402364582111.jpg');
+    if (!file.existsSync()) return;
+    final (rgba, w, h) = await _decodeToWorking(await file.readAsBytes());
+    final regions = colorBlobRegions(rgba, w, h);
+    expect(regions.length, 2);
+    expect(regions.map((r) => r.colorCluster).toSet(), {3, 5});
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
   test('CAP1252: 出框5边形允许，并按补全面积与蓝块成对', () async {
     final file = File(
         r'D:\junqi_referee\junqi_refereeimages\CAP1252322357370569611.jpg');

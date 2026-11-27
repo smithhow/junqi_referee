@@ -158,6 +158,35 @@ Uint8List _twoDifferentArea({int w = 640, int h = 480}) {
   return rgba;
 }
 
+BlobRegion _blobRegionAt(
+  double x0,
+  double y0,
+  double x1,
+  double y1, {
+  required int cluster,
+  double? matchArea,
+}) {
+  final rect = <(double, double)>[
+    (x0, y0),
+    (x1, y0),
+    (x1, y1),
+    (x0, y1),
+  ];
+  final w = (x1 - x0).abs(), h = (y1 - y0).abs();
+  return BlobRegion(
+    rect,
+    rect,
+    (w * h).round(),
+    matchArea ?? w * h,
+    math.max(w, h) / math.max(1, math.min(w, h)),
+    x0.round(),
+    y0.round(),
+    x1.round(),
+    y1.round(),
+    cluster,
+  );
+}
+
 Uint8List _containedBlobPair({int w = 640, int h = 480}) {
   final rgba = Uint8List(w * h * 4);
   for (var y = 0; y < h; y++) {
@@ -187,20 +216,11 @@ Uint8List _containedBlobPair({int w = 640, int h = 480}) {
   return rgba;
 }
 
-/// 判断 [a] 在 [all] 中是否仍有配对块（复现成对过滤的几何条件）。
+/// 判断 [a] 在 [all] 中是否仍有配对块（直接复用生产配对规则）。
 bool _hasPartnerIn(List<BlobRegion> all, BlobRegion a) {
   for (final b in all) {
     if (identical(a, b)) continue;
-    if (a.colorCluster == b.colorCluster) continue;
-    final mn = math.min(a.area, b.area);
-    final mx = math.max(a.area, b.area);
-    if (mx == 0 || mn / mx < 1 / 1.3) continue;
-    if ((a.aspect - b.aspect).abs() > 0.4) continue;
-    final dx = math.max(0, math.max(a.minX - b.maxX, b.minX - a.maxX));
-    final dy = math.max(0, math.max(a.minY - b.maxY, b.minY - a.maxY));
-    if (math.sqrt(dx * dx + dy * dy) >= 10) continue;
-    if ((a.vertexCount - b.vertexCount).abs() > 2) continue;
-    return true;
+    if (blobPairScore(a, b) != null) return true;
   }
   return false;
 }
@@ -261,6 +281,33 @@ void main() {
     const w = 640, h = 480;
     final regions = colorBlobRegions(_twoDifferentArea(w: w, h: h), w, h);
     expect(regions, isEmpty);
+  });
+
+  test('CAP3699：蓝棋配真黄棋，不配过长的拇指环', () {
+    // 边长来自 CAP3699：蓝 116.7x80.2，黄 115.1x80.2，拇指环 148.7x82.0。
+    final blue = _blobRegionAt(120, 198, 236.7, 278.2,
+        cluster: 8, matchArea: 9366);
+    final yellow = _blobRegionAt(1, 146, 116.1, 226.2,
+        cluster: 4, matchArea: 8721);
+    final thumb = _blobRegionAt(241.7, 198, 390.4, 280.0,
+        cluster: 0, matchArea: 12195);
+
+    expect(blobPairScore(blue, yellow), isNotNull);
+    expect(blobPairScore(blue, thumb), isNull,
+        reason: '拇指环长边比 ${116.7 / 148.7} < 0.8');
+  });
+
+  test('minRect 重叠 > 25% 的两块不配对', () {
+    final a = _blobRegionAt(80, 150, 200, 250, cluster: 1);
+    final b = _blobRegionAt(160, 150, 280, 250, cluster: 2);
+    // 重叠 40x100 / 12000 = 33.3%。
+    expect(blobPairScore(a, b), isNull);
+  });
+
+  test('边长接近时面积字段差异不影响配对', () {
+    final a = _blobRegionAt(0, 0, 100, 100, cluster: 1, matchArea: 10000);
+    final b = _blobRegionAt(105, 0, 205, 100, cluster: 2, matchArea: 30000);
+    expect(blobPairScore(a, b), isNotNull);
   });
 
   test('间距 50px 的两块不配对 -> 空', () {

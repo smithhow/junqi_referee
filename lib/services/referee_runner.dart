@@ -185,7 +185,7 @@ class RefereeRunner {
   /// `cornerPoints` = 定向角点（顺序与 [RectCandidate.corners] 一致），
   /// `text` = 定位器读到的原文。
   RecognizedText _locatedPieceToBlock(LocatedPiece p) {
-    final corners = p.rect.corners();
+    final corners = p.polygon ?? p.rect.corners();
     var minX = corners.first.$1;
     var maxX = corners.first.$1;
     var minY = corners.first.$2;

@@ -79,6 +79,23 @@ Future<_PngFixture> _writePng(Uint8List rgba, int w, int h) async {
 
 class FakeOcr extends OcrService {
   final List<List<Offset>> quadScans = [];
+  final List<List<Offset>> polygonScans = [];
+  @override
+  Future<List<RecognizedText>> processPolygonRegion(
+    String imagePath,
+    List<Offset> polygon, {
+    double minShortSide = 360.0,
+  }) async {
+    polygonScans.add(polygon);
+    return const [
+      RecognizedText(
+        text: '排长',
+        boundingBox: Rect.fromLTWH(0, 0, 50, 50),
+        confidence: 1.0,
+      ),
+    ];
+  }
+
   @override
   Future<List<RecognizedText>> processQuadRegion(
     String imagePath,
@@ -120,7 +137,7 @@ void main() {
     final out = await PieceLocator(ocr: ocr, log: (_) {}).locate(path);
 
     expect(out.length, 2);
-    expect(ocr.quadScans.length, lessThanOrEqualTo(4));
+    expect(ocr.polygonScans.length, lessThanOrEqualTo(4));
   });
 
   test('色块分支：非预设色两块都能被 locate 选为两颗', () async {
@@ -139,7 +156,7 @@ void main() {
 
     expect(out.length, 2);
     expect(out.every((p) => p.rank == Rank.platoonCommander), isTrue);
-    expect(ocr.quadScans.length, lessThanOrEqualTo(4));
+    expect(ocr.polygonScans.length, lessThanOrEqualTo(4));
   });
 
   test('同色块 + 4px 灰缝：边缘路径 2 颗，色块路径同簇被剔空', () async {

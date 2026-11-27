@@ -1000,7 +1000,7 @@ bool _segmentSideColorsDifferent(Uint8List rgba, int w, int h, double x0, double
   final dist = math.sqrt(
     math.pow(c0[0]-c1[0],2) + math.pow(c0[1]-c1[1],2) + math.pow(c0[2]-c1[2],2)
   );
-  return dist > 40;
+  return dist > 30;
 }
 
 (double, double, double) _hsvOf(int r, int g, int b) {

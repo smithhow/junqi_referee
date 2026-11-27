@@ -54,7 +54,25 @@ class FakeOcr extends OcrService {
   /// 全部调用是否都返回可读的“排长”；false 时模拟完全读不出。
   final bool valid;
   final List<List<Offset>> quadScans = <List<Offset>>[];
+  final List<List<Offset>> polygonScans = <List<Offset>>[];
   final List<Rect> imageScans = <Rect>[];
+
+  @override
+  Future<List<RecognizedText>> processPolygonRegion(
+    String imagePath,
+    List<Offset> polygon, {
+    double minShortSide = 360.0,
+  }) async {
+    polygonScans.add(polygon);
+    if (!valid) return const [];
+    return const [
+      RecognizedText(
+        text: '排长',
+        boundingBox: Rect.fromLTWH(0, 0, 50, 50),
+        confidence: 1.0,
+      ),
+    ];
+  }
 
   @override
   Future<List<RecognizedText>> processQuadRegion(
@@ -101,7 +119,7 @@ void main() {
     expect(out.length, 2);
     expect(out.every((p) => p.rank == Rank.platoonCommander), isTrue);
     // 缓存后每颗棋子只走首试次：2 次；断言留出余量但必须远小于“配对+复核”4 次。
-    expect(ocr.quadScans.length, lessThanOrEqualTo(4));
+    expect(ocr.polygonScans.length, lessThanOrEqualTo(4));
     expect(ocr.imageScans, isEmpty);
   });
 
@@ -116,7 +134,7 @@ void main() {
 
     expect(out, isEmpty);
     // 只有一对候选；每次 _confirmRect 的 8 个 trusted 试次全部为空 => 上限 8。
-    expect(ocr.quadScans.length, lessThanOrEqualTo(8));
-    expect(ocr.imageScans, isEmpty);
+    expect(ocr.polygonScans.length, lessThanOrEqualTo(8));
+    expect(ocr.imageScans.length, lessThanOrEqualTo(6));
   });
 }

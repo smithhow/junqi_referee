@@ -27,7 +27,15 @@ class RankMapping {
     debugPrint('RankMapping.fromText called with: "$text"');
     
     // 先尝试精确匹配
-    final trimmed = text.trim();
+    final trimmed = text
+        .trim()
+        .replaceAll('營', '营')
+        .replaceAll('長', '长')
+        .replaceAll('團', '团')
+        .replaceAll('師', '师')
+        .replaceAll('連', '连')
+        .replaceAll('軍', '军')
+        .replaceAll('衛', '卫');
     if (_charToRank.containsKey(trimmed)) {
       debugPrint('RankMapping: exact match found: $trimmed');
       return _charToRank[trimmed]!;

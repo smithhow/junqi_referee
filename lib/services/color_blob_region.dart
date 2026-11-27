@@ -17,6 +17,12 @@ const int _kMaxIter = 12;
 /// 质心移动量（灰阶）小于该值时提前收敛�?
 const double _kMoveEps = 1.5;
 
+/// 配对时长边/短边各自允许的最小比值。
+const double _kMinSideRatio = 0.8;
+
+/// 两个 minRect 的最大允许重叠比（交集 / 较小矩形面积）。
+const double _kMaxOverlapRatio = 0.25;
+
 class BlobRegion {
   /// 4~6 顶点，工作坐标�?
   final List<(double, double)> polygon;
@@ -67,7 +73,7 @@ List<BlobRegion> colorBlobRegions(
   double maxAreaFrac = 0.20,
   double maxAspect = 2.6,
   double simplifyFrac = 0.04,
-  double minQuadAreaRatio = 0.85,
+  double minQuadAreaRatio = 0.84,
   int maxCandidates = 5,
   bool applyPairFilter = true,
   double ringTrim = 0.0,
@@ -165,7 +171,7 @@ List<_BlobPair> _mutualBestPairs(List<BlobRegion> all) {
   for (var i = 0; i < n; i++) {
     for (var j = 0; j < n; j++) {
       if (i == j) continue;
-      final s = _pairScore(all[i], all[j]);
+      final s = blobPairScore(all[i], all[j]);
       if (s != null && s > bestScore[i]) {
         bestScore[i] = s;
         bestJ[i] = j;
@@ -182,19 +188,21 @@ List<_BlobPair> _mutualBestPairs(List<BlobRegion> all) {
   return out;
 }
 
-/// 配对分数：面积比 + 长宽比接�?+ 相邻 + 顶点数接近；不满足硬条件返回 null�?
-double? _pairScore(BlobRegion a, BlobRegion b) {
+/// 配对分数：长边比 + 短边比 + 相邻；不满足硬条件返回 null。
+///
+/// 用两个 minRect 的长、短边分别比较，而不是面积/长宽比/顶点数：
+/// 面积接近但一边明显更长的假块（如手指环）会被长边比直接排除。
+
+double? blobPairScore(BlobRegion a, BlobRegion b) {
   if (!_isPartner(a, b)) return null;
-  final minArea = math.min(a.matchArea, b.matchArea);
-  final maxArea = math.max(a.matchArea, b.matchArea);
-  final ratio = maxArea <= 0 ? 0.0 : minArea / maxArea;
-  final aspectDiff = (a.aspect - b.aspect).abs();
+  final (la, sa) = _longShortSides(a);
+  final (lb, sb) = _longShortSides(b);
+  final longRatio =
+      math.max(la, lb) <= 0 ? 0.0 : math.min(la, lb) / math.max(la, lb);
+  final shortRatio =
+      math.max(sa, sb) <= 0 ? 0.0 : math.min(sa, sb) / math.max(sa, sb);
   final gap = _bboxGap(a, b);
-  final vertexDiff = (a.vertexCount - b.vertexCount).abs();
-  return ratio +
-      1 / (1 + aspectDiff) +
-      1 / (1 + gap) +
-      1 / (1 + vertexDiff);
+  return longRatio + shortRatio + 1 / (1 + gap);
 }
 
 /// 稳定排序：面积降序，再按 minY、minX、colorCluster 升序�?
@@ -218,7 +226,7 @@ List<BlobRegion> _removeContained(List<BlobRegion> all) {
     final contained = all.any((o) =>
         !identical(o, r) &&
         // 环形块（背景/手的外圈）不能把真实实心棋子“包含”掉�?
-        !(o.ring && !r.ring) &&
+        !o.ring &&
         o.matchArea > r.matchArea * 1.1 &&
         o.polygon.length >= 3 &&
         _pointInPoly(c, o.polygon));
@@ -234,21 +242,96 @@ double _bboxGap(BlobRegion a, BlobRegion b) {
   return math.sqrt(dx * dx + dy * dy);
 }
 
-/// 两个块是否满足配对硬条件�?
-///
-/// 条件：面积比 >= 1/1.3、长宽比�?<= 0.4、外接矩形间�?< 10�?
-/// 颜色簇不同、近似多边形顶点数差 <= 2�?
+/// 两个块是否满足配对硬条件：
+/// 颜色簇不同、长边比/短边比 >= 0.8、bbox 间距 < 10、minRect 重叠 <= 25%。
 bool _isPartner(BlobRegion a, BlobRegion b) {
   if (a.colorCluster == b.colorCluster) return false;
-  final minArea = math.min(a.matchArea, b.matchArea);
-  final maxArea = math.max(a.matchArea, b.matchArea);
-  // 环形块（反光拆面）常因透视/外圈比伙伴大很多，放宽面积比�?
-  final minRatio = (a.ring || b.ring) ? 1 / 2.5 : 1 / 1.3;
-  if (maxArea <= 0 || minArea / maxArea < minRatio) return false;
-  if ((a.aspect - b.aspect).abs() > 0.4) return false;
+  final (la, sa) = _longShortSides(a);
+  final (lb, sb) = _longShortSides(b);
+  final longRatio =
+      math.max(la, lb) <= 0 ? 0.0 : math.min(la, lb) / math.max(la, lb);
+  final shortRatio =
+      math.max(sa, sb) <= 0 ? 0.0 : math.min(sa, sb) / math.max(sa, sb);
+  if (longRatio < _kMinSideRatio || shortRatio < _kMinSideRatio) return false;
   if (_bboxGap(a, b) >= 10) return false;
-  if ((a.vertexCount - b.vertexCount).abs() > 2) return false;
+  if (_overlapRatio(a, b) > _kMaxOverlapRatio) return false;
   return true;
+}
+
+/// minRect 的长边和短边。
+(double, double) _longShortSides(BlobRegion r) {
+  final q = r.minAreaRect;
+  if (q.length < 2) return (0, 0);
+  final s0 = math.sqrt(_d2(q[0], q[1]));
+  final s1 = math.sqrt(_d2(q[1], q[2 % q.length]));
+  return s0 >= s1 ? (s0, s1) : (s1, s0);
+}
+
+/// 两个 minRect 的交集面积 / 较小 minRect 面积。
+double _overlapRatio(BlobRegion a, BlobRegion b) {
+  final aa = _area(a.minAreaRect);
+  final ab = _area(b.minAreaRect);
+  final mn = math.min(aa, ab);
+  if (mn <= 0) return 0;
+  return _polygonIntersectionArea(a.minAreaRect, b.minAreaRect) / mn;
+}
+
+/// 两个凸多边形的交集面积（Sutherland–Hodgman 裁剪）。
+double _polygonIntersectionArea(
+    List<(double, double)> subject, List<(double, double)> clip) {
+  if (subject.length < 3 || clip.length < 3) return 0;
+  var clipPoly = clip;
+  if (_signedArea(clipPoly) < 0) clipPoly = clipPoly.reversed.toList();
+  var output = <(double, double)>[...subject];
+  for (var i = 0; i < clipPoly.length && output.isNotEmpty; i++) {
+    final a = clipPoly[i];
+    final b = clipPoly[(i + 1) % clipPoly.length];
+    final input = output;
+    output = [];
+    var s = input.last;
+    for (final e in input) {
+      final sIn = _cross(a, b, s) >= -1e-9;
+      final eIn = _cross(a, b, e) >= -1e-9;
+      if (eIn) {
+        if (!sIn) {
+          final p = _segmentIntersection(s, e, a, b);
+          if (p != null) output.add(p);
+        }
+        output.add(e);
+      } else if (sIn) {
+        final p = _segmentIntersection(s, e, a, b);
+        if (p != null) output.add(p);
+      }
+      s = e;
+    }
+  }
+  return _area(output);
+}
+
+double _signedArea(List<(double, double)> poly) {
+  if (poly.length < 3) return 0;
+  var a = 0.0;
+  for (var i = 0; i < poly.length; i++) {
+    final j = (i + 1) % poly.length;
+    a += poly[i].$1 * poly[j].$2 - poly[j].$1 * poly[i].$2;
+  }
+  return a / 2;
+}
+
+double _cross((double, double) a, (double, double) b, (double, double) p) =>
+    (b.$1 - a.$1) * (p.$2 - a.$2) - (b.$2 - a.$2) * (p.$1 - a.$1);
+
+(double, double)? _segmentIntersection(
+    (double, double) p1,
+    (double, double) p2,
+    (double, double) p3,
+    (double, double) p4) {
+  final dx1 = p2.$1 - p1.$1, dy1 = p2.$2 - p1.$2;
+  final dx2 = p4.$1 - p3.$1, dy2 = p4.$2 - p3.$2;
+  final den = dx1 * dy2 - dy1 * dx2;
+  if (den.abs() < 1e-12) return null;
+  final t = ((p3.$1 - p1.$1) * dy2 - (p3.$2 - p1.$2) * dx2) / den;
+  return (p1.$1 + t * dx1, p1.$2 + t * dy1);
 }
 
 /// 确定�?k-means 初始化�?

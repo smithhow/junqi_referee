@@ -23,17 +23,20 @@ void main(){
     files.sort((a,b)=>a.path.compareTo(b.path));
     final samples = files.take(51).toList();
     var ok=0, fail=0;
+    final failed = <String>[];
     for(final f in samples){
       try{
         final (rgba,w,h) = await _decode(f.path);
         final quads = fitEdgeRansacQuads(rgba,w,h);
-        if(quads.length==2) ok++; else fail++;
+        if(quads.length==2) ok++; else {fail++; failed.add(f.path);}
       }catch(e){
         fail++;
+        failed.add('${f.path} $e');
         print('ERR ${f.path} $e');
       }
     }
     print('CAP 51 replay: ok=$ok fail=$fail');
+    print('Failed: ${failed.join('\n')}');
     expect(ok, greaterThan(0));
   }, timeout: const Timeout(Duration(minutes: 10)));
 }
