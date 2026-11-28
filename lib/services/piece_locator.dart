@@ -1905,6 +1905,7 @@ class PieceLocator {
               imagePath,
               poly,
               minShortSide: scale,
+              fast: true,
             ));
           } catch (_) {}
           if (rawTexts.isNotEmpty) break;

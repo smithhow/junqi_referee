@@ -1,4 +1,4 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -608,6 +608,7 @@ class OcrService {
     String imagePath,
     List<Offset> polygon, {
     double minShortSide = 360.0,
+    bool fast = false,
   }) async {
     try {
       final loaded = await _loadRgba(imagePath);
@@ -702,7 +703,7 @@ class OcrService {
         final (d, dw, dh) = turns == 0
             ? (data, mw, mh)
             : _rotateRgba90(data, mw, mh, turns);
-        final part = await _runCropOcr(d, dw, dh);
+        final part = await _runCropOcr(d, dw, dh, fast: fast);
         if (part.isNotEmpty) merged = _mergeResults(merged, part);
         if (hasRank(merged)) break;
       }
@@ -711,7 +712,7 @@ class OcrService {
         for (final deg in [-tilt, 180 - tilt]) {
           final rotated = await _rotateRgbaDegrees(data, mw, mh, deg);
           if (rotated == null) continue;
-          final part = await _runCropOcr(rotated.$1, rotated.$2, rotated.$3);
+          final part = await _runCropOcr(rotated.$1, rotated.$2, rotated.$3, fast: fast);
           if (part.isNotEmpty) merged = _mergeResults(merged, part);
           if (hasRank(merged)) break;
         }
@@ -721,7 +722,7 @@ class OcrService {
           final (d, dw, dh) = turns == 0
               ? (faceData, mw, mh)
               : _rotateRgba90(faceData, mw, mh, turns);
-          final part = await _runCropOcr(d, dw, dh);
+          final part = await _runCropOcr(d, dw, dh, fast: fast);
           if (part.isNotEmpty) merged = _mergeResults(merged, part);
           if (hasRank(merged)) break;
         }
@@ -730,7 +731,7 @@ class OcrService {
             final rotated = await _rotateRgbaDegrees(faceData, mw, mh, deg);
             if (rotated == null) continue;
             final part =
-                await _runCropOcr(rotated.$1, rotated.$2, rotated.$3);
+                await _runCropOcr(rotated.$1, rotated.$2, rotated.$3, fast: fast);
             if (part.isNotEmpty) merged = _mergeResults(merged, part);
             if (hasRank(merged)) break;
           }
@@ -909,13 +910,34 @@ class OcrService {
     return Rect.fromLTRB(x0, y0, x1, y1);
   }
   Future<List<RecognizedText>> _runCropOcr(
-      Uint8List cropped, int rw, int rh) async {
+      Uint8List cropped, int rw, int rh, {bool fast = false}) async {
     final input = InputImage.fromBitmap(
       bitmap: cropped,
       width: rw,
       height: rh,
     );
     var merged = await _extractResults(input);
+    final binary = _binarizeByBg(cropped, rw, rh);
+    var binaryDone = false;
+    // 快路径（仅 wall 多边形用）：原图与"高对比二值化"两趟得到的军衔一致
+    // 即短路，跳过红/gamma 两趟预处理——多数棋子从 4 趟识别降到 2 趟。
+    // 不一致或无唯一军衔则仍走完整 4 趟，难例鲁棒性不变。
+    if (fast) {
+      final rawRanks = _ranksOf(merged);
+      if (rawRanks.length == 1) {
+        final binRes = await _extractResults(InputImage.fromBitmap(
+          bitmap: binary,
+          width: rw,
+          height: rh,
+        ));
+        binaryDone = true;
+        merged = _mergeResults(merged, binRes);
+        final binRanks = _ranksOf(binRes);
+        if (binRanks.length == 1 && binRanks.first == rawRanks.first) {
+          return merged;
+        }
+      }
+    }
     Uint8List? processedRed;
     Uint8List? processedGamma;
     try {
@@ -949,15 +971,30 @@ class OcrService {
     // High-contrast glyph mask: dominant background -> white, glyph pixels ->
     // black. Embossed white-on-blue ranks are often too low-contrast for the
     // raw crop but read cleanly as black-on-white.
-    final binary = _binarizeByBg(cropped, rw, rh);
-    merged = _mergeResults(
-        merged,
-        await _extractResults(InputImage.fromBitmap(
-          bitmap: binary,
-          width: rw,
-          height: rh,
-        )));
+    if (!binaryDone) {
+      merged = _mergeResults(
+          merged,
+          await _extractResults(InputImage.fromBitmap(
+            bitmap: binary,
+            width: rw,
+            height: rh,
+          )));
+    }
     return merged;
+  }
+
+  /// 结果里出现过的"有效军衔"集合（剔除乱码/非军衔文本）。
+  Set<Rank> _ranksOf(List<RecognizedText> rs) {
+    final out = <Rank>{};
+    for (final r in rs) {
+      final cleaned = CharDeduction.filterToKnownChars(r.text);
+      if (cleaned.isEmpty || !CharDeduction.isValidTextForAnyRank(cleaned)) {
+        continue;
+      }
+      final rk = RankMapping.fromText(cleaned);
+      if (rk != Rank.unknown) out.add(rk);
+    }
+    return out;
   }
 
   Uint8List _binarizeByBg(Uint8List rgba, int w, int h) {
