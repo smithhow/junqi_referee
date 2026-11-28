@@ -1,7 +1,7 @@
-file,rankA,bgA,textA,rankB,bgB,textB
-20261102_144436_549_photo0.jpg,platoonCommander,yellow,black,platoonCommander,green,yellow
-20261102_144436_549_photo1.jpg,platoonCommander,yellow,black,platoonCommander,green,yellow
-20261102_144436_549_photo2.jpg,platoonCommander,yellow,black,platoonCommander,green,yellow
+﻿file,rankA,bgA,textA,rankB,bgB,textB
+20261102_144436_549_photo0.jpg,platoonCommander,yellow,green,platoonCommander,green,yellow
+20261102_144436_549_photo1.jpg,platoonCommander,yellow,green,platoonCommander,green,yellow
+20261102_144436_549_photo2.jpg,platoonCommander,yellow,green,platoonCommander,green,yellow
 20261102_144458_970_photo0.jpg,regimentCommander,blue,yellow,platoonCommander,green,yellow
 20261102_144458_970_photo1.jpg,regimentCommander,blue,yellow,platoonCommander,green,yellow
 20261102_144458_970_photo2.jpg,regimentCommander,blue,yellow,platoonCommander,green,yellow
@@ -14,6 +14,6 @@ file,rankA,bgA,textA,rankB,bgB,textB
 20261102_144559_225_photo0.jpg,landmine,white,red,bomb,yellow,green
 20261102_144559_225_photo1.jpg,landmine,white,red,bomb,yellow,green
 20261102_144559_225_photo2.jpg,landmine,white,red,bomb,yellow,green
-20261102_144625_891_photo0.jpg,landmine,yellow,black,platoonCommander,blue,yellow
-20261102_144625_891_photo1.jpg,landmine,yellow,black,platoonCommander,blue,yellow
-20261102_144625_891_photo2.jpg,landmine,yellow,black,platoonCommander,blue,yellow
+20261102_144625_891_photo0.jpg,landmine,yellow,green,platoonCommander,blue,yellow
+20261102_144625_891_photo1.jpg,landmine,yellow,green,platoonCommander,blue,yellow
+20261102_144625_891_photo2.jpg,landmine,yellow,green,platoonCommander,blue,yellow

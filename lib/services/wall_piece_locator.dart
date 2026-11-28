@@ -30,24 +30,36 @@ class WallPieceBox {
 class WallPieceLocator {
   static const double wallCoeff = 0.6;
   static const double wallCoeffFallback = 0.5;
-  static const int pieceMinArea = 1500;
-  static const int pieceMaxArea = 12000;
-  static const double minSideLen = 20;
-  static const double matchTol = 0.78;
-  static const double maxPairGap = 45;
-  static const double translateMinCov = 0.5;
+
+  // 尺寸闸以「归一化工作帧长边 ref=max(w,h)」为基准表达，而非绝对像素预设：
+  // 任何分辨率先归一到同一长边，棋子长宽随 ref 等比缩放，故面积按 ref^2、
+  // 边长/间距按 ref 缩放。基准值取自 ref=480 时的实测：面积 1500–12000、
+  // 最短边 20、成对间距 45。
+  static const double _refAt = 480.0;
+  static const double pieceAreaMinFrac = 1500.0 / (_refAt * _refAt);
+  static const double pieceAreaMaxFrac = 12000.0 / (_refAt * _refAt);
+  static const double minSideFrac = 20.0 / _refAt;
+  static const double maxGapFrac = 45.0 / _refAt;
+  static const double matchTol = 0.78; // 两枚长/短比（无量纲）
+  static const double translateMinCov = 0.5; // 平移枚周长贴墙覆盖率（无量纲）
 
   /// Returns 0, 1 or 2 piece boxes. When two are returned they are the pair.
   static List<WallPieceBox> locate(Uint8List rgba, int w, int h) {
     final g = colorSobel(rgba, w, h);
     final thr = otsuGradThreshold(g);
     if (thr <= 0) return const [];
+    final ref = (w > h ? w : h).toDouble();
+    final minArea = (pieceAreaMinFrac * ref * ref).round();
+    final maxArea = (pieceAreaMaxFrac * ref * ref).round();
+    final minSide = minSideFrac * ref;
+    final maxGap = maxGapFrac * ref;
     List<WallPieceBox> single = const [];
     for (final coef in [wallCoeff, wallCoeffFallback]) {
       final base = nonMaxSuppressAbs(g, thr * coef);
       for (var r = 1; r <= 2; r++) {
         final wall = _close(base, w, h, r);
-        final res = _solve(wall, base, w, h);
+        final res = _solve(wall, base, w, h,
+            minArea: minArea, maxArea: maxArea, minSide: minSide, maxGap: maxGap);
         if (res.length == 2) return res;
         if (res.length == 1 && single.isEmpty) single = res;
       }
@@ -55,8 +67,18 @@ class WallPieceLocator {
     return single;
   }
 
-  static List<WallPieceBox> _solve(Uint8List wall, Uint8List base, int w, int h) {
-    final faces = _pieceFaces(wall, w, h);
+  static List<WallPieceBox> _solve(
+    Uint8List wall,
+    Uint8List base,
+    int w,
+    int h, {
+    required int minArea,
+    required int maxArea,
+    required double minSide,
+    required double maxGap,
+  }) {
+    final faces = _pieceFaces(wall, w, h,
+        minArea: minArea, maxArea: maxArea, minSide: minSide);
     // independent pair
     for (var i = 0; i < faces.length; i++) {
       for (var j = i + 1; j < faces.length; j++) {
@@ -64,7 +86,7 @@ class WallPieceLocator {
         final lr = math.min(a.longSide, b.longSide) / math.max(a.longSide, b.longSide);
         final sr = math.min(a.shortSide, b.shortSide) / math.max(a.shortSide, b.shortSide);
         if (lr < matchTol || sr < matchTol) continue;
-        if (_bboxGap(a.rect, b.rect) > maxPairGap) continue;
+        if (_bboxGap(a.rect, b.rect) > maxGap) continue;
         return [a, b];
       }
     }
@@ -98,7 +120,14 @@ class WallPieceLocator {
     return [f];
   }
 
-  static List<WallPieceBox> _pieceFaces(Uint8List wall, int w, int h) {
+  static List<WallPieceBox> _pieceFaces(
+    Uint8List wall,
+    int w,
+    int h, {
+    required int minArea,
+    required int maxArea,
+    required double minSide,
+  }) {
     final n = w * h;
     final label = Int32List(n)..fillRange(0, n, -1);
     final out = <WallPieceBox>[];
@@ -123,7 +152,7 @@ class WallPieceLocator {
           }
         }
       }
-      if (cells.length < pieceMinArea || cells.length > pieceMaxArea) continue;
+      if (cells.length < minArea || cells.length > maxArea) continue;
       final pts = <(double, double)>[
         for (final i in cells) ((i % w).toDouble(), (i ~/ w).toDouble()),
       ];
@@ -131,7 +160,7 @@ class WallPieceLocator {
       if (rect.length != 4) continue;
       final lens = _sideLens(rect);
       final lo = lens.reduce(math.min), hi = lens.reduce(math.max);
-      if (lo < minSideLen) continue;
+      if (lo < minSide) continue;
       out.add(WallPieceBox(rect, hi, lo));
     }
     out.sort((a, b) => (b.longSide * b.shortSide).compareTo(a.longSide * a.shortSide));

@@ -2071,7 +2071,10 @@ class ColorDetector {
   /// Background-colour class of a ring pixel. Text/glare/table return null,
   /// so the ring dominance test only counts painted piece face.
   PieceColor? _bandBgClass(HSVColor c) {
-    if (c.v > 0.70 && c.s < 0.25) return PieceColor.white;
+    // 白面在室内光下常偏灰（实测 v≈0.65–0.70、s≈0.02），旧阈值 v>0.70 把
+    // 一半白面判成 null，使 white 占比不足 50% → 整枚判 unknown（白/红子）。
+    // 白色本质是低饱和中性色，放宽 v 下限即可稳妥识别。
+    if (c.s < 0.25 && c.v > 0.55) return PieceColor.white;
     if (c.h >= 190 && c.h < 270 && c.b > c.g * 1.1) return PieceColor.blue;
     if (c.h >= 80 && c.h < 190) return PieceColor.green;
     if (c.h < 80 && c.r > c.g * 1.02) return PieceColor.yellow;

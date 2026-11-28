@@ -16,6 +16,7 @@ import 'line_detector.dart';
 import 'ocr_service.dart';
 import 'pair_regions.dart';
 import 'region_quad.dart';
+import 'wall_piece_locator.dart';
 
 /// 涓€涓煩褰㈠€欓€夈€?
 ///
@@ -1733,26 +1734,55 @@ class PieceLocator {
     // 銆愪富璺緞銆戣竟缂樺尯鍩熷洓杈瑰舰锛氬厛鑱氬嚭鍧楃姸鍖哄煙锛屽啀鎸戞渶鍍忓悓涓€棰楁瀛愮殑涓€瀵广€?
     if (kUseRegionQuads) {
       // 瀹為獙鍒嗘敮锛氳壊鍧楀嚫鍖呮渶灏忓鎺ョ煩褰紱榛樿鍏抽棴锛屼粛璧拌竟缂樺尯鍩熴€?
-      final regions = debugUseColorBlobHull
-          ? colorBlobRegions(rgba, w, h)
-              // 閰嶅闈㈢Н鐢?matchArea锛堝杈瑰舰/琛ュ叏闈㈢Н锛夛紝涓嶈兘鐢ㄨ繛閫氬煙鍍忕礌鏁般€?
-              .map((b) => RegionQuad(b.minAreaRect, b.matchArea.round(),
-                  b.aspect, b.minX, b.minY, b.maxX, b.maxY))
-              .toList()
-          : debugUseLocalLineFit
-              ? _wallRegionsOrFallback(rgba, w, h)
-              : debugUseEdgeGridFit
-                  ? fitEdgeGridQuads(rgba, w, h)
-                  : edgeRegions(rgba, w, h);
-      final polygons = fitEdgePolygonsForSeeds(
-        rgba,
-        w,
-        h,
-        [for (final r in regions) r.quad],
-      );
+      // 浼樺厛鐢ㄥ凡楠岃瘉鐨勫鍍忕礌瀹氫綅鍣紙CAP51 51/51銆乺EAL18 18/18锛夈€?
+      // WallPieceLocator 作主路径：设备端已验证恰好两枚（CAP51 51/51、
+      // REAL18 18/18，且配对框经人工确认正确）。它给出 2 枚就直接采用，
+      // 否则回落到下方 debug/边缘区域路径。
+      final wallBoxes = WallPieceLocator.locate(rgba, w, h);
+      final usedWallLocator = wallBoxes.length == 2;
+      final List<RegionQuad> regions;
+      if (usedWallLocator) {
+        regions = [
+          for (final bx in wallBoxes)
+            RegionQuad(
+              bx.rect,
+              (bx.longSide * bx.shortSide).round(),
+              bx.aspect,
+              bx.rect.map((p) => p.$1.round()).reduce(math.min),
+              bx.rect.map((p) => p.$2.round()).reduce(math.min),
+              bx.rect.map((p) => p.$1.round()).reduce(math.max),
+              bx.rect.map((p) => p.$2.round()).reduce(math.max),
+            ),
+        ];
+      } else {
+        regions = debugUseColorBlobHull
+            ? colorBlobRegions(rgba, w, h)
+                // 閰嶅鏂归潰绉敤 matchArea锛堝杈瑰舰/琛ュ叏闈㈢Н锛夛紝涓嶈兘鐢ㄨ繛閫氬煙鍍忕礌鏁般€?
+                .map((b) => RegionQuad(b.minAreaRect, b.matchArea.round(),
+                    b.aspect, b.minX, b.minY, b.maxX, b.maxY))
+                .toList()
+            : debugUseLocalLineFit
+                ? _wallRegionsOrFallback(rgba, w, h)
+                : debugUseEdgeGridFit
+                    ? fitEdgeGridQuads(rgba, w, h)
+                    : edgeRegions(rgba, w, h);
+      }
       final polygonOf = <RegionQuad, List<(double, double)>>{};
-      for (var i = 0; i < regions.length && i < polygons.length; i++) {
-        polygonOf[regions[i]] = polygons[i].points;
+      if (usedWallLocator) {
+        // Wall-piece 矩形已是准确紧框，直接用作 OCR 裁切多边形，避免精修改歪。
+        for (final r in regions) {
+          polygonOf[r] = r.quad;
+        }
+      } else {
+        final polygons = fitEdgePolygonsForSeeds(
+          rgba,
+          w,
+          h,
+          [for (final r in regions) r.quad],
+        );
+        for (var i = 0; i < regions.length && i < polygons.length; i++) {
+          polygonOf[regions[i]] = polygons[i].points;
+        }
       }
       // 鎸?RegionQuad 瀹炰緥缂撳瓨纭缁撴灉锛堝惈 null锛夛細閰嶅鏍￠獙涓庢渶缁堝彇鍊煎叡鐢?
       // 鍚屼竴娆?OCR锛岄伩鍏嶈儨鍑虹殑涓€瀵硅閲嶅璇嗗埆涓ら亶锛涗篃閬垮厤鍚屼竴鍖哄煙琚弽澶嶆壂鎻忋€?
@@ -1773,11 +1803,29 @@ class PieceLocator {
       }
 
       // 閰嶅鏃跺厛鐢?OCR 缁撴灉鍋氭牎楠岋紝绛涙帀璇讳笉鍑哄啗琛旂殑鍖哄煙銆?
+      if (usedWallLocator && regions.length == 2) {
+        // WallPieceLocator 已给出恰好两枚且均已校验；直接各自 OCR 确认，
+        // 避开 selectRegionPair 的 gap>=10 / 长宽差>0.4 等几何约束误杀有效对
+        // （定位器允许平移配对 gap<=45，与此处阈值不一致）。
+        final pa = await confirm(regions[0]);
+        final pb = await confirm(regions[1]);
+        if (pa != null && pb != null) {
+          final top = _topNonOverlapping([pa, pb]);
+          if (top.length >= 2) {
+            _log('PieceLocator: wall-locator direct pair -> ${top.length}');
+            return top;
+          }
+        }
+      }
       final pair = await selectRegionPair(
         regions,
         (r) async => (await confirm(r))?.rawText,
         // 鑹插潡鍒嗘敮鐨勭幆褰㈠潡锛堝弽鍏夋媶闈級闈㈢Н宸彲鑳借緝澶э紝鏀惧閰嶅姣斻€?
-        minAreaRatio: debugUseColorBlobHull ? 1 / 2.5 : 1 / 1.3,
+        minAreaRatio: usedWallLocator
+            ? 1 / 3
+            : debugUseColorBlobHull
+                ? 1 / 2.5
+                : 1 / 1.3,
       );
       if (pair != null) {
         // 閰嶅鏍￠獙宸茬‘璁よ繖瀵瑰尯鍩熷彲璇伙紝鐩存帴澶嶇敤缂撳瓨閲岀殑 LocatedPiece銆?
@@ -1874,7 +1922,10 @@ class PieceLocator {
             if (rawTexts.isNotEmpty) break;
           }
         }
-      } else {
+      }
+      // 多边形精确裁切读不到字时（如紧贴墙的窄边棋子、字贴边/反光），
+      // 追加带外扩与多角度旋转的四边形裁切兜底，避免 WALL 紧框使 OCR 失败。
+      if (poly == null || rawTexts.isEmpty) {
         final base = _expandQuad(quad, 1.04);
         // Oriented crop only. Try the exact quad, a small pad, and a higher
         // rectification scale. No axis-aligned fallback: a rotated piece's AABB
