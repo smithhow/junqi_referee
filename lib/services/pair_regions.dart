@@ -12,13 +12,15 @@ class RegionPair {
 
 /// 从边缘区域中选出最可能成对的一对。
 ///
-/// 候选条件：面积比 ≥ 1/1.3、长宽比差值 ≤ 0.4、bbox 最小间距 < 10px。
+/// 候选条件：仅用长宽比——两区 aspect 之比 ≥ 0.9、aspect 差 ≤ 0.4、
+/// bbox 最小间距 < 20px。不再用面积比：棋子内部的文字/高光会让连通域像素
+/// 面积失真，但外形长宽比稳定（CAP3699 回归）。
 /// 按 score 降序，最多对前 8 对调用 [ocrValid]；先校验 a，再校验 b，
 /// 两者都非空即返回，否则返回 null。
 Future<RegionPair?> selectRegionPair(
   List<RegionQuad> regions,
   Future<String?> Function(RegionQuad) ocrValid, {
-  double minAreaRatio = 1 / 1.3,
+  double minAreaRatio = 1 / 1.3, // 已弃用：配对仅用长宽比
 }) async {
   if (regions.length < 2) return null;
 
@@ -26,16 +28,17 @@ Future<RegionPair?> selectRegionPair(
   for (var i = 0; i < regions.length; i++) {
     for (var j = i + 1; j < regions.length; j++) {
       final a = regions[i], b = regions[j];
-      // 面积比过小说明尺寸差异大，不视为同一颗棋子
-      final ratio = _areaRatio(a.area, b.area);
-      if (ratio < minAreaRatio) continue;
+      if (a.aspect <= 0 || b.aspect <= 0) continue;
+      // 长宽比相似（不用面积比，避免内部文字/高光导致的像素面积失真）
+      final ratio = math.min(a.aspect, b.aspect) / math.max(a.aspect, b.aspect);
+      if (ratio < 0.9) continue;
       // 长宽比差异过大说明形状不同
       final aspectDiff = (a.aspect - b.aspect).abs();
       if (aspectDiff > 0.4) continue;
       // bbox 间距过大说明不相邻
       final gap = _bboxGap(a, b);
-      if (gap >= 10.0) continue;
-      // 综合评分：面积越接近、形状越像、间距越小，分数越高
+      if (gap >= 20.0) continue;
+      // 综合评分：长宽越接近、形状越像、间距越小，分数越高
       final score = ratio + 1 / (1 + aspectDiff) + 1 / (1 + gap);
       candidates.add(_Candidate(a, b, score));
     }
@@ -61,14 +64,6 @@ class _Candidate {
   final double score;
 
   _Candidate(this.a, this.b, this.score);
-}
-
-/// 两个区域的面积比，始终在 (0, 1] 之间；任一面为 0 时返回 0。
-double _areaRatio(int a, int b) {
-  if (a <= 0 || b <= 0) return 0;
-  final mn = math.min(a, b);
-  final mx = math.max(a, b);
-  return mn / mx;
 }
 
 /// 两个 bbox 的最小间距：逐轴取区间空隙，再求欧氏距离。
