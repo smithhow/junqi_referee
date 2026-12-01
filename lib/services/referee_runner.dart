@@ -103,6 +103,10 @@ class RefereeRunner {
   /// 只做文件复制/写入，不参与任何识别或裁决逻辑。
   static bool debugSaveFrames = true;
 
+  /// Step0"验证帧"开关。默认关闭以省时：该帧只用于日志/10cm 提示，不拦截
+  /// 识别流程，却要多拍一张并跑一次 locate。需要排查时置 true 打开。
+  static bool debugVerifyFrame = false;
+
   /// 本轮裁判的调试文件名前缀（每次 [call] 重新生成）。
   String _debugRunId = '';
 
@@ -243,7 +247,9 @@ class RefereeRunner {
     if (debugSaveFrames) _debugRunId = _timestampId(DateTime.now());
 
     try {
-      // Step 0: 验证检测
+      // Step 0: 验证检测（默认关闭省时：仅日志/10cm 提示、不拦截识别。
+      // 需要排查时置 debugVerifyFrame=true。）
+      if (debugVerifyFrame) {
       _setState(() => processingStep = '0. 验证检测');
       final verifyPath = await camera.captureFrame();
       if (verifyPath != null && centerDetector.hasReference) {
@@ -285,6 +291,7 @@ class RefereeRunner {
             _log('VerifyLocator: 可信紧四边形不足 2（${verifyLocated.length}），先继续开闪光识别');
           }
         }
+      }
       }
 
       // Step 1: 闪光灯
@@ -423,6 +430,21 @@ class RefereeRunner {
             allDebugPhotos.add(p);
           }
           photosWithResults++;
+        }
+        // 自适应提前停：已拍≥2张且其中两张独立结论一致（顺序无关）→ 多数已定，
+        // 不再拍第3张（干净场景提速；两张不一致才继续拍第3张做多数票）。
+        if (photoAsms.length >= 2) {
+          final cnt = <String, int>{};
+          for (final a in photoAsms) {
+            final k1 = '${a.piece1.rank.name}/${a.piece1.color.name}';
+            final k2 = '${a.piece2.rank.name}/${a.piece2.color.name}';
+            final k = (k1.compareTo(k2) <= 0) ? '$k1|$k2' : '$k2|$k1';
+            cnt[k] = (cnt[k] ?? 0) + 1;
+          }
+          if (cnt.values.any((v) => v >= 2)) {
+            _log('Photo consensus after ${photoAsms.length} shots -> stop early');
+            break;
+          }
         }
       }
 
