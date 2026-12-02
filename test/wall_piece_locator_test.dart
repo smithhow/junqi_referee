@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:junqi_referee/services/wall_piece_locator.dart';
+import 'fixtures/fixture_paths.dart' as fp;
 
 Future<(Uint8List, int, int)> _decode(File f) async {
   final bytes = await f.readAsBytes();
@@ -11,7 +12,8 @@ Future<(Uint8List, int, int)> _decode(File f) async {
   const target = 480;
   final k = target / (ow > oh ? ow : oh);
   final w = (ow * k).round(), h = (oh * k).round();
-  final fr = await (await ui.instantiateImageCodec(bytes, targetWidth: w, targetHeight: h)).getNextFrame();
+  final fr = await (await ui.instantiateImageCodec(bytes,
+      targetWidth: w, targetHeight: h)).getNextFrame();
   final bd = await fr.image.toByteData(format: ui.ImageByteFormat.rawRgba);
   return (bd!.buffer.asUint8List(), w, h);
 }
@@ -22,21 +24,36 @@ Future<int> _run(List<File> files) async {
     final (rgba, w, h) = await _decode(f);
     final boxes = WallPieceLocator.locate(rgba, w, h);
     if (boxes.length == 2) ok++;
+    // ignore: avoid_print
     print('${f.uri.pathSegments.last}: n=${boxes.length}');
   }
   return ok;
 }
 
 void main() {
-  test('wall_piece_locator dataset', () async {
-    final root = Directory(r'D:\junqi_referee\junqi_refereeimages');
-    final cap = root.listSync(recursive: true).whereType<File>().where((f) => f.path.endsWith('.jpg') && f.path.contains('CAP')).toList()..sort((a, b) => a.path.compareTo(b.path));
-    final caps = cap.take(51).toList();
-    final real = root.listSync(recursive: true).whereType<File>().where((f) => f.path.endsWith('.jpg') && f.path.contains('real_20261102') && f.uri.pathSegments.last.contains('photo')).toList()..sort((a, b) => a.path.compareTo(b.path));
-    final capOk = await _run(caps);
-    final realOk = await _run(real);
-    print('=== CAP51 n=2: $capOk/${caps.length}');
-    print('=== REAL18 n=2: $realOk/${real.length}');
-    expect(capOk, greaterThan(0));
+  test('wall_piece_locator 命中', () async {
+    final full = Platform.environment['JUNQI_FULL_IMAGES'];
+    final List<File> files;
+    if (full != null && Directory(full).existsSync()) {
+      files = Directory(full)
+          .listSync(recursive: true)
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.jpg'))
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
+    } else {
+      final dir = fp.fixturesRecognitionDir();
+      files = Directory(dir)
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.jpg'))
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
+    }
+    expect(files.length, greaterThan(0));
+    final ok = await _run(files);
+    // ignore: avoid_print
+    print('=== n=2: $ok/${files.length}');
+    expect(ok, files.length, reason: '每张都应恰好定位出 2 枚');
   }, timeout: const Timeout(Duration(minutes: 40)));
 }
