@@ -1886,12 +1886,17 @@ class PieceLocator {
     if (scan.width < 8 || scan.height < 8) return null;
     final rawTexts = <String>[];
     final allTexts = <String>[];
-    void collect(List<RecognizedText> out) {
+    final votes = <RankVote>[];
+    void collect(List<RecognizedText> out, double shrink) {
       for (final o in out) {
         final t = o.text.trim();
         if (t.isEmpty) continue;
         allTexts.add(t);
-        if (hasValidRank(t)) rawTexts.add(t);
+        if (hasValidRank(t)) {
+          rawTexts.add(t);
+          votes.add(
+              RankVote(t, confidence: o.confidence, shrinkRatio: shrink));
+        }
       }
     }
 
@@ -1906,7 +1911,7 @@ class PieceLocator {
               poly,
               minShortSide: scale,
               fast: true,
-            ));
+            ), 0);
           } catch (_) {}
           if (rawTexts.isNotEmpty) break;
         }
@@ -1918,7 +1923,7 @@ class PieceLocator {
                 scan,
                 shrinkRatio: sh,
                 rotations: const [90.0, 180.0, 270.0, 45.0, 135.0],
-              ));
+              ), sh);
             } catch (_) {}
             if (rawTexts.isNotEmpty) break;
           }
@@ -1948,7 +1953,7 @@ class PieceLocator {
               a.q,
               padRatio: a.pad,
               minShortSide: a.scale,
-            ));
+            ), 0);
           } catch (_) {}
           if (rawTexts.isNotEmpty) break;
         }
@@ -1970,7 +1975,7 @@ class PieceLocator {
         } catch (_) {
           continue;
         }
-        collect(out);
+        collect(out, sh);
       }
       if (rawTexts.isEmpty) {
         for (final angle in const [225.0, 45.0, 135.0, 90.0, 180.0, 270.0]) {
@@ -1985,7 +1990,7 @@ class PieceLocator {
           } catch (_) {
             continue;
           }
-          collect(out);
+          collect(out, 0.15);
           if (rawTexts.isNotEmpty) break;
         }
       }
@@ -1997,17 +2002,24 @@ class PieceLocator {
         for (var j = 0; j < allTexts.length; j++) {
           if (i == j) continue;
           final joined = allTexts[i] + allTexts[j];
-          if (hasValidRank(joined)) rawTexts.add(joined);
+          if (hasValidRank(joined)) {
+            rawTexts.add(joined);
+            // 拼接候选无 ML Kit 置信度，用中性 conf=1/shrink=0（与旧计分等价）。
+            votes.add(RankVote(joined));
+          }
         }
       }
       final joinedAll = allTexts.join();
-      if (hasValidRank(joinedAll)) rawTexts.add(joinedAll);
+      if (hasValidRank(joinedAll)) {
+        rawTexts.add(joinedAll);
+        votes.add(RankVote(joinedAll));
+      }
     }
     _log('confirm center=(${r.cx.toStringAsFixed(0)},'
         '${r.cy.toStringAsFixed(0)}) '
         'sides=${r.sideA.toStringAsFixed(0)}x${r.sideB.toStringAsFixed(0)} '
         'texts=$allTexts valid=$rawTexts');
-    final rk = voteRankFromTexts(rawTexts);
+    final rk = voteRankFromCandidates(votes);
     if (rk == Rank.unknown) return null;
     // 涓嶅湪杩欓噷閽冲埗杩斿洖鐭╁舰锛氶挸鍒跺彧搴斾綔鐢ㄤ簬"鏈瀛愰噰鏍?锛堝湪 analyzeColor
     // 鍐呭瑙掔偣鍋氾級锛屼笉鑳芥敼鍙樺畾浣嶆鐨勫師濮嬪嚑浣曗€斺€斿惁鍒欎竴棰楁帰鍑虹敾闈㈢殑妫嬪瓙鐨?
