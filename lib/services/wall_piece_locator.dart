@@ -87,6 +87,7 @@ class WallPieceLocator {
         final sr = math.min(a.shortSide, b.shortSide) / math.max(a.shortSide, b.shortSide);
         if (lr < matchTol || sr < matchTol) continue;
         if (_bboxGap(a.rect, b.rect) > maxGap) continue;
+        if (_halvesOfOnePiece(a, b)) continue;
         return [a, b];
       }
     }
@@ -115,7 +116,9 @@ class WallPieceLocator {
       }
     }
     if (bestRect != null && bestCov >= translateMinCov) {
-      return [f, WallPieceBox(bestRect, f.longSide, f.shortSide)];
+      final translated = WallPieceBox(bestRect, f.longSide, f.shortSide);
+      if (_halvesOfOnePiece(f, translated)) return [f];
+      return [f, translated];
     }
     return [f];
   }
@@ -186,6 +189,30 @@ class WallPieceLocator {
     final dx = math.max(0.0, math.max(ax0 - bx1, bx0 - ax1));
     final dy = math.max(0.0, math.max(ay0 - by1, by0 - ay1));
     return math.sqrt(dx * dx + dy * dy);
+  }
+
+  // 两框若是"同一枚棋子被切成两半"：它们的并集最小外接矩形≈单枚长宽比(1.1..1.9)
+  // 且两框密铺该并集(fill>=0.75)、并彼此相邻/相接(gap 很小)。真两枚并排时并集
+  // 长宽比≈0.7 或≈2.8（不落入该区间），据此区分。
+  // 保守判据：先要求两枚都是细长条（sliver）。真棋子自身长宽比~1.4，
+  // 短边并排的两枚真棋子并集 max/min 长宽比≈2/1.4≈1.43 会落入 1.1..1.9，
+  // 单靠并集几何无法与"半枚"区分，故加 sliver 前置闸。
+  // 已知残留（有意不覆盖）：一枚被切成两半但两半都不是细长条的情形
+  // （如上下两字之间的横向缝），本保守复核不会拦截——当前数据未观察到。
+  static bool _halvesOfOnePiece(WallPieceBox a, WallPieceBox b) {
+    // 只有"两枚都是细长条"才可能是同一枚被切成两半；真棋子长宽比~1.4，不会触发。
+    if (a.aspect < 2.2 || b.aspect < 2.2) return false;
+    final unionPts = <(double, double)>[...a.rect, ...b.rect];
+    final uRect = _minAreaRect(_convexHull(unionPts));
+    if (uRect.length != 4) return false;
+    final uLens = _sideLens(uRect);
+    final uLong = uLens.reduce(math.max), uShort = uLens.reduce(math.min);
+    if (uShort <= 0) return false;
+    final uAspect = uLong / uShort;
+    final uArea = uLong * uShort;
+    final fill = uArea <= 0 ? 0.0 : (a.longSide * a.shortSide + b.longSide * b.shortSide) / uArea;
+    final gap = _bboxGap(a.rect, b.rect);
+    return uAspect >= 1.1 && uAspect <= 1.9 && fill >= 0.75 && gap <= 6.0;
   }
 
   static double _perimeterCov(List<(double, double)> rect, Uint8List wall, int w, int h) {
