@@ -5,6 +5,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:junqi_referee/services/wall_piece_locator.dart';
 import 'fixtures/fixture_paths.dart' as fp;
 
+/// 全量目录下混有非场景图（`*_verify.jpg`、`sheet_*.jpg`、`_truth/zoom/*` 等），
+/// 只有 CAP 截图与 real_20261102 的 `*_photo*` 实拍才是"恰好 2 枚"的 2-piece 场景。
+bool isScene(File f) {
+  final n = f.uri.pathSegments.last;
+  final p = f.path.replaceAll('\\', '/');
+  if (!n.endsWith('.jpg')) return false;
+  if (n.endsWith('_verify.jpg')) return false;
+  if (p.contains('/_truth/')) return false;
+  if (n.startsWith('CAP')) return true;
+  if (p.contains('real_20261102') && n.contains('_photo')) return true;
+  return false;
+}
+
 Future<(Uint8List, int, int)> _decode(File f) async {
   final bytes = await f.readAsBytes();
   final f0 = await (await ui.instantiateImageCodec(bytes)).getNextFrame();
@@ -38,7 +51,7 @@ void main() {
       files = Directory(full)
           .listSync(recursive: true)
           .whereType<File>()
-          .where((f) => f.path.endsWith('.jpg'))
+          .where(isScene)
           .toList()
         ..sort((a, b) => a.path.compareTo(b.path));
     } else {
