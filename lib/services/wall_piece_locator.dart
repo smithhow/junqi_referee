@@ -40,6 +40,7 @@ class WallPieceLocator {
   static const double pieceAreaMaxFrac = 12000.0 / (_refAt * _refAt);
   static const double minSideFrac = 20.0 / _refAt;
   static const double maxGapFrac = 45.0 / _refAt;
+  static const double sliverGapFrac = 6.0 / _refAt; // 细长条两半的最大接缝间距
   static const double matchTol = 0.78; // 两枚长/短比（无量纲）
   static const double translateMinCov = 0.5; // 平移枚周长贴墙覆盖率（无量纲）
 
@@ -77,6 +78,7 @@ class WallPieceLocator {
     required double minSide,
     required double maxGap,
   }) {
+    final ref = (w > h ? w : h).toDouble();
     final faces = _pieceFaces(wall, w, h,
         minArea: minArea, maxArea: maxArea, minSide: minSide);
     // independent pair
@@ -87,7 +89,7 @@ class WallPieceLocator {
         final sr = math.min(a.shortSide, b.shortSide) / math.max(a.shortSide, b.shortSide);
         if (lr < matchTol || sr < matchTol) continue;
         if (_bboxGap(a.rect, b.rect) > maxGap) continue;
-        if (_halvesOfOnePiece(a, b)) continue;
+        if (_halvesOfOnePiece(a, b, ref)) continue;
         return [a, b];
       }
     }
@@ -117,7 +119,7 @@ class WallPieceLocator {
     }
     if (bestRect != null && bestCov >= translateMinCov) {
       final translated = WallPieceBox(bestRect, f.longSide, f.shortSide);
-      if (_halvesOfOnePiece(f, translated)) return [f];
+      if (_halvesOfOnePiece(f, translated, ref)) return [f];
       return [f, translated];
     }
     return [f];
@@ -199,7 +201,7 @@ class WallPieceLocator {
   // 单靠并集几何无法与"半枚"区分，故加 sliver 前置闸。
   // 已知残留（有意不覆盖）：一枚被切成两半但两半都不是细长条的情形
   // （如上下两字之间的横向缝），本保守复核不会拦截——当前数据未观察到。
-  static bool _halvesOfOnePiece(WallPieceBox a, WallPieceBox b) {
+  static bool _halvesOfOnePiece(WallPieceBox a, WallPieceBox b, double ref) {
     // 只有"两枚都是细长条"才可能是同一枚被切成两半；真棋子长宽比~1.4，不会触发。
     if (a.aspect < 2.2 || b.aspect < 2.2) return false;
     final unionPts = <(double, double)>[...a.rect, ...b.rect];
@@ -212,7 +214,7 @@ class WallPieceLocator {
     final uArea = uLong * uShort;
     final fill = uArea <= 0 ? 0.0 : (a.longSide * a.shortSide + b.longSide * b.shortSide) / uArea;
     final gap = _bboxGap(a.rect, b.rect);
-    return uAspect >= 1.1 && uAspect <= 1.9 && fill >= 0.75 && gap <= 6.0;
+    return uAspect >= 1.1 && uAspect <= 1.9 && fill >= 0.75 && gap <= sliverGapFrac * ref;
   }
 
   static double _perimeterCov(List<(double, double)> rect, Uint8List wall, int w, int h) {
