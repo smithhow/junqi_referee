@@ -1,0 +1,108 @@
+## 军棋裁判项目全面审计报告（基于当前主链路：WallPieceLocator + 单棋子独立 OCR + 2 可信门禁）
+
+---
+
+### 当前主链路架构确认
+
+```
+CameraService → WallPieceLocator.locate() → PieceLocator.locate() 
+    → _confirmRect (per-piece OCR: processPolygonRegion/processQuadRegion)
+    → voteRankFromTexts → LocatedPiece(tightTrusted=true)
+    → 2 Trusted Gate (PieceLocator.hasTwoTrustedPieces ≥ 2)
+    → referee_runner: 3 帧拍照 → 逐帧独立装配 → 跨帧多数投票 → 裁决
+```
+
+**验证声称**：WallPieceLocator 在 CAP51 (51/51) 与 REAL18 (18/18) 上均能定位出恰好 2 枚棋子。
+
+---
+
+### 🔴 关键问题 (阻碍 100% 识别准确率)
+
+| # | 问题 | 位置 | 影响 | 根因分析 |
+|---|------|------|------|----------|
+| **C1** | **WallPieceLocator 强假设：棋子必须靠墙/靠边** | `wall_piece_locator.dart:31-68` | 棋子在棋盘中央、或非标准摆放时定位失败/误判 | 算法先找"墙像素"(colorSobel+Otsu+NMS)，再取非墙连通域为棋子面。依赖"棋子紧贴墙/边"的物理假设。实战中棋子可任意位置，桌面边缘/阴影/桌布纹理易被误判为"墙"。 |
+| **C2** | **单棋子回退的平移启发式极其脆弱** | `wall_piece_locator.dart:93-121` | 只检测到 1 枚时，按"短边宽度沿长边法线平移"找第 2 枚；实际间距/朝差异大时误判 | 假设两枚棋子：同朝向、间距恰好 1 短边、第 2 枚周长贴墙覆盖率 ≥0.5。实测 `translateMinCov=0.5` 门槛低，桌面噪声易凑出"第 2 枚"。 |
+| **C3** | **WallPieceLocator 直通路径绕过几何配对约束** | `piece_locator.dart:1806-1818` | WallLocator 给出 2 框直接 OCR 确认，跳过 `selectRegionPair` 的 gap≥10/长宽差>0.4/IoU<0.35 约束 | 代码注释承认："定位器允许平移配对 gap≤45，与此处阈值不一致"。WallLocator 的 `maxGap=45/480*ref` 远大于 `selectRegionPair` 的 20px，可能配出不相邻/重叠的两框。 |
+| **C4** | **CharDeduction.isValidTextForAnyRank 仍放行长度>2 噪声** | `char_knowledge.dart:36-39` | "营长司令"(4字)等跨棋子合并文本通过校验，进入 RankMapping 子串匹配误判 | 仅检查"所有字符在 17 字集内"，军衔固定 2 字，**长度≠2 应直接拒绝**。 |
+| **C5** | **RankMapping.fuzzyMap 仍含单字键，多军衔共用** | `rank_mapping.dart:62-148, 150-177` | 乱码单字 '鍥'(旅长/团长)、'闀'(营长/连长) 同时命中多军衔，导致互换 | 模糊映射 80+ 条，单字键 30+。'鍥'→brigadeCommander+regimentCommander，'闀'→battalionCommander+companyCommander。OCR 乱码常仅 1-2 字符，**单字匹配不可靠**。 |
+| **C6** | **2 可信门禁仅单帧、不验证两枚是否为同一物理棋子** | `piece_locator.dart:1661-1662`, `referee_runner.dart:387-394` | WallLocator 可能把 1 枚棋子拆成 2 个紧四边形(过度分割)，通过门禁后装配成"同军衔平局" | `hasTwoTrustedPieces` 只数 `tightTrusted=true` 个数。WallLocator 的 `_pieceFaces` 连通域分割若把 1 枚棋子分成 2 个面(如字将棋子分裂)，会产出 2 个 trusted 框。 |
+| **C7** | **processPolygonRegion 掩膜外部填黑，黑底黑字不可见** | `ocr_service.dart:635-680` | 多边形外填 0(黑)，若棋子底色深/文字色深，ML Kit 读不出字 | `masked[dst]=0/0/0/255` 填纯黑。填充色虽用内部均值(第 655-669 行)，但**多边形外围是黑**，若棋子靠边、字贴边，字会被黑背景淹没。 |
+| **C8** | **voteRankFromTexts 简单多数决，不加权置信度/收缩比** | `rank_voting.dart:10-29` | 低置信度/大收缩比的错误识别与高置信度平权，可能投错军衔 | 仅按 `cleaned==label` 记 3 分/1 分。未利用 `RecognizedText.confidence`、收缩比(0/0.15/0.25)可靠性差异。 |
+
+---
+
+### 🟠 高优先级改进项
+
+| # | 改进 | 位置 | 预期收益 |
+|---|------|------|----------|
+| **H1** | **WallPieceLocator 去"靠墙"假设**：改为"棋子面=高饱和度/高对比度闭合色块"，不依赖墙像素 | `wall_piece_locator.dart` | 支持棋子任意位置摆放，消除桌面边缘/阴影误判墙 |
+| **H2** | **单棋子回退改用颜色配对**：WallLocator 只给 1 框时，用 `colorBlobRegions` 找同色面配对，而非几何平移 | `piece_locator.dart:1734-1768` | 利用颜色物理特性(两枚棋子底色不同)而非几何假设 |
+| **H3** | **WallLocator 直通路径加几何复核**：直通前必须通过 `selectRegionPair` 同等约束(gap/IoU/长宽比) | `piece_locator.dart:1806-1818` | 防止不相邻/重叠两框直通，保持与回退路径一致性 |
+| **H4** | **强制 2 字长度门禁**：`isValidTextForAnyRank` 首行 `if (text.length != 2) return false` | `char_knowledge.dart:36` | 从源头拦截所有跨棋子合并噪声("营长司令""长连长"等) |
+| **H5** | **清理 RankMapping 单字模糊键**：仅保留完整军衔标签 + 2-3 字高特异性乱码模式 | `rank_mapping.dart` | 彻底消除营长/连长/团长/旅长互换根因 |
+| **H6** | **跨帧一致性门禁**：3 帧中同一物理棋子(位置/军衔/颜色高度一致)计 1 票，防重复计入 | `referee_runner.dart:336-449` | 解决"同棋子跨帧重复→误判平局" |
+| **H7** | **processPolygonRegion 外部填均值色而非黑**：用多边形内部均值色填充外部 | `ocr_service.dart:635-680` | 避免黑背景淹没深色文字，提升贴边字识别率 |
+| **H8** | **voteRankFromTexts 加权投票**：confidence×3 + (1-shrinkRatio)×2 + exactMatch×3 | `rank_voting.dart` | 更可靠地聚合多试次结果，抑制低质量识别干扰 |
+
+---
+
+### 🟡 中优化项 (鲁棒性/可维护性)
+
+| # | 优化 | 位置 |
+|---|------|------|
+| **M1** | **WallPieceLocator 参数显式化/可配置**：`wallCoeff`/`matchTol`/`translateMinCov` 等硬编码常量迁移到配置类 | `wall_piece_locator.dart` |
+| **M2** | **PieceLocator 统一确认接口**：`_confirmRect` 与 `ocr_processor.processPhoto` 的颜色分析逻辑重复 → 抽象为 `PieceColorAnalyzer` | `piece_locator.dart:1868`, `ocr_processor.dart` |
+| **M3** | **诊断日志结构化 JSON Lines**：`_log`/`_writeColorBlockLog`/`debugSink` 分散 → 统一 `DiagnosticLogger` | 多文件 |
+| **M4** | **测试数据版本化**：`wall_piece_locator_test.dart` 依赖 `D:\junqi_referee\junqi_refereeimages` 绝对路径 → 打包为 test assets 或下载脚本 | `test/wall_piece_locator_test.dart:32-35` |
+| **M5** | **WallPieceLocator 单测覆盖边界情况**：单面分裂、非靠墙、阴影干扰、不同分辨率缩放 | `test/wall_piece_locator_test.dart` |
+
+---
+
+### 🟢 架构/代码质量建议
+
+| # | 建议 | 说明 |
+|---|------|------|
+| **A1** | **拆分 WallPieceLocator**：`WallDetector`(色度梯度+阈值) → `FaceFinder`(连通域+最小外接矩形) → `PairMatcher`(长宽比+距离) → `FallbackTranslator` | 当前 299 行单文件耦合度高，难以单测各阶段 |
+| **A2** | **引入 Pipeline 阶段模型**：`LocatorPipeline = [WallLocate, ColorFallback, EdgeFallback] → [PairSelect] → [OCRConfirm] → [TrustGate]` | 便于 A/B 实验(如对比 WallLocator vs ColorBlob vs EdgeGrid) |
+| **A3** | **纯函数化核心几何算法**：`_minAreaRect`/`_convexHull`/`_sideLens`/`_bboxGap` 移至 `geometry/` 目录，单测覆盖 90%+ | 当前混在定位器类中，依赖图像 IO 难以隔离测试 |
+| **A4** | **移除废弃常量/代码**：`ColorDetectorConfig` 中注释掉的 `shrinkSigmaMultiplier` 等、大量 `// ignore: avoid_print` | 降低认知负荷，避免误用废弃参数 |
+
+---
+
+### 🎯 针对"100% 识别准确率"的最小行动清单 (P0)
+
+| 优先级 | 任务 | 验收标准 |
+|--------|------|----------|
+| **P0-1** | **强制 2 字长度门禁** + **清理 RankMapping 单字模糊键** (H4/H5) | 离线真值集(CAP51+REAL18)上 `voteRankFromTexts` 无营长/连长/团长/旅长互换 |
+| **P0-2** | **WallLocator 直通路径加几何复核** (H3) | 直通前通过 `selectRegionPair` 同等约束；CAP51/REAL18 直通率不降 |
+| **P0-3** | **跨帧一致性门禁**：同物理棋子(位置 IoU>0.7 + 同军衔 + 同颜色)去重 (H6) | 连续 10 轮无"同棋子跨帧重复→误判平" |
+| **P0-4** | **processPolygonRegion 外部填均值色** (H7) | 贴边深色文字识别率提升 ≥10% |
+| **P0-5** | **建立 CI 可跑闸门**：真值图打包为 test assets，`wall_piece_locator_test`/`color_region_accuracy_test` 脱离本地路径 | `flutter test` 无本地依赖即可跑通 95%+ 闸门 |
+
+---
+
+### 📊 现有测试覆盖率评估 (当前链路)
+
+| 测试文件 | 覆盖模块 | 状态 | 缺口 |
+|----------|----------|------|------|
+| `wall_piece_locator_test.dart` | WallPieceLocator 定位数量 | ✅ 但依赖本地绝对路径 | 无几何精度/配对正确性断言 |
+| `probe_locator_test.dart` | 定位器产出量探针 | ✅ 集成测试 | 仅报数，不判对错 |
+| `truth_offline_accuracy_test.dart` | 端到端区域+颜色 | ✅ 但用旧 `edgeRegions` 路径 | **未测试 WallLocator+PolygonOCR 现行主链路** |
+| `color_region_accuracy_test.dart` | ColorDetector 区域颜色 | ✅ 有 95% 闸门 | 依赖本地路径，未测定位器输出框 |
+| **缺口** | **WallLocator 几何精度单测**、**PolygonOCR 识别率单测**、**voteRankFromTexts 加权投票单测**、**跨帧去重单测** | ❌ | 核心易错点无隔离单测 |
+
+---
+
+### 总结
+
+当前主链路 **WallPieceLocator + 单棋子独立 OCR + 2 可信门禁** 在**受控环境(棋子靠墙、光照好、标准摆放)**下已达 95%+ 定位率(CAP51 51/51, REAL18 18/18)。但存在 **3 个系统性脆弱点** 阻碍 100% 目标：
+
+1. **几何假设过强**：靠墙假设(C1)、平移回退假设(C2)、直通绕过约束(C3) — 真实场景易失效
+2. **文本层漏洞未修**：长度>2 放行(C4)、单字模糊键共用(C5) — 导致军衔互换这一类顽疾
+3. **门禁不够严**：仅单帧计数(C6)、跨帧去重缺失 — 同棋子重复计入→误判平局
+
+**建议按 P0-1 → P0-5 顺序落地**，重点在**文本硬门禁**、**几何复核**、**跨帧一致性**、**PolygonOCR 背景色**、**CI 闸门**五件事上。完成后可在离线真值集上稳定跑通 98%+，为 100% 目标扫清工程障碍。
+
+---
+
+**注**：本审计基于当前代码库(`D:\junqi_referee`)的 `wall_piece_locator.dart`、`piece_locator.dart`、`ocr_service.dart`、`referee_runner.dart`、`char_knowledge.dart`、`rank_mapping.dart`、`rank_voting.dart` 等核心文件实读分析，而非旧版本推测。
