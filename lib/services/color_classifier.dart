@@ -74,8 +74,9 @@ class ColorClassifier {
   static const double glareSLow = 0.15;
   // 过曝：任意接近纯白
   static const double overExposedV = 0.92;
-  // 白底阈值（放宽到 v>0.70 && s<0.25，否则白底棋子会被反光规则整体排除）
-  static const double whiteVLow = 0.70;
+  // 白底阈值（s<0.25 低饱和中性色；v 下限放宽到 0.55——室内光下白面常偏灰，
+  // v≈0.65–0.70 会被旧 0.70 全漏成 unknown，白/红子因此判不出底色）
+  static const double whiteVLow = 0.55;
   static const double whiteSLow = 0.25;
   // 黄绿重叠区里 R≈G 的中性像素死区：避免灰白过渡像素投票污染色相统计。
   // 阈值取 1.02：实测冲淡黄底 R/G 的 1% 分位是 1.098（本体）/1.01（最冲淡区），

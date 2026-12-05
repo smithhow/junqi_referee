@@ -53,6 +53,11 @@ void main() {
 
   final available =
       colorRegionCases.where((c) => resolve(c.image).isNotEmpty).toList();
+  // 该台架依赖 toolbox 里的真图（colorRegionRoots）。真图不在时无从评测，
+  // 跳过而非失败（避免把"无数据"误报成"准确率回归"）。
+  final skipReason = available.length < 20
+      ? '真图不在（colorRegionRoots 目录缺失），跳过区域级颜色台架'
+      : null;
 
   test('区域级颜色准确率不低于闸门', () async {
     // ignore: avoid_print
@@ -98,5 +103,5 @@ void main() {
         reason: '底色准确率跌破闸门。剩余错误见上面 REGIONMISS');
     expect(bothAcc, greaterThanOrEqualTo(kMinBothAccuracy),
         reason: '底色+字色同时正确率跌破闸门。剩余错误见上面 REGIONMISS');
-  }, timeout: const Timeout(Duration(minutes: 10)));
+  }, skip: skipReason, timeout: const Timeout(Duration(minutes: 10)));
 }

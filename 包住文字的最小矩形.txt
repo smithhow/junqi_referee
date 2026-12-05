@@ -1,0 +1,1076 @@
+﻿在 ML Kit 识别有偏差的基础上，精准绘制包住文字的最小矩形，需要结合**ML Kit 的边界框**和**图像处理技术**。让我详细介绍几种方案。
+
+---
+
+## 🎯 核心思路
+
+### 问题描述
+- ML Kit 返回的边界框有偏差（可能包含多余空白或遗漏部分）
+- 需要计算**精确的、紧凑的**最小外接矩形
+
+### 解决方案
+1. **基于 ML Kit 边界框**（基础）
+2. **基于文本内容**（优化）
+3. **基于视觉特征**（增强）
+
+---
+
+## 🛠️ 方法 1：基于 ML Kit 边界框的优化
+
+### 1.1 最小外接矩形（基础方法）
+
+```kotlin
+import org.opencv.core.*
+import org.opencv.imgproc.Imgproc
+
+class BoundingBoxOptimizer {
+    
+    /**
+     * 优化 ML Kit 返回的边界框
+     * @param textBlock ML Kit 的文本块
+     * @param image 原始图像
+     * @return 优化后的边界框
+     */
+    fun optimizeBoundingBox(
+        textBlock: Text.TextBlock,
+        image: Bitmap
+    ): Rect {
+        // 1. 获取 ML Kit 的边界框
+        val mlBox = textBlock.boundingBox ?: return Rect(0, 0, image.width, image.height)
+        
+        // 2. 裁剪文本块区域
+        val cropped = cropImage(image, mlBox)
+        
+        // 3. 检测文本的边缘
+        val edges = detectTextEdges(cropped)
+        
+        // 4. 找到文本的最小外接矩形
+        val optimalBox = findMinimumBoundingRect(edges, cropped.width, cropped.height)
+        
+        // 5. 转换回原图坐标
+        return Rect(
+            mlBox.left + optimalBox.x,
+            mlBox.top + optimalBox.y,
+            optimalBox.width,
+            optimalBox.height
+        )
+    }
+    
+    /**
+     * 检测文本的边缘
+     */
+    private fun detectTextEdges(image: Bitmap): Bitmap {
+        val gray = convertToGrayscale(image)
+        
+        // Canny 边缘检测
+        val edges = Mat()
+        Imgproc.Canny(gray, edges, 50, 150)
+        
+        // 膨胀边缘（扩大检测范围）
+        val kernel = Mat.ones(3, 3, CvType.CV_8U)
+        Imgproc.dilate(edges, edges, kernel)
+        
+        return edgesToBitmap(edges, image.width, image.height)
+    }
+    
+    /**
+     * 找到最小外接矩形
+     */
+    private fun findMinimumBoundingRect(
+        edges: Bitmap,
+        width: Int,
+        height: Int
+    ): Rect {
+        val points = mutableListOf<Point>()
+        
+        // 遍历所有边缘点
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                if (edges.getPixel(x, y) > 0) {
+                    points.add(Point(x.toDouble(), y.toDouble()))
+                }
+            }
+        }
+        
+        // 计算最小外接矩形
+        val rect = Imgproc.minAreaRect(MatOfPoint2f(*points.toTypedArray()))
+        
+        // 获取矩形的四个角点
+        val box = MatOfPoint2f()
+        rect.box(box)
+        val corners = box.toList()
+        
+        // 计算边界框
+        val minX = corners.minOfOrNull { it.x }?.toInt() ?: 0
+        val minY = corners.minOfOrNull { it.y }?.toInt() ?: 0
+        val maxX = corners.maxOfOrNull { it.x }?.toInt() ?: 0
+        val maxY = corners.maxOfOrNull { it.y }?.toInt() ?: 0
+        
+        return Rect(minX, minY, maxX - minX, maxY - minY)
+    }
+}
+```
+
+---
+
+### 1.2 基于文本内容的优化
+
+```kotlin
+class ContentBasedOptimizer {
+    
+    /**
+     * 基于文本内容优化边界框
+     */
+    fun optimizeByContent(
+        textBlock: Text.TextBlock,
+        image: Bitmap
+    ): Rect {
+        val mlBox = textBlock.boundingBox ?: return Rect(0, 0, image.width, image.height)
+        
+        // 1. 裁剪文本块区域
+        val cropped = cropImage(image, mlBox)
+        
+        // 2. 识别每个字符
+        val chars = recognizeCharacters(cropped)
+        
+        // 3. 计算所有字符的边界框
+        val charBoxes = chars.map { it.boundingBox }
+        
+        // 4. 计算最小外接矩形
+        val minX = charBoxes.minOfOrNull { it.left } ?: mlBox.left
+        val minY = charBoxes.minOfOrNull { it.top } ?: mlBox.top
+        val maxX = charBoxes.maxOfOrNull { it.right } ?: mlBox.right
+        val maxY = charBoxes.maxOfOrNull { it.bottom } ?: mlBox.bottom
+        
+        return Rect(minX, minY, maxX - minX, maxY - minY)
+    }
+    
+    /**
+     * 识别每个字符（使用 ML Kit 或其他 OCR）
+     */
+    private fun recognizeCharacters(image: Bitmap): List<CharInfo> {
+        // 方法 1：使用 ML Kit 逐字符识别
+        val textRecognizer = TextRecognition.getClient()
+        val inputImage = InputImage.fromBitmap(image, 0)
+        val text = textRecognizer.process(inputImage).get()
+        
+        return text.textBlocks.flatMap { block ->
+            block.lines.flatMap { line ->
+                line.elements.map { element ->
+                    CharInfo(
+                        text = element.text,
+                        boundingBox = element.boundingBox ?: block.boundingBox,
+                        confidence = element.confidence
+                    )
+                }
+            }
+        }
+    }
+}
+
+data class CharInfo(
+    val text: String,
+    val boundingBox: Rect?,
+    val confidence: Float
+)
+```
+
+---
+
+### 1.3 基于像素密度的优化
+
+```kotlin
+class DensityBasedOptimizer {
+    
+    /**
+     * 基于像素密度优化边界框
+     */
+    fun optimizeByDensity(
+        textBlock: Text.TextBlock,
+        image: Bitmap,
+        densityThreshold: Float = 0.5f
+    ): Rect {
+        val mlBox = textBlock.boundingBox ?: return Rect(0, 0, image.width, image.height)
+        
+        // 1. 裁剪文本块区域
+        val cropped = cropImage(image, mlBox)
+        
+        // 2. 计算每个像素的密度
+        val densityMap = calculateDensityMap(cropped)
+        
+        // 3. 找到高密度区域
+        val highDensityPoints = mutableListOf<Point>()
+        for (y in 0 until cropped.height) {
+            for (x in 0 until cropped.width) {
+                if (densityMap[y][x] > densityThreshold) {
+                    highDensityPoints.add(Point(x.toDouble(), y.toDouble()))
+                }
+            }
+        }
+        
+        // 4. 计算最小外接矩形
+        val minX = highDensityPoints.minOfOrNull { it.x }?.toInt() ?: 0
+        val minY = highDensityPoints.minOfOrNull { it.y }?.toInt() ?: 0
+        val maxX = highDensityPoints.maxOfOrNull { it.x }?.toInt() ?: 0
+        val maxY = highDensityPoints.maxOfOrNull { it.y }?.toInt() ?: 0
+        
+        return Rect(minX, minY, maxX - minX, maxY - minY)
+    }
+    
+    /**
+     * 计算密度图
+     */
+    private fun calculateDensityMap(image: Bitmap): Array<Array<Float>> {
+        val gray = convertToGrayscale(image)
+        val densityMap = Array(image.height) { Array(image.width) { 0f } }
+        
+        for (y in 0 until image.height) {
+            for (x in 0 until image.width) {
+                // 计算局部密度（3x3 窗口）
+                var sum = 0
+                var count = 0
+                for (dy in -1..1) {
+                    for (dx in -1..1) {
+                        val nx = x + dx
+                        val ny = y + dy
+                        if (nx >= 0 && nx < image.width && ny >= 0 && ny < image.height) {
+                            sum += gray[nx][ny]
+                            count++
+                        }
+                    }
+                }
+                densityMap[y][x] = sum.toFloat() / count
+            }
+        }
+        
+        return densityMap
+    }
+}
+```
+
+---
+
+## 🛠️ 方法 2：基于视觉特征的优化
+
+### 2.1 基于基线检测
+
+```kotlin
+class BaselineBasedOptimizer {
+    
+    /**
+     * 基于基线检测优化边界框
+     */
+    fun optimizeByBaseline(
+        textBlock: Text.TextBlock,
+        image: Bitmap
+    ): Rect {
+        val mlBox = textBlock.boundingBox ?: return Rect(0, 0, image.width, image.height)
+        
+        // 1. 裁剪文本块区域
+        val cropped = cropImage(image, mlBox)
+        
+        // 2. 检测基线（文字的基准线）
+        val baseline = detectBaseline(cropped)
+        
+        // 3. 检测每个字符的上下边界
+        val charTop = detectCharTop(cropped, baseline)
+        val charBottom = detectCharBottom(cropped, baseline)
+        
+        // 4. 计算最小外接矩形
+        val minX = charTop.minOfOrNull { it.x } ?: 0
+        val minY = charTop.minOfOrNull { it.y } ?: 0
+        val maxX = charBottom.maxOfOrNull { it.x } ?: cropped.width
+        val maxY = charBottom.maxOfOrNull { it.y } ?: cropped.height
+        
+        return Rect(minX, minY, maxX - minX, maxY - minY)
+    }
+    
+    /**
+     * 检测基线
+     */
+    private fun detectBaseline(image: Bitmap): Line {
+        val gray = convertToGrayscale(image)
+        
+        // 检测水平边缘
+        val horizontalEdges = detectHorizontalEdges(gray)
+        
+        // 使用 RANSAC 找到最佳拟合直线
+        return findBestFittingLine(horizontalEdges)
+    }
+    
+    /**
+     * 检测字符顶部
+     */
+    private fun detectCharTop(image: Bitmap, baseline: Line): List<Point> {
+        val gray = convertToGrayscale(image)
+        val charTop = mutableListOf<Point>()
+        
+        // 遍历每一列
+        for (x in 0 until image.width) {
+            // 找到该列最上方的非空白像素
+            for (y in 0 until image.height) {
+                if (isTextPixel(gray, x, y)) {
+                    charTop.add(Point(x.toDouble(), y.toDouble()))
+                    break
+                }
+            }
+        }
+        
+        return charTop
+    }
+    
+    /**
+     * 检测字符底部
+     */
+    private fun detectCharBottom(image: Bitmap, baseline: Line): List<Point> {
+        val gray = convertToGrayscale(image)
+        val charBottom = mutableListOf<Point>()
+        
+        // 遍历每一列
+        for (x in 0 until image.width) {
+            // 找到该列最下方的非空白像素
+            for (y in image.height - 1 downTo 0) {
+                if (isTextPixel(gray, x, y)) {
+                    charBottom.add(Point(x.toDouble(), y.toDouble()))
+                    break
+                }
+            }
+        }
+        
+        return charBottom
+    }
+}
+```
+
+---
+
+### 2.2 基于文本区域的生长算法
+
+```kotlin
+class RegionGrowingOptimizer {
+    
+    /**
+     * 基于区域生长算法优化边界框
+     */
+    fun optimizeByRegionGrowing(
+        textBlock: Text.TextBlock,
+        image: Bitmap,
+        seedThreshold: Float = 0.5f
+    ): Rect {
+        val mlBox = textBlock.boundingBox ?: return Rect(0, 0, image.width, image.height)
+        
+        // 1. 裁剪文本块区域
+        val cropped = cropImage(image, mlBox)
+        
+        // 2. 选择种子点（高密度区域）
+        val seedPoints = findSeedPoints(cropped, seedThreshold)
+        
+        // 3. 区域生长
+        val regionPoints = growRegion(cropped, seedPoints, seedThreshold)
+        
+        // 4. 计算最小外接矩形
+        val minX = regionPoints.minOfOrNull { it.x }?.toInt() ?: 0
+        val minY = regionPoints.minOfOrNull { it.y }?.toInt() ?: 0
+        val maxX = regionPoints.maxOfOrNull { it.x }?.toInt() ?: 0
+        val maxY = regionPoints.maxOfOrNull { it.y }?.toInt() ?: 0
+        
+        return Rect(minX, minY, maxX - minX, maxY - minY)
+    }
+    
+    /**
+     * 找到种子点
+     */
+    private fun findSeedPoints(image: Bitmap, threshold: Float): List<Point> {
+        val gray = convertToGrayscale(image)
+        val seedPoints = mutableListOf<Point>()
+        
+        for (y in 0 until image.height) {
+            for (x in 0 until image.width) {
+                // 检查是否是高密度区域
+                if (isHighDensity(gray, x, y, threshold)) {
+                    seedPoints.add(Point(x.toDouble(), y.toDouble()))
+                }
+            }
+        }
+        
+        return seedPoints
+    }
+    
+    /**
+     * 区域生长
+     */
+    private fun growRegion(
+        image: Bitmap,
+        seedPoints: List<Point>,
+        threshold: Float
+    ): List<Point> {
+        val regionPoints = mutableListOf<Point>()
+        val visited = mutableSetOf<Point>()
+        val queue = ArrayDeque<Point>().apply { addAll(seedPoints) }
+        
+        while (queue.isNotEmpty()) {
+            val point = queue.removeFirst()
+            
+            if (point in visited) continue
+            visited.add(point)
+            regionPoints.add(point)
+            
+            // 检查邻居
+            val neighbors = getNeighbors(point)
+            for (neighbor in neighbors) {
+                if (neighbor !in visited && isHighDensity(image, neighbor.x.toInt(), neighbor.y.toInt(), threshold)) {
+                    queue.add(neighbor)
+                }
+            }
+        }
+        
+        return regionPoints
+    }
+    
+    private fun isHighDensity(gray: Array<Array<Int>>, x: Int, y: Int, threshold: Float): Boolean {
+        // 检查 3x3 邻域的平均值
+        var sum = 0
+        var count = 0
+        for (dy in -1..1) {
+            for (dx in -1..1) {
+                val nx = x + dx
+                val ny = y + dy
+                if (nx >= 0 && nx < gray[0].size && ny >= 0 && ny < gray.size) {
+                    sum += gray[ny][nx]
+                    count++
+                }
+            }
+        }
+        return sum.toFloat() / count > threshold
+    }
+}
+```
+
+---
+
+## 🚀 推荐方案
+
+### 方案 1：混合优化方案（推荐）
+
+```kotlin
+class HybridBoundingBoxOptimizer(
+    private val baselineOptimizer: BaselineBasedOptimizer,
+    private val densityOptimizer: DensityBasedOptimizer
+) {
+    
+    /**
+     * 混合优化边界框
+     */
+    fun optimizeBoundingBox(
+        textBlock: Text.TextBlock,
+        image: Bitmap,
+        useBaseline: Boolean = true,
+        useDensity: Boolean = true
+    ): Rect {
+        // 1. 基础优化（最小外接矩形）
+        val rect = Rect(
+            textBlock.boundingBox?.left ?: 0,
+            textBlock.boundingBox?.top ?: 0,
+            textBlock.boundingBox?.width ?: 0,
+            textBlock.boundingBox?.height ?: 0
+        )
+        
+        // 2. 基于基线优化（如果启用）
+        if (useBaseline) {
+            val baselineRect = baselineOptimizer.optimizeByBaseline(textBlock, image)
+            rect = unionRects(rect, baselineRect)
+        }
+        
+        // 3. 基于密度优化（如果启用）
+        if (useDensity) {
+            val densityRect = densityOptimizer.optimizeByDensity(textBlock, image)
+            rect = unionRects(rect, densityRect)
+        }
+        
+        // 4. 确保边界框在图像范围内
+        return clipRectToImage(rect, image.width, image.height)
+    }
+    
+    private fun unionRects(rect1: Rect, rect2: Rect): Rect {
+        val minX = minOf(rect1.left, rect2.left)
+        val minY = minOf(rect1.top, rect2.top)
+        val maxX = maxOf(rect1.right, rect2.right)
+        val maxY = maxOf(rect1.bottom, rect2.bottom)
+        
+        return Rect(minX, minY, maxX - minX, maxY - minY)
+    }
+    
+    private fun clipRectToImage(rect: Rect, imageWidth: Int, imageHeight: Int): Rect {
+        return Rect(
+            maxOf(0, rect.left),
+            maxOf(0, rect.top),
+            minOf(imageWidth, rect.right) - rect.left,
+            minOf(imageHeight, rect.bottom) - rect.top
+        )
+    }
+}
+```
+
+---
+
+### 方案 2：基于 ML Kit + 边缘检测的快速方案
+
+```kotlin
+class FastBoundingBoxOptimizer {
+    
+    /**
+     * 快速优化边界框
+     */
+    fun optimizeFast(
+        textBlock: Text.TextBlock,
+        image: Bitmap
+    ): Rect {
+        val mlBox = textBlock.boundingBox ?: return Rect(0, 0, image.width, image.height)
+        
+        // 1. 裁剪文本块区域
+        val cropped = cropImage(image, mlBox)
+        
+        // 2. 检测文本边缘
+        val edges = detectTextEdges(cropped)
+        
+        // 3. 找到边缘的边界框
+        val minX = edges.minOfOrNull { it.x } ?: 0
+        val minY = edges.minOfOrNull { it.y } ?: 0
+        val maxX = edges.maxOfOrNull { it.x } ?: cropped.width
+        val maxY = edges.maxOfOrNull { it.y } ?: cropped.height
+        
+        // 4. 转换回原图坐标
+        return Rect(
+            mlBox.left + minX,
+            mlBox.top + minY,
+            maxX - minX,
+            maxY - minY
+        )
+    }
+    
+    private fun detectTextEdges(image: Bitmap): List<Point> {
+        val gray = convertToGrayscale(image)
+        val edges = mutableListOf<Point>()
+        
+        // Canny 边缘检测
+        val edgeBitmap = Mat()
+        Imgproc.Canny(gray, edgeBitmap, 50, 150)
+        
+        // 遍历所有边缘点
+        for (y in 0 until image.height) {
+            for (x in 0 until image.width) {
+                if (edgeBitmap.get(y, x) > 0) {
+                    edges.add(Point(x.toDouble(), y.toDouble()))
+                }
+            }
+        }
+        
+        return edges
+    }
+}
+```
+
+---
+
+## 📊 性能对比
+
+| 方法 | 速度 | 准确率 | 复杂度 |
+|------|------|--------|--------|
+| **ML Kit 基础边界框** | ⭐⭐⭐⭐⭐ 快 | ⭐⭐ | 简单 |
+| **最小外接矩形** | ⭐⭐⭐⭐ 快 | ⭐⭐⭐ | 中等 |
+| **基于内容** | ⭐⭐⭐ 中等 | ⭐⭐⭐⭐ | 中等 |
+| **基于密度** | ⭐⭐⭐ 中等 | ⭐⭐⭐ | 中等 |
+| **基于基线** | ⭐⭐ 慢 | ⭐⭐⭐⭐⭐ | 复杂 |
+| **区域生长** | ⭐⭐ 慢 | ⭐⭐⭐⭐ | 复杂 |
+| **混合方案** | ⭐⭐⭐ 中等 | ⭐⭐⭐⭐⭐ | 中等 |
+| **快速方案** | ⭐⭐⭐⭐⭐ 快 | ⭐⭐⭐ | 简单 |
+
+---
+
+## 💡 推荐实践
+
+### 军棋场景（你的具体需求）
+
+啊，明白了！**军棋棋子是圆角矩形**，而不是圆形。这对优化方案有重要影响。
+
+---
+
+## 🎯 更新后的核心思路
+
+### 军棋棋子特点
+- **形状**：圆角矩形（矩形 + 圆角）
+- **识别**：ML Kit 返回的边界框可能是矩形或略大于实际
+- **目标**：找到**精确的圆角矩形边界框**
+
+---
+
+## 🛠️ 方法 1：基于圆角矩形的检测
+
+### 1.1 检测圆角矩形轮廓
+
+```kotlin
+import org.opencv.core.*
+import org.opencv.imgproc.Imgproc
+
+class RoundedRectDetector {
+    
+    /**
+     * 检测圆角矩形
+     * @param textBlock ML Kit 文本块
+     * @param image 原始图像
+     * @return 圆角矩形的四个角点
+     */
+    fun detectRoundedRect(
+        textBlock: Text.TextBlock,
+        image: Bitmap
+    ): List<Point> {
+        // 1. 获取 ML Kit 边界框
+        val mlBox = textBlock.boundingBox ?: return listOf()
+        
+        // 2. 裁剪文本块区域
+        val cropped = cropImage(image, mlBox)
+        
+        // 3. 检测轮廓
+        val contours = detectContours(cropped)
+        
+        // 4. 识别圆角矩形
+        for (contour in contours) {
+            val roundedRect = detectRoundedRectFromContour(contour)
+            if (roundedRect != null) {
+                // 转换回原图坐标
+                return roundedRect.map { Point(it.x + mlBox.left, it.y + mlBox.top) }
+            }
+        }
+        
+        // 如果没找到，返回 ML Kit 的边界框
+        return listOf(
+            Point(mlBox.left.toDouble(), mlBox.top.toDouble()),
+            Point(mlBox.right.toDouble(), mlBox.top.toDouble()),
+            Point(mlBox.right.toDouble(), mlBox.bottom.toDouble()),
+            Point(mlBox.left.toDouble(), mlBox.bottom.toDouble())
+        )
+    }
+    
+    /**
+     * 从轮廓检测圆角矩形
+     */
+    private fun detectRoundedRectFromContour(contour: MatOfPoint): List<Point>? {
+        // 1. 近似多边形（简化轮廓）
+        val peri = Imgproc.arcLength(contour, true)
+        val approx = MatOfPoint2f()
+        Imgproc.approxPolyDP(MatOfPoint2f(*contour.toArray()), 0.02 * peri, true)
+        
+        // 2. 检查是否是圆角矩形（4 个角点）
+        if (approx.rows() != 4) return null
+        
+        val points = approx.toList()
+        
+        // 3. 检查圆角（四个角点的角度接近 90 度）
+        val cornerAngles = calculateCornerAngles(points)
+        val isRounded = cornerAngles.all { Math.abs(it - 90.0) < 15.0 }
+        
+        return if (isRounded) points else null
+    }
+    
+    /**
+     * 计算四个角点的角度
+     */
+    private fun calculateCornerAngles(points: List<Point>): List<Double> {
+        val angles = mutableListOf<Double>()
+        
+        for (i in 0..3) {
+            val p1 = points[i]
+            val p2 = points[(i + 1) % 4]
+            val p3 = points[(i + 2) % 4]
+            
+            // 计算两条边的角度
+            val angle1 = Math.atan2(p2.y - p1.y, p2.x - p1.x)
+            val angle2 = Math.atan2(p3.y - p2.y, p3.x - p2.x)
+            
+            // 计算夹角
+            var angle = Math.abs(angle1 - angle2) * 180.0 / Math.PI
+            if (angle > 180.0) angle = 360.0 - angle
+            
+            angles.add(angle)
+        }
+        
+        return angles
+    }
+    
+    /**
+     * 检测轮廓
+     */
+    private fun detectContours(image: Bitmap): List<MatOfPoint> {
+        val gray = convertToGrayscale(image)
+        
+        // 二值化
+        val binary = Mat()
+        Imgproc.threshold(gray, binary, 0, 255, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
+        
+        // 查找轮廓
+        val contours = mutableListOf<MatOfPoint>()
+        val hierarchy = Mat()
+        Imgproc.findContours(binary, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
+        
+        return contours
+    }
+}
+```
+
+---
+
+### 1.2 计算圆角矩形的精确边界
+
+```kotlin
+class RoundedRectCalculator {
+    
+    /**
+     * 计算圆角矩形的精确边界框
+     * @param corners 四个角点
+     * @return 精确的边界框
+     */
+    fun calculateRoundedRectBounds(corners: List<Point>): Rect {
+        val minX = corners.minOfOrNull { it.x }?.toInt() ?: 0
+        val minY = corners.minOfOrNull { it.y }?.toInt() ?: 0
+        val maxX = corners.maxOfOrNull { it.x }?.toInt() ?: 0
+        val maxY = corners.maxOfOrNull { it.y }?.toInt() ?: 0
+        
+        // 计算圆角半径
+        val radius = calculateCornerRadius(corners)
+        
+        // 调整边界框（减去圆角半径）
+        val adjustedMinX = minX + radius
+        val adjustedMinY = minY + radius
+        val adjustedMaxX = maxX - radius
+        val adjustedMaxY = maxY - radius
+        
+        return Rect(
+            adjustedMinX,
+            adjustedMinY,
+            adjustedMaxX - adjustedMinX,
+            adjustedMaxY - adjustedMinY
+        )
+    }
+    
+    /**
+     * 计算圆角半径
+     */
+    private fun calculateCornerRadius(corners: List<Point>): Int {
+        val (p1, p2, p3, p4) = corners
+        
+        // 计算四个角点的距离
+        val d1 = Math.hypot(p2.x - p1.x, p2.y - p1.y)
+        val d2 = Math.hypot(p3.x - p2.x, p3.y - p2.y)
+        val d3 = Math.hypot(p4.x - p3.x, p4.y - p3.y)
+        val d4 = Math.hypot(p1.x - p4.x, p1.y - p4.y)
+        
+        // 圆角半径大约是角点距离的一半
+        return (d1 / 2).toInt()
+    }
+}
+```
+
+---
+
+## 🛠️ 方法 2：基于视觉特征的优化
+
+### 2.1 基于圆角检测
+
+```kotlin
+class CornerBasedOptimizer {
+    
+    /**
+     * 基于圆角检测优化边界框
+     */
+    fun optimizeByCorners(
+        textBlock: Text.TextBlock,
+        image: Bitmap
+    ): Rect {
+        val mlBox = textBlock.boundingBox ?: return Rect(0, 0, image.width, image.height)
+        
+        // 1. 裁剪文本块区域
+        val cropped = cropImage(image, mlBox)
+        
+        // 2. 检测四个角点
+        val corners = detectCorners(cropped)
+        
+        // 3. 如果找到四个角点，计算精确边界框
+        if (corners.size >= 4) {
+            val (p1, p2, p3, p4) = corners.take(4)
+            
+            // 按顺序排列角点（左上、右上、右下、左下）
+            val sortedCorners = sortCorners(listOf(p1, p2, p3, p4))
+            
+            // 计算边界框
+            val minX = sortedCorners.minOfOrNull { it.x }?.toInt() ?: 0
+            val minY = sortedCorners.minOfOrNull { it.y }?.toInt() ?: 0
+            val maxX = sortedCorners.maxOfOrNull { it.x }?.toInt() ?: 0
+            val maxY = sortedCorners.maxOfOrNull { it.y }?.toInt() ?: 0
+            
+            return Rect(minX, minY, maxX - minX, maxY - minY)
+        }
+        
+        // 如果没找到角点，返回 ML Kit 的边界框
+        return mlBox
+    }
+    
+    /**
+     * 检测四个角点
+     */
+    private fun detectCorners(image: Bitmap): List<Point> {
+        val gray = convertToGrayscale(image)
+        
+        // 使用 Canny 边缘检测
+        val edges = Mat()
+        Imgproc.Canny(gray, edges, 50, 150)
+        
+        // 检测 Harris 角点
+        val harris = Mat()
+        Imgproc.cornerHarris(edges, harris, 3, 3, 0.04)
+        
+        // 找到角点
+        val corners = mutableListOf<Point>()
+        val maxThreshold = 0.01 * Imgproc.threshold(gray, Mat(), 0, 255, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
+        
+        for (y in 0 until harris.rows()) {
+            for (x in 0 until harris.cols()) {
+                val value = harris.get(y, x)[0]
+                if (value > maxThreshold) {
+                    corners.add(Point(x.toDouble(), y.toDouble()))
+                }
+            }
+        }
+        
+        return corners
+    }
+    
+    /**
+     * 排序角点
+     */
+    private fun sortCorners(corners: List<Point>): List<Point> {
+        // 计算中心点
+        val centerX = corners.map { it.x }.average()
+        val centerY = corners.map { it.y }.average()
+        
+        // 计算每个角点到中心点的角度
+        val sorted = corners.sortedWith(compareBy { 
+            Math.atan2(it.y - centerY, it.x - centerX) 
+        })
+        
+        // 旋转 90 度，使第一个角点在左上角
+        val rotated = mutableListOf<Point>()
+        val index = sorted.indexOfFirst { 
+            it.x < centerX && it.y < centerY 
+        }
+        
+        for (i in 0..3) {
+            rotated.add(sorted[(index + i) % 4])
+        }
+        
+        return rotated
+    }
+}
+```
+
+---
+
+### 2.2 基于投影的优化
+
+```kotlin
+class ProjectionBasedOptimizer {
+    
+    /**
+     * 基于投影优化边界框
+     */
+    fun optimizeByProjection(
+        textBlock: Text.TextBlock,
+        image: Bitmap
+    ): Rect {
+        val mlBox = textBlock.boundingBox ?: return Rect(0, 0, image.width, image.height)
+        
+        // 1. 裁剪文本块区域
+        val cropped = cropImage(image, mlBox)
+        
+        // 2. 水平投影（找到文本的左右边界）
+        val leftProjection = calculateHorizontalProjection(cropped, direction = 'H')
+        val rightProjection = calculateHorizontalProjection(cropped, direction = 'H')
+        
+        // 3. 垂直投影（找到文本的上下边界）
+        val topProjection = calculateHorizontalProjection(cropped, direction = 'V')
+        val bottomProjection = calculateHorizontalProjection(cropped, direction = 'V')
+        
+        // 4. 找到投影的非零区域
+        val left = findProjectionStart(leftProjection)
+        val right = findProjectionEnd(rightProjection)
+        val top = findProjectionStart(topProjection)
+        val bottom = findProjectionEnd(bottomProjection)
+        
+        return Rect(left, top, right - left, bottom - top)
+    }
+    
+    /**
+     * 计算水平投影
+     */
+    private fun calculateHorizontalProjection(
+        image: Bitmap,
+        direction: Char
+    ): Array<Int> {
+        val gray = convertToGrayscale(image)
+        val projection = Array(image.height) { 0 }
+        
+        if (direction == 'H') {
+            // 水平投影：统计每列的非零像素数
+            for (x in 0 until image.width) {
+                for (y in 0 until image.height) {
+                    if (gray[x][y] > 0) {
+                        projection[y]++
+                    }
+                }
+            }
+        } else {
+            // 垂直投影：统计每行的非零像素数
+            for (y in 0 until image.height) {
+                for (x in 0 until image.width) {
+                    if (gray[x][y] > 0) {
+                        projection[x]++
+                    }
+                }
+            }
+        }
+        
+        return projection
+    }
+    
+    /**
+     * 找到投影的开始位置
+     */
+    private fun findProjectionStart(projection: Array<Int>): Int {
+        for (i in projection.indices) {
+            if (projection[i] > 0) {
+                return i
+            }
+        }
+        return 0
+    }
+    
+    /**
+     * 找到投影的结束位置
+     */
+    private fun findProjectionEnd(projection: Array<Int>): Int {
+        for (i in projection.indices.reversed()) {
+            if (projection[i] > 0) {
+                return i
+            }
+        }
+        return projection.size - 1
+    }
+}
+```
+
+---
+
+## 🚀 推荐方案
+
+### 方案 1：圆角矩形检测（推荐）
+
+```kotlin
+class JunqiPieceOptimizer {
+    
+    private val roundedRectDetector = RoundedRectDetector()
+    private val cornerBasedOptimizer = CornerBasedOptimizer()
+    private val projectionBasedOptimizer = ProjectionBasedOptimizer()
+    
+    /**
+     * 优化军棋棋子的边界框
+     */
+    fun optimizePieceBoundingBox(
+        textBlock: Text.TextBlock,
+        image: Bitmap,
+        method: OptimizationMethod = OptimizationMethod.CORNER_DETECTION
+    ): Rect {
+        when (method) {
+            OptimizationMethod.CORNER_DETECTION -> {
+                // 方法 1：圆角矩形检测
+                val corners = roundedRectDetector.detectRoundedRect(textBlock, image)
+                if (corners.size >= 4) {
+                    return roundedRectCalculator.calculateRoundedRectBounds(corners)
+                }
+            }
+            OptimizationMethod.CORNER_BASED -> {
+                // 方法 2：基于角点检测
+                return cornerBasedOptimizer.optimizeByCorners(textBlock, image)
+            }
+            OptimizationMethod.PROJECTION_BASED -> {
+                // 方法 3：基于投影
+                return projectionBasedOptimizer.optimizeByProjection(textBlock, image)
+            }
+        }
+        
+        // 如果所有方法都失败，返回 ML Kit 的边界框
+        return textBlock.boundingBox ?: Rect(0, 0, image.width, image.height)
+    }
+    
+    /**
+     * 检测是否是圆角矩形
+     */
+    fun isRoundedRect(
+        textBlock: Text.TextBlock,
+        image: Bitmap
+    ): Boolean {
+        val corners = roundedRectDetector.detectRoundedRect(textBlock, image)
+        return corners.size >= 4
+    }
+    
+    /**
+     * 计算圆角半径
+     */
+    fun calculateCornerRadius(
+        textBlock: Text.TextBlock,
+        image: Bitmap
+    ): Int {
+        val corners = roundedRectDetector.detectRoundedRect(textBlock, image)
+        if (corners.size >= 4) {
+            return roundedRectCalculator.calculateCornerRadius(corners)
+        }
+        return 0
+    }
+}
+
+enum class OptimizationMethod {
+    CORNER_DETECTION,  // 圆角矩形检测
+    CORNER_BASED,      // 基于角点检测
+    PROJECTION_BASED   // 基于投影
+}
+```
+
+---
+
+### 方案 2：混合方案（最准确）
+
+```kotlin
+class HybridJunqiOptimizer(
+    private val roundedRectDetector: RoundedRectDetector,
+    private val cornerBasedOptimizer: CornerBasedOptimizer,
+    private val projectionBasedOptimizer: ProjectionBasedOptimizer
+) {
+    
+    /**
+     * 混合优化
+     */
+    fun optimizeHybrid(
+        textBlock: Text.TextBlock,
+        image: Bitmap
+    ): Rect {
+        // 1. 尝试圆角矩形检测
+        val corners = roundedRectDetector.detectRounded军事观察家项目的相关说明
+
+1.为华人地区希望通过陆战棋（或者四国大战，当然是暗棋）娱乐的人们提供裁判服务，免除缺少第三（或第5）人的烦恼、第三（或第5）人不能一同娱乐的辛苦。
+2.所谓裁判，其实就是依据规则裁决（中文语音播报）每一次厮杀（碰撞，碰吃）中，哪一方胜出，比如红方胜。当然，也可能是“同归于尽”（双方军衔一样，或者一方是炸弹），第三种情况是（播报胜方基础上）加报“某方全军覆没”，也就是军旗被拔（杀）。
+3.因为是为下暗棋者提供服务，所以，棋子不能面朝上（会被对方偷看），识别棋子要加闪光灯（因为棋子只能面朝下）；播报不能报棋子身份（军衔等），只能通过识别出的颜色定义且播报各方，如蓝方。希望被广泛使用，可以即装即用，所以不能定制棋子，因而，识别棋子身份（表面的汉字）和（字体）颜色，是核心功能。
+4.大概的使用场景是这样的，一人打开手机，打开网页或者下载应用，程序启动后倒扣在桌面，每有碰吃，叫杀人持两个棋子置于镜头上方，等待语音裁决。核心功能的启动，最好靠镜头的发现。最后提供复盘查询功能，也就是叫杀记录（带编号的流水账即可）。
+5.和人（下棋者）的交互要友好贴心，启动程序有欢迎词（屏幕显示和语音，能同步最好），有操作提醒，关闭程序有告别。
+6.先做安卓版的，完成设计后再考虑其它系统或者平台。                                                                                                                                                                                                                                                                                                                                                                                                                               ?']"�5fL�Ee�O���y ż@�dy�Sq �	�y�B�p��,Ƞ���Z����oA_X#:��-A�:��OXX1pw�-n<����B3C��B�,�EΒo,�9QqY�F��ݻ>�n��4V�A��Z%� ԯLw�^9���u� i�F~ �E�єc]4a �N�%�U���%�Ȝ^CI$�Ν:�L� ��%M��R�@
+@���@9NW���6�j��fB*���L���1#��B��H�sF��/�""m�+�T�X��>�떢�BSy$/���ڪ��^�˷bN`�`���ǫ��X(:�$Z��g�_���#�LZca�|(9���b������ȋ����Ŗ�+�����8����޴�+�B�����/�e�k��s= / wȲa��l�`ի��V3M'4�-b(�:b��(�)	V,�r5�hf��������K�F{�ڒ�>�H�"fc�r�w����ӍQ�}oF5z�x�Q��O�T=�����	��R@
+�B$+���/�1� c���[CK9KL�r�r��CK��dU��F�V�Rso����É޽�#���S�V��q�
+�����4�y��Y��x�C)B��=4 s,lqȌ�a/���3�X���|���ٴJT��:��Ƃ=��އ���<��02�����F��M�moo�y�t�|#���V�+6���%_�����-3��;sY��3a�*,7F�8�H|W��_BLŢ�&#С��@6��D��̒��*����H
+<?���AJ)B��;g/��f���'s|��J��};*��ҏNpo�n�ϧ "����8�����D�w7��� �M��{�)�)���F��u��{e�X�� ���� �|��ۏ��v�] U���<?B��طN\%W�"�*�κ�N�&���ga+Df�	��8��?���͜��KJ3���,���I֠TCO`g��^	I`��R��U;�K�.l�BP��}-��@L�� -����QO}\�ڰ^� Ks�/�l��&"y��u�Ӵ��5v/��O�)EqCa1�1�z��nxJ �#����5�I����Ḹ}���|-�2Z�b���x�x71��]�e���gk�j�HspyU혒 3{ޤ8��+�h��m�V��o~h����*4-���m��a��<JIe���Ȥ8�ݔ�)n��A�z���uq�iX����a\�	���5���p�V����ֺ�{���<~<��x0�Z�>���n��e2K��!�ۀ ^�7��J���ny���%�L-�t��8�u]$BUd�pы�<����2�T��F���0i�h�fT�a&��{�Q]2���40����4'G��F	�EX nN�bB��Tɳ�b�e���S�I)��烁�*���.=f9����>�v{�$�z4Q#���y�2t"�TzZ�N,� /�ˇ��"�Jx���U�I�����w��C���I1�D����RL9e:'�nq����{(x��9U�2�B{�����m��q��]K����Kx|��~7>MJ]q�����G��j�R�w86cx%bt�nK��迠h��HlS

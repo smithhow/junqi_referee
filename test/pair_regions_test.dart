@@ -43,10 +43,23 @@ void main() {
     expect(await selectRegionPair([a, b], allValid), isNull);
   });
 
-  test('面积比超过 1.3 不配对', () async {
+  test('面积比不再使用，长宽比相同仍配对', () async {
+    final a = region(0, 0, 100, 100, area: 10000);
+    final b = region(105, 0, 223, 118, area: 14000);
+    expect(await selectRegionPair([a, b], allValid), isNotNull);
+  });
+
+  test('面积比用 minRect，不用连通域像素数', () async {
     final a = region(0, 0, 100, 100, area: 10000);
     final b = region(105, 0, 205, 100, area: 14000);
-    expect(await selectRegionPair([a, b], allValid), isNull);
+    expect(await selectRegionPair([a, b], allValid), isNotNull);
+  });
+
+  test('外形相同但内部像素数差异大仍配对（CAP3699 回归）', () async {
+    final a = region(0, 0, 114, 78, area: 6032);
+    final b = region(4, 80, 116, 157, area: 4528);
+    final pair = await selectRegionPair([a, b], allValid);
+    expect(pair, isNotNull);
   });
 
   test('长宽比差值超过 0.4 不配对', () async {
@@ -75,5 +88,13 @@ void main() {
     final pair = await selectRegionPair([a, near, far], allValid);
     expect(pair, isNotNull);
     expect({pair!.a.minX, pair.b.minX}, {0, 101});
+  });
+
+  test('pair by length width ratio only', () async {
+    final a = region(0, 0, 120, 100, aspect: 1.2);
+    final b = region(125, 0, 245, 100, aspect: 1.18);
+    final pair = await selectRegionPair([a, b], allValid);
+    expect(pair, isNotNull);
+    expect(pair!.score, isA<double>());
   });
 }

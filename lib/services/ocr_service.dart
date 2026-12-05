@@ -1,4 +1,4 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -601,6 +601,261 @@ class OcrService {
     }
   }
 
+  /// OCR a wall-enclosed polygon: crop its bbox, mask everything outside the
+  /// polygon black, then OCR the isolated piece. The polygon itself is returned
+  /// as [RecognizedText.cornerPoints]; no four-corner rectification is used.
+  Future<List<RecognizedText>> processPolygonRegion(
+    String imagePath,
+    List<Offset> polygon, {
+    double minShortSide = 360.0,
+    bool fast = false,
+  }) async {
+    try {
+      final loaded = await _loadRgba(imagePath);
+      if (loaded == null || polygon.length < 3) return [];
+      final full = loaded.$1;
+      final fullWidth = loaded.$2;
+      final fullHeight = loaded.$3;
+
+      var x0 = polygon.first.dx, x1 = polygon.first.dx;
+      var y0 = polygon.first.dy, y1 = polygon.first.dy;
+      for (final p in polygon) {
+        if (p.dx < x0) x0 = p.dx;
+        if (p.dx > x1) x1 = p.dx;
+        if (p.dy < y0) y0 = p.dy;
+        if (p.dy > y1) y1 = p.dy;
+      }
+      final ix0 = (x0 - 4).round().clamp(0, fullWidth - 1);
+      final iy0 = (y0 - 4).round().clamp(0, fullHeight - 1);
+      final ix1 = (x1 + 4).round().clamp(0, fullWidth);
+      final iy1 = (y1 + 4).round().clamp(0, fullHeight);
+      final rw = ix1 - ix0, rh = iy1 - iy0;
+      if (rw < 10 || rh < 10) return [];
+
+      final masked = Uint8List(rw * rh * 4);
+      for (var y = 0; y < rh; y++) {
+        for (var x = 0; x < rw; x++) {
+          final dst = (y * rw + x) * 4;
+          final p = Offset((ix0 + x).toDouble(), (iy0 + y).toDouble());
+          if (!_pointInPolygon(p, polygon)) {
+            masked[dst] = 0;
+            masked[dst + 1] = 0;
+            masked[dst + 2] = 0;
+            masked[dst + 3] = 255;
+            continue;
+          }
+          final src = ((iy0 + y) * fullWidth + (ix0 + x)) * 4;
+          masked[dst] = full[src];
+          masked[dst + 1] = full[src + 1];
+          masked[dst + 2] = full[src + 2];
+          masked[dst + 3] = 255;
+        }
+      }
+
+      var fr = 0, fg = 0, fb = 0, fn = 0;
+      for (var y = 0; y < rh; y++) {
+        for (var x = 0; x < rw; x++) {
+          final p = Offset((ix0 + x).toDouble(), (iy0 + y).toDouble());
+          if (!_pointInPolygon(p, polygon)) continue;
+          final src = ((iy0 + y) * fullWidth + (ix0 + x)) * 4;
+          fr += full[src];
+          fg += full[src + 1];
+          fb += full[src + 2];
+          fn++;
+        }
+      }
+      final fill = fn == 0
+          ? const [0, 0, 0]
+          : [fr ~/ fn, fg ~/ fn, fb ~/ fn];
+      final filled = Uint8List.fromList(masked);
+      for (var y = 0; y < rh; y++) {
+        for (var x = 0; x < rw; x++) {
+          final p = Offset((ix0 + x).toDouble(), (iy0 + y).toDouble());
+          if (_pointInPolygon(p, polygon)) continue;
+          final dst = (y * rw + x) * 4;
+          filled[dst] = fill[0];
+          filled[dst + 1] = fill[1];
+          filled[dst + 2] = fill[2];
+        }
+      }
+
+      final shortSide = math.min(rw, rh).toDouble();
+      final scale = (minShortSide / shortSide).clamp(1.0, 2.5);
+      var data = masked;
+      var faceData = filled;
+      var mw = rw, mh = rh;
+      if (scale > 1.01) {
+        mw = (rw * scale).round();
+        mh = (rh * scale).round();
+        data = _scaleRgbaNearest(masked, rw, rh, mw, mh);
+        faceData = _scaleRgbaNearest(filled, rw, rh, mw, mh);
+      }
+
+      bool hasRank(List<RecognizedText> rs) => rs.any((r) {
+            final cleaned = CharDeduction.filterToKnownChars(r.text);
+            return cleaned.isNotEmpty &&
+                CharDeduction.isValidTextForAnyRank(cleaned) &&
+                RankMapping.fromText(cleaned) != Rank.unknown;
+          });
+
+      var merged = <RecognizedText>[];
+      for (final turns in const [0, 1, 3, 2]) {
+        final (d, dw, dh) = turns == 0
+            ? (data, mw, mh)
+            : _rotateRgba90(data, mw, mh, turns);
+        final part = await _runCropOcr(d, dw, dh, fast: fast);
+        if (part.isNotEmpty) merged = _mergeResults(merged, part);
+        if (hasRank(merged)) break;
+      }
+      final tilt = _polygonTilt(polygon);
+      if (!hasRank(merged) && tilt.abs() > 3 && tilt.abs() < 87) {
+        for (final deg in [-tilt, 180 - tilt]) {
+          final rotated = await _rotateRgbaDegrees(data, mw, mh, deg);
+          if (rotated == null) continue;
+          final part = await _runCropOcr(rotated.$1, rotated.$2, rotated.$3, fast: fast);
+          if (part.isNotEmpty) merged = _mergeResults(merged, part);
+          if (hasRank(merged)) break;
+        }
+      }
+      if (!hasRank(merged) && fn > 0) {
+        for (final turns in const [0, 1, 3, 2]) {
+          final (d, dw, dh) = turns == 0
+              ? (faceData, mw, mh)
+              : _rotateRgba90(faceData, mw, mh, turns);
+          final part = await _runCropOcr(d, dw, dh, fast: fast);
+          if (part.isNotEmpty) merged = _mergeResults(merged, part);
+          if (hasRank(merged)) break;
+        }
+        if (!hasRank(merged) && tilt.abs() > 3 && tilt.abs() < 87) {
+          for (final deg in [-tilt, 180 - tilt]) {
+            final rotated = await _rotateRgbaDegrees(faceData, mw, mh, deg);
+            if (rotated == null) continue;
+            final part =
+                await _runCropOcr(rotated.$1, rotated.$2, rotated.$3, fast: fast);
+            if (part.isNotEmpty) merged = _mergeResults(merged, part);
+            if (hasRank(merged)) break;
+          }
+        }
+      }
+
+      final box = _quadBounds(polygon);
+      return merged
+          .map((r) => RecognizedText(
+                text: r.text,
+                boundingBox: box,
+                cornerPoints: polygon,
+                confidence: r.confidence,
+              ))
+          .toList();
+    } catch (e, st) {
+      debugPrint('OcrService.processPolygonRegion error: $e\n$st');
+      return [];
+    }
+  }
+
+  bool _pointInPolygon(Offset p, List<Offset> poly) {
+    var inside = false;
+    for (var i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      final a = poly[i], b = poly[j];
+      if ((a.dy > p.dy) != (b.dy > p.dy)) {
+        final x = (b.dx - a.dx) * (p.dy - a.dy) / (b.dy - a.dy) + a.dx;
+        if (p.dx < x) inside = !inside;
+      }
+    }
+    return inside;
+  }
+
+  double _polygonTilt(List<Offset> poly) {
+    var best = -1.0;
+    var angle = 0.0;
+    for (var i = 0; i < poly.length; i++) {
+      final a = poly[i], b = poly[(i + 1) % poly.length];
+      final dx = b.dx - a.dx, dy = b.dy - a.dy;
+      final l = dx * dx + dy * dy;
+      if (l > best) {
+        best = l;
+        angle = math.atan2(dy, dx) * 180 / math.pi;
+      }
+    }
+    while (angle <= -90) {
+      angle += 180;
+    }
+    while (angle > 90) {
+      angle -= 180;
+    }
+    return angle;
+  }
+
+  Future<(Uint8List, int, int)?> _rotateRgbaDegrees(
+      Uint8List data, int w, int h, double deg) async {
+    try {
+      final frame =
+          RotationFrame.rotated(angleDeg: deg, srcW: w.toDouble(), srcH: h.toDouble());
+      final dw = frame.destWidthPx, dh = frame.destHeightPx;
+      if (dw < 4 || dh < 4) return null;
+      final completer = Completer<ui.Image>();
+      ui.decodeImageFromPixels(
+          data, w, h, ui.PixelFormat.rgba8888, completer.complete);
+      final image = await completer.future;
+      final rec = ui.PictureRecorder();
+      final canvas = ui.Canvas(
+          rec, ui.Rect.fromLTWH(0, 0, dw.toDouble(), dh.toDouble()));
+      canvas.translate(dw / 2, dh / 2);
+      canvas.rotate(deg * math.pi / 180);
+      canvas.drawImage(
+          image, Offset(-w / 2, -h / 2), ui.Paint()..filterQuality = ui.FilterQuality.medium);
+      final out = await rec.endRecording().toImage(dw, dh);
+      final bd = await out.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (bd == null) return null;
+      return (bd.buffer.asUint8List(), dw, dh);
+    } catch (e) {
+      debugPrint('OcrService._rotateRgbaDegrees error: $e');
+      return null;
+    }
+  }
+
+  Uint8List _scaleRgbaNearest(
+      Uint8List src, int sw, int sh, int dw, int dh) {
+    final out = Uint8List(dw * dh * 4);
+    for (var y = 0; y < dh; y++) {
+      final sy = (y * sh ~/ dh).clamp(0, sh - 1);
+      for (var x = 0; x < dw; x++) {
+        final sx = (x * sw ~/ dw).clamp(0, sw - 1);
+        final s = (sy * sw + sx) * 4, d = (y * dw + x) * 4;
+        out[d] = src[s];
+        out[d + 1] = src[s + 1];
+        out[d + 2] = src[s + 2];
+        out[d + 3] = src[s + 3];
+      }
+    }
+    return out;
+  }
+
+  (Uint8List, int, int) _rotateRgba90(
+      Uint8List src, int w, int h, int turns) {
+    var data = src;
+    var cw = w, ch = h;
+    for (var t = 0; t < turns; t++) {
+      final out = Uint8List(ch * cw * 4);
+      for (var y = 0; y < ch; y++) {
+        for (var x = 0; x < cw; x++) {
+          final s = (y * cw + x) * 4;
+          final nx = ch - 1 - y, ny = x;
+          final d = (ny * ch + nx) * 4;
+          out[d] = data[s];
+          out[d + 1] = data[s + 1];
+          out[d + 2] = data[s + 2];
+          out[d + 3] = data[s + 3];
+        }
+      }
+      data = out;
+      final nw = ch;
+      ch = cw;
+      cw = nw;
+    }
+    return (data, cw, ch);
+  }
+
   Uint8List _rectifyQuad(Uint8List full, int fullW, int fullH,
       Offset origin, Offset uVec, Offset vVec, int outW, int outH) {
     final out = Uint8List(outW * outH * 4);
@@ -655,13 +910,34 @@ class OcrService {
     return Rect.fromLTRB(x0, y0, x1, y1);
   }
   Future<List<RecognizedText>> _runCropOcr(
-      Uint8List cropped, int rw, int rh) async {
+      Uint8List cropped, int rw, int rh, {bool fast = false}) async {
     final input = InputImage.fromBitmap(
       bitmap: cropped,
       width: rw,
       height: rh,
     );
     var merged = await _extractResults(input);
+    final binary = _binarizeByBg(cropped, rw, rh);
+    var binaryDone = false;
+    // 快路径（仅 wall 多边形用）：原图与"高对比二值化"两趟得到的军衔一致
+    // 即短路，跳过红/gamma 两趟预处理——多数棋子从 4 趟识别降到 2 趟。
+    // 不一致或无唯一军衔则仍走完整 4 趟，难例鲁棒性不变。
+    if (fast) {
+      final rawRanks = _ranksOf(merged);
+      if (rawRanks.length == 1) {
+        final binRes = await _extractResults(InputImage.fromBitmap(
+          bitmap: binary,
+          width: rw,
+          height: rh,
+        ));
+        binaryDone = true;
+        merged = _mergeResults(merged, binRes);
+        final binRanks = _ranksOf(binRes);
+        if (binRanks.length == 1 && binRanks.first == rawRanks.first) {
+          return merged;
+        }
+      }
+    }
     Uint8List? processedRed;
     Uint8List? processedGamma;
     try {
@@ -695,15 +971,30 @@ class OcrService {
     // High-contrast glyph mask: dominant background -> white, glyph pixels ->
     // black. Embossed white-on-blue ranks are often too low-contrast for the
     // raw crop but read cleanly as black-on-white.
-    final binary = _binarizeByBg(cropped, rw, rh);
-    merged = _mergeResults(
-        merged,
-        await _extractResults(InputImage.fromBitmap(
-          bitmap: binary,
-          width: rw,
-          height: rh,
-        )));
+    if (!binaryDone) {
+      merged = _mergeResults(
+          merged,
+          await _extractResults(InputImage.fromBitmap(
+            bitmap: binary,
+            width: rw,
+            height: rh,
+          )));
+    }
     return merged;
+  }
+
+  /// 结果里出现过的"有效军衔"集合（剔除乱码/非军衔文本）。
+  Set<Rank> _ranksOf(List<RecognizedText> rs) {
+    final out = <Rank>{};
+    for (final r in rs) {
+      final cleaned = CharDeduction.filterToKnownChars(r.text);
+      if (cleaned.isEmpty || !CharDeduction.isValidTextForAnyRank(cleaned)) {
+        continue;
+      }
+      final rk = RankMapping.fromText(cleaned);
+      if (rk != Rank.unknown) out.add(rk);
+    }
+    return out;
   }
 
   Uint8List _binarizeByBg(Uint8List rgba, int w, int h) {

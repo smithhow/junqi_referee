@@ -1,0 +1,10 @@
+﻿import 'dart:io';
+import 'dart:ui' as ui;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:integration_test/integration_test.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:junqi_referee/services/color_detector.dart';
+import 'package:junqi_referee/services/ocr_service.dart';
+import 'package:junqi_referee/services/ocr_processor.dart';
+import 'package:junqi_referee/services/piece_locator.dart';
+void main(){IntegrationTestWidgetsFlutterBinding.ensureInitialized(); testWidgets('real polygon replay',(t) async {final d=await getApplicationDocumentsDirectory(); final dir=Directory('${d.path}/replay_in'); final fs=dir.listSync().whereType<File>().where((f)=>f.uri.pathSegments.last.startsWith('2026')).toList()..sort((a,b)=>a.path.compareTo(b.path)); final ocr=OcrService(); final color=ColorDetector()..saveDebugImages=false; final proc=OcrProcessor(colorDetector:color,ocrService:ocr,log:(_){}); final loc=PieceLocator(ocr:ocr,log:(_){}); OcrProcessor.debugUsePieceLocator=true; for(final f in fs){final n=f.uri.pathSegments.last; try{final c=await ui.instantiateImageCodec(await f.readAsBytes()); final fr=await c.getNextFrame(); final w=fr.image.width,h=fr.image.height; final lp=await loc.locate(f.path); final blocks=lp.map((p){final poly=p.polygon??p.rect.corners(); var x0=poly.first.$1,x1=x0,y0=poly.first.$2,y1=y0; for(final q in poly){if(q.$1<x0)x0=q.$1; if(q.$1>x1)x1=q.$1; if(q.$2<y0)y0=q.$2; if(q.$2>y1)y1=q.$2;} return RecognizedText(text:p.rawText,boundingBox:ui.Rect.fromLTRB(x0,y0,x1,y1),cornerPoints:[for(final q in poly)ui.Offset(q.$1,q.$2)],confidence:1,tightTrusted:p.tightTrusted);}).toList(); final res=await proc.processPhoto(imagePath:f.path,photoIdx:0,ocrResults:blocks,imageWidth:w,imageHeight:h); print('REPLAY|$n|n=${res.pieces.length}|${res.pieces.map((p)=>'${p.rank.name}/${p.colorAnalysis.bgColor.name}/${p.colorAnalysis.textColor.name}').join(',')}');}catch(e){print('REPLAY|$n|ERROR|$e');}}},timeout:const Timeout(Duration(minutes:30)));}

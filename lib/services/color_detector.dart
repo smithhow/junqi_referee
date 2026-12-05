@@ -242,7 +242,7 @@ class ColorDetector {
       // neighbour and flips bg/text. If the oriented read fails, leave the
       // colour unknown instead of falling back to the AABB.
       if (trustedTightQuad && cornerPoints != null && cornerPoints.length >= 4) {
-        final oriented = cornerPoints.sublist(0, 4);
+        final oriented = cornerPoints;
         final direct = _cutedgeRead(
               buffer, width, height, oriented,
               requireUniformBand: true,
@@ -724,7 +724,7 @@ class ColorDetector {
       var directQuadRead = false;
       if (trustedTightQuad && cornerPoints != null && cornerPoints.length >= 4) {
         final direct = _cutedgeRead(
-            buffer, width, height, cornerPoints.sublist(0, 4),
+            buffer, width, height, cornerPoints,
             requireUniformBand: true);
         if (direct != null) {
           textColor = direct.textColor;
@@ -818,7 +818,7 @@ class ColorDetector {
       // 色相异于底色 ∪ 近中性亮 ∪ 暗于底色 三路并集中位（宿主已验证 10/10）。
       // 仅当 cornerPoints 存在且接触画面边界时生效；画面内棋子完全不受影响。
       if (!directQuadRead && cornerPoints != null && cornerPoints.length >= 4) {
-        var cutQuad = cornerPoints.sublist(0, 4);
+        var cutQuad = cornerPoints;
         var borderTouched = _quadTouchesImageBorder(cutQuad, width, height);
         // 定位框可能停在画面边界内侧（真实棋子却探出画面）：若**棋子面色**
         // 的饱和带紧贴画面边缘，把该侧角点外扩到边界，再走"认准"读取。
@@ -2019,27 +2019,16 @@ class ColorDetector {
 
   /// 判断点是否在凸四边形内部。
   bool _pointInQuad(Offset p, List<Offset> quad) {
-    // 先计算 widing（顺时针/逆时针）
-    double sa = 0;
-    for (int i = 0; i < 4; i++) {
-      final a = quad[i];
-      final b = quad[(i + 1) % 4];
-      sa += (a.dx * b.dy - a.dy * b.dx);
-    }
-    final bool isCCW = sa > 0;
-
-    for (int i = 0; i < 4; i++) {
-      final a = quad[i];
-      final b = quad[(i + 1) % 4];
-      final cross = (b.dx - a.dx) * (p.dy - a.dy) -
-          (b.dy - a.dy) * (p.dx - a.dx);
-      if (isCCW) {
-        if (cross < -1.0) return false;
-      } else {
-        if (cross > 1.0) return false;
+    if (quad.length < 3) return false;
+    var inside = false;
+    for (var i = 0, j = quad.length - 1; i < quad.length; j = i++) {
+      final a = quad[i], b = quad[j];
+      if ((a.dy > p.dy) != (b.dy > p.dy)) {
+        final x = (b.dx - a.dx) * (p.dy - a.dy) / (b.dy - a.dy) + a.dx;
+        if (p.dx < x) inside = !inside;
       }
     }
-    return true;
+    return inside;
   }
 
   /// 四边形任一角点是否钳制到（≈接触）图像边界 —— 用于判定"出画棋子"。
@@ -2082,7 +2071,10 @@ class ColorDetector {
   /// Background-colour class of a ring pixel. Text/glare/table return null,
   /// so the ring dominance test only counts painted piece face.
   PieceColor? _bandBgClass(HSVColor c) {
-    if (c.v > 0.70 && c.s < 0.25) return PieceColor.white;
+    // 白面在室内光下常偏灰（实测 v≈0.65–0.70、s≈0.02），旧阈值 v>0.70 把
+    // 一半白面判成 null，使 white 占比不足 50% → 整枚判 unknown（白/红子）。
+    // 白色本质是低饱和中性色，放宽 v 下限即可稳妥识别。
+    if (c.s < 0.25 && c.v > 0.55) return PieceColor.white;
     if (c.h >= 190 && c.h < 270 && c.b > c.g * 1.1) return PieceColor.blue;
     if (c.h >= 80 && c.h < 190) return PieceColor.green;
     if (c.h < 80 && c.r > c.g * 1.02) return PieceColor.yellow;
@@ -2096,6 +2088,161 @@ class ColorDetector {
   ///   （v 高且 s 低）后，满足 色相异于底色 >40° ∪ 近中性亮 ∪ 暗于底色的并集；
   /// - 中位送既有分类器。像素不足或分类不可信时返回 null（沿用原路径）。
   ({List<HSVColor> text, List<HSVColor> bg, PieceColor textColor, PieceColor bgColor})?
+      _polygonRead(
+    Uint8List buffer,
+    int width,
+    int height,
+    List<Offset> poly,
+  ) {
+    var x0 = poly.first.dx, x1 = poly.first.dx;
+    var y0 = poly.first.dy, y1 = poly.first.dy;
+    for (final p in poly) {
+      if (p.dx < x0) x0 = p.dx;
+      if (p.dx > x1) x1 = p.dx;
+      if (p.dy < y0) y0 = p.dy;
+      if (p.dy > y1) y1 = p.dy;
+    }
+    final ix0 = x0.round().clamp(0, width - 1);
+    final iy0 = y0.round().clamp(0, height - 1);
+    final ix1 = x1.round().clamp(0, width - 1);
+    final iy1 = y1.round().clamp(0, height - 1);
+
+    final face = <HSVColor>[];
+    final band = <HSVColor>[];
+    final counts = <PieceColor, int>{};
+    for (var py = iy0; py <= iy1; py += 2) {
+      for (var px = ix0; px <= ix1; px += 2) {
+        final p = Offset(px.toDouble(), py.toDouble());
+        if (!_pointInQuad(p, poly)) continue;
+        final idx = (py * width + px) * 4;
+        if (idx + 2 >= buffer.length) continue;
+        final c = HSVColor.fromRgb(
+            buffer[idx], buffer[idx + 1], buffer[idx + 2]);
+        face.add(c);
+        final d = _distToQuad(p, poly);
+        if (d >= 4.0 && d <= 14.0) {
+          band.add(c);
+          final k = _bandBgClass(c);
+          if (k != null) counts[k] = (counts[k] ?? 0) + 1;
+        }
+      }
+    }
+    if (face.length < 20) return null;
+    var bgColor = PieceColor.unknown;
+    var bestN = 0;
+    for (final e in counts.entries) {
+      if (e.value > bestN) {
+        bgColor = e.key;
+        bestN = e.value;
+      }
+    }
+    late final HSVColor bgHsv;
+    if (band.isEmpty || bestN / band.length < 0.35) {
+      final bm = _medianRgbOf(face);
+      bgHsv = HSVColor.fromRgb(bm.$1, bm.$2, bm.$3);
+      bgColor = _classifyColors([bgHsv]).winner;
+      if (bgColor == PieceColor.unknown) return null;
+    } else {
+      final bgPixels =
+          band.where((c) => _bandBgClass(c) == bgColor).toList();
+      final bm = _medianRgbOf(bgPixels);
+      bgHsv = HSVColor.fromRgb(bm.$1, bm.$2, bm.$3);
+    }
+
+    final uDir = _quadDirection(poly);
+    final vDir = Offset(-uDir.dy, uDir.dx);
+    var cx = 0.0, cy = 0.0;
+    for (final p in poly) {
+      cx += p.dx;
+      cy += p.dy;
+    }
+    cx /= poly.length;
+    cy /= poly.length;
+    var uMin = double.infinity, uMax = double.negativeInfinity;
+    var vMin = double.infinity, vMax = double.negativeInfinity;
+    for (final p in poly) {
+      final du = (p.dx - cx) * uDir.dx + (p.dy - cy) * uDir.dy;
+      final dv = (p.dx - cx) * vDir.dx + (p.dy - cy) * vDir.dy;
+      if (du < uMin) uMin = du;
+      if (du > uMax) uMax = du;
+      if (dv < vMin) vMin = dv;
+      if (dv > vMax) vMax = dv;
+    }
+    final uMid = (uMin + uMax) / 2, vMid = (vMin + vMax) / 2;
+    final uHalf = (uMax - uMin) * 0.3, vHalf = (vMax - vMin) * 0.3;
+    final center = <HSVColor>[];
+    for (var py = iy0; py <= iy1; py += 2) {
+      for (var px = ix0; px <= ix1; px += 2) {
+        final p = Offset(px.toDouble(), py.toDouble());
+        if (!_pointInQuad(p, poly)) continue;
+        final du = (p.dx - cx) * uDir.dx + (p.dy - cy) * uDir.dy;
+        final dv = (p.dx - cx) * vDir.dx + (p.dy - cy) * vDir.dy;
+        if ((du - uMid).abs() > uHalf || (dv - vMid).abs() > vHalf) continue;
+        final idx = (py * width + px) * 4;
+        if (idx + 2 >= buffer.length) continue;
+        center.add(HSVColor.fromRgb(
+            buffer[idx], buffer[idx + 1], buffer[idx + 2]));
+      }
+    }
+    if (center.length < 12) return null;
+    final chromatic = <HSVColor>[];
+    final brightNeutral = <HSVColor>[];
+    final darkNeutral = <HSVColor>[];
+    for (final c in center) {
+      final hd = ColorClassifier.hueDistance(c.h, bgHsv.h);
+      final faceIsNeutral = bgHsv.s < 0.25;
+      final isChromaticInk =
+          c.s > 0.30 && (faceIsNeutral ? c.s > 0.35 : hd > 30.0);
+      final isBrightInk =
+          c.s < 0.30 && c.v > 0.55 && c.v > bgHsv.v + 0.08;
+      final isDarkInk = c.v < bgHsv.v - 0.20;
+      if (isChromaticInk) {
+        chromatic.add(c);
+      } else if (isBrightInk) {
+        brightNeutral.add(c);
+      } else if (isDarkInk) {
+        darkNeutral.add(c);
+      }
+    }
+    final ink = chromatic.length >= 10
+        ? chromatic
+        : brightNeutral.length >= 8
+            ? brightNeutral
+            : darkNeutral.length >= 8
+                ? darkNeutral
+                : center;
+    if (ink.length < 8) return null;
+    var textColor = _classifyColors(ink).winner;
+    final tm = _medianRgbOf(ink);
+    final txHsv = HSVColor.fromRgb(tm.$1, tm.$2, tm.$3);
+    if (textColor == PieceColor.unknown || textColor == bgColor) {
+      final whiteN =
+          center.where((c) => c.s < 0.25 && c.v > 0.55).length;
+      final strongN = center
+          .where((c) =>
+              c.s > 0.45 && ColorClassifier.hueDistance(c.h, bgHsv.h) > 40.0)
+          .length;
+      if (bgColor != PieceColor.white &&
+          whiteN * 2 >= center.length &&
+          strongN * 20 < center.length) {
+        textColor = PieceColor.white;
+      }
+    }
+    if ((textColor == PieceColor.unknown || textColor == PieceColor.red) &&
+        txHsv.s < 0.25 &&
+        txHsv.v >= 0.55) {
+      textColor = PieceColor.white;
+    }
+    if (bgColor == PieceColor.blue &&
+        (textColor == PieceColor.red || textColor == PieceColor.yellow)) {
+      textColor = PieceColor.white;
+    }
+    if (textColor == PieceColor.unknown) return null;
+    if (textColor == bgColor && bgColor != PieceColor.white) return null;
+    return (text: ink, bg: face, textColor: textColor, bgColor: bgColor);
+  }
+
+  ({List<HSVColor> text, List<HSVColor> bg, PieceColor textColor, PieceColor bgColor})?
       _cutedgeRead(
     Uint8List buffer,
     int width,
@@ -2103,6 +2250,9 @@ class ColorDetector {
     List<Offset> quad, {
     bool requireUniformBand = false,
   }) {
+    if (quad.length > 4) {
+      return _polygonRead(buffer, width, height, quad);
+    }
     double qx0 = quad[0].dx, qx1 = quad[0].dx;
     double qy0 = quad[0].dy, qy1 = quad[0].dy;
     for (final p in quad) {
@@ -2439,8 +2589,18 @@ class ColorDetector {
   /// 取四边形上边（TL→TR）方向作为 X 轴单位向量。
   Offset _quadDirection(List<Offset> quad) {
     if (quad.length < 2) return const Offset(1, 0);
-    double dx = quad[1].dx - quad[0].dx;
-    double dy = quad[1].dy - quad[0].dy;
+    var best = -1.0;
+    var dx = 1.0, dy = 0.0;
+    for (var i = 0; i < quad.length; i++) {
+      final a = quad[i], b = quad[(i + 1) % quad.length];
+      final ex = b.dx - a.dx, ey = b.dy - a.dy;
+      final l = ex * ex + ey * ey;
+      if (l > best) {
+        best = l;
+        dx = ex;
+        dy = ey;
+      }
+    }
     final len = sqrt(dx * dx + dy * dy);
     if (len < 1) return const Offset(1, 0);
     return Offset(dx / len, dy / len);
@@ -2451,7 +2611,7 @@ class ColorDetector {
   /// quad 顺序 [TL, TR, BR, BL]，TL/BL 在 U 一侧，TR/BR 在另一侧。
   List<Offset> _expandQuadAlongU(
       List<Offset> quad, Offset uDir, double ratio) {
-    if (quad.length < 4) return quad;
+    if (quad.length != 4) return quad;
     final u0 = quad[0].dx * uDir.dx + quad[0].dy * uDir.dy;
     final u1 = quad[1].dx * uDir.dx + quad[1].dy * uDir.dy;
     final uSpan = (u1 - u0).abs();
@@ -2609,7 +2769,7 @@ class ColorDetector {
     // 确定扫描范围：优先用 cornerPoints 围成的四边形，否则用 textRegion
     final List<Offset> scanQuad;
     if (cornerPoints != null && cornerPoints.length >= 4) {
-      scanQuad = cornerPoints.sublist(0, 4);
+      scanQuad = cornerPoints;
     } else {
       scanQuad = [
         Offset(textRegion.left, textRegion.top),

@@ -1,4 +1,4 @@
-import 'dart:io';
+﻿import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui';
@@ -8,46 +8,50 @@ import '../models/rank.dart';
 import '../utils/char_knowledge.dart';
 import '../utils/rank_mapping.dart';
 import '../utils/rank_voting.dart';
+import 'color_blob_region.dart';
 import 'color_classifier.dart';
+import 'edge_grid_fit.dart';
+import 'edge_hough_fit.dart';
 import 'line_detector.dart';
 import 'ocr_service.dart';
 import 'pair_regions.dart';
 import 'region_quad.dart';
+import 'wall_piece_locator.dart';
 
-/// 一个矩形候选。
+/// 涓€涓煩褰㈠€欓€夈€?
 ///
-/// 表示成"中心 + 两条边长 + 朝向"，而不是四个角点——因为构造它的两条
-/// 平行线本身就是轴，边长/朝向更贴近来源，打分时也更好算。
+/// 琛ㄧず鎴?涓績 + 涓ゆ潯杈归暱 + 鏈濆悜"锛岃€屼笉鏄洓涓鐐光€斺€斿洜涓烘瀯閫犲畠鐨勪袱鏉?
+/// 骞宠绾挎湰韬氨鏄酱锛岃竟闀?鏈濆悜鏇磋创杩戞潵婧愶紝鎵撳垎鏃朵篃鏇村ソ绠椼€?
 ///
-/// **朝向与边长的关系（易错点）**：
-/// 设 a 组是两条平行线（法线角 `n`，rho 分别为 ρ₁、ρ₂），b 组与其垂直。
-/// 则 `sideA = |ρ₁ - ρ₂|` —— 这是**沿法线方向**量出来的距离，
-/// 所以 `sideA` 的延展方向 = 法线方向 `n`。
-/// 本类的 `angleDeg` 因此**等于 a 组的法线角**（= `LineSegment.normalDeg`），
-/// 表示 `sideA` 沿哪个方向延展；`sideB` 沿其法向（即 a 组线段自身的方向）。
+/// **鏈濆悜涓庤竟闀跨殑鍏崇郴锛堟槗閿欑偣锛?*锛?
+/// 璁?a 缁勬槸涓ゆ潯骞宠绾匡紙娉曠嚎瑙?`n`锛宺ho 鍒嗗埆涓?蟻鈧併€佅佲倐锛夛紝b 缁勪笌鍏跺瀭鐩淬€?
+/// 鍒?`sideA = |蟻鈧?- 蟻鈧倈` 鈥斺€?杩欐槸**娌挎硶绾挎柟鍚?*閲忓嚭鏉ョ殑璺濈锛?
+/// 鎵€浠?`sideA` 鐨勫欢灞曟柟鍚?= 娉曠嚎鏂瑰悜 `n`銆?
+/// 鏈被鐨?`angleDeg` 鍥犳**绛変簬 a 缁勭殑娉曠嚎瑙?*锛? `LineSegment.normalDeg`锛夛紝
+/// 琛ㄧず `sideA` 娌垮摢涓柟鍚戝欢灞曪紱`sideB` 娌垮叾娉曞悜锛堝嵆 a 缁勭嚎娈佃嚜韬殑鏂瑰悜锛夈€?
 class RectCandidate {
   final double cx, cy;
-  final double sideA, sideB; // sideA 沿 angleDeg；sideB 沿 angleDeg 的法向
+  final double sideA, sideB; // sideA 娌?angleDeg锛泂ideB 娌?angleDeg 鐨勬硶鍚?
   final double angleDeg;
   final double score;
   final double edgeSupport;
 
-  /// 范围钳制：非默认时，[corners()] 会把每个角点钳到
-  /// `[minX, maxX]×[minY, maxY]` 内（见 [clampedTo]）。
+  /// 鑼冨洿閽冲埗锛氶潪榛樿鏃讹紝[corners()] 浼氭妸姣忎釜瑙掔偣閽冲埌
+  /// `[minX, maxX]脳[minY, maxY]` 鍐咃紙瑙?[clampedTo]锛夈€?
   ///
-  /// **为什么需要钳制**：棋子探出画面边界时（“出画”棋子），未钳制的四边形
-  /// 角点会得到负坐标/越界坐标。下游 `analyzeColor` 的 periphery 环带、
-  /// `_recoverByHue` 采样区都按“外接框边界一圈”取底色（框一旦探出画面，
-  /// 画面内像素相对框边界就不再是“边界一圈”，底色采样失效），OCR 扫描区
-  /// 也会跨出画面。钳到画面边界后，下游只采样可见（画面内）部分。
+  /// **涓轰粈涔堥渶瑕侀挸鍒?*锛氭瀛愭帰鍑虹敾闈㈣竟鐣屾椂锛堚€滃嚭鐢烩€濇瀛愶級锛屾湭閽冲埗鐨勫洓杈瑰舰
+  /// 瑙掔偣浼氬緱鍒拌礋鍧愭爣/瓒婄晫鍧愭爣銆備笅娓?`analyzeColor` 鐨?periphery 鐜甫銆?
+  /// `_recoverByHue` 閲囨牱鍖洪兘鎸夆€滃鎺ユ杈圭晫涓€鍦堚€濆彇搴曡壊锛堟涓€鏃︽帰鍑虹敾闈紝
+  /// 鐢婚潰鍐呭儚绱犵浉瀵规杈圭晫灏变笉鍐嶆槸鈥滆竟鐣屼竴鍦堚€濓紝搴曡壊閲囨牱澶辨晥锛夛紝OCR 鎵弿鍖?
+  /// 涔熶細璺ㄥ嚭鐢婚潰銆傞挸鍒扮敾闈㈣竟鐣屽悗锛屼笅娓稿彧閲囨牱鍙锛堢敾闈㈠唴锛夐儴鍒嗐€?
   ///
-  /// 注意：平行四边形钳角后一般不再是平行四边形，但仍是**凸**四边形且保持
-  /// 顶点的循环顺序（左上→右上→右下→左下），`analyzeColor` 的凸四边形
-  /// 判定（`_pointInQuad`）不受影响。
+  /// 娉ㄦ剰锛氬钩琛屽洓杈瑰舰閽宠鍚庝竴鑸笉鍐嶆槸骞宠鍥涜竟褰紝浣嗕粛鏄?*鍑?*鍥涜竟褰笖淇濇寔
+  /// 椤剁偣鐨勫惊鐜『搴忥紙宸︿笂鈫掑彸涓娾啋鍙充笅鈫掑乏涓嬶級锛宍analyzeColor` 鐨勫嚫鍥涜竟褰?
+  /// 鍒ゅ畾锛坄_pointInQuad`锛変笉鍙楀奖鍝嶃€?
   final double minX, minY, maxX, maxY;
 
-  /// 色块轮廓四边形（一般四边形，四角）。为空时 [corners] 用 sideA/sideB/angle
-  /// 的理想矩形（旧行为）。接缝即相邻两色块共享边。
+  /// 鑹插潡杞粨鍥涜竟褰紙涓€鑸洓杈瑰舰锛屽洓瑙掞級銆備负绌烘椂 [corners] 鐢?sideA/sideB/angle
+  /// 鐨勭悊鎯崇煩褰紙鏃ц涓猴級銆傛帴缂濆嵆鐩搁偦涓よ壊鍧楀叡浜竟銆?
   final List<(double, double)>? rawCorners;
 
   const RectCandidate({
@@ -80,8 +84,8 @@ class RectCandidate {
     rawCorners: rawCorners,
   );
 
-  /// 返回钳制到图像范围 `[0, imageW]×[0, imageH]` 的副本（仅 [corners()]
-  /// 生效，中心/边长/朝向等原始几何不变）。见 [minX]/[maxX] 的注释。
+  /// 杩斿洖閽冲埗鍒板浘鍍忚寖鍥?`[0, imageW]脳[0, imageH]` 鐨勫壇鏈紙浠?[corners()]
+  /// 鐢熸晥锛屼腑蹇?杈归暱/鏈濆悜绛夊師濮嬪嚑浣曚笉鍙橈級銆傝 [minX]/[maxX] 鐨勬敞閲娿€?
   RectCandidate clampedTo(double imageW, double imageH) => RectCandidate(
     cx: cx,
     cy: cy,
@@ -97,9 +101,9 @@ class RectCandidate {
     rawCorners: rawCorners,
   );
 
-  /// 四角点，顺序 左上→右上→右下→左下（相对 angleDeg 的局部坐标）。
-  /// 若设置了 [minX]~[maxY] 钳制范围，则每个角点先按平行四边形算出，
-  /// 再各自钳到范围内（保证在画面内）。
+  /// 鍥涜鐐癸紝椤哄簭 宸︿笂鈫掑彸涓娾啋鍙充笅鈫掑乏涓嬶紙鐩稿 angleDeg 鐨勫眬閮ㄥ潗鏍囷級銆?
+  /// 鑻ヨ缃簡 [minX]~[maxY] 閽冲埗鑼冨洿锛屽垯姣忎釜瑙掔偣鍏堟寜骞宠鍥涜竟褰㈢畻鍑猴紝
+  /// 鍐嶅悇鑷挸鍒拌寖鍥村唴锛堜繚璇佸湪鐢婚潰鍐咃級銆?
   List<(double, double)> corners() {
     double c(double v, double lo, double hi) => math.min(math.max(v, lo), hi);
     final rc = rawCorners;
@@ -112,8 +116,8 @@ class RectCandidate {
       ];
     }
     final t = angleDeg * math.pi / 180.0;
-    final ux = math.cos(t), uy = math.sin(t); // 沿 sideA
-    final vx = -uy, vy = ux; // 法向，沿 sideB
+    final ux = math.cos(t), uy = math.sin(t); // 娌?sideA
+    final vx = -uy, vy = ux; // 娉曞悜锛屾部 sideB
     final ha = sideA / 2, hb = sideB / 2;
     return [
       (
@@ -139,14 +143,20 @@ class RectCandidate {
 
   @override
   String toString() =>
-      'Rect(θ=${angleDeg.toStringAsFixed(0)}° '
+      'Rect(胃=${angleDeg.toStringAsFixed(0)}掳 '
       '${sideA.toStringAsFixed(0)}x${sideB.toStringAsFixed(0)} '
       '@(${cx.toStringAsFixed(0)},${cy.toStringAsFixed(0)}) '
       'support=${edgeSupport.toStringAsFixed(2)})';
 }
 
-/// 由一般四边形（色块轮廓）构造 [RectCandidate]：cx/cy 取质心，sideA/sideB
-/// 取对边平均，angleDeg 取首边方向；真实四角存进 rawCorners。
+/// 鐢变竴鑸洓杈瑰舰锛堣壊鍧楄疆寤擄級鏋勯€?[RectCandidate]锛歝x/cy 鍙栬川蹇冿紝sideA/sideB
+/// 鍙栧杈瑰钩鍧囷紝angleDeg 鍙栭杈规柟鍚戯紱鐪熷疄鍥涜瀛樿繘 rawCorners銆?
+List<RegionQuad> _wallRegionsOrFallback(Uint8List rgba, int w, int h) {
+  final q = fitEdgeRansacQuads(rgba, w, h);
+  if (q.length >= 2) return q;
+  return edgeRegions(rgba, w, h);
+}
+
 RectCandidate _rectFromQuad(List<(double, double)> q) {
   var cx = 0.0, cy = 0.0;
   for (final p in q) {
@@ -180,29 +190,29 @@ RectCandidate _rectFromQuad(List<(double, double)> q) {
   );
 }
 
-/// 由直线段构造矩形候选。
+/// 鐢辩洿绾挎鏋勯€犵煩褰㈠€欓€夈€?
 ///
-/// 判据（用户口述的"找像"）：两条平行线 + 垂直的两条平行线。
-/// 这里在 [LineSegment] 的角度上做：任取两组线 `(a1,a2)` 与 `(b1,b2)`，
-/// 若 a 组方向与 b 组方向近似垂直，且各自两条线近似平行，则四线围成一矩形。
+/// 鍒ゆ嵁锛堢敤鎴峰彛杩扮殑"鎵惧儚"锛夛細涓ゆ潯骞宠绾?+ 鍨傜洿鐨勪袱鏉″钩琛岀嚎銆?
+/// 杩欓噷鍦?[LineSegment] 鐨勮搴︿笂鍋氾細浠诲彇涓ょ粍绾?`(a1,a2)` 涓?`(b1,b2)`锛?
+/// 鑻?a 缁勬柟鍚戜笌 b 缁勬柟鍚戣繎浼煎瀭鐩达紝涓斿悇鑷袱鏉＄嚎杩戜技骞宠锛屽垯鍥涚嚎鍥存垚涓€鐭╁舰銆?
 ///
-/// 纯几何，**不涉及颜色**。所有长度阈值为绝对像素（调用方按工作分辨率给）。
+/// 绾嚑浣曪紝**涓嶆秹鍙婇鑹?*銆傛墍鏈夐暱搴﹂槇鍊间负缁濆鍍忕礌锛堣皟鐢ㄦ柟鎸夊伐浣滃垎杈ㄧ巼缁欙級銆?
 ///
-/// **紧致性（2026-10-17）**：直线段来自 [detectLines]，已带有限端点
-/// `(ax,ay)-(bx,by)`。若只用无限直线配对，会把两颗相邻棋子各自的一条外边
-/// 当成矩形两边，得到跨两子的"并集"。因此这里在无限直线配对之外，还要求：
-/// 1. A 组的每条线段沿 B 方向的实际跨度要覆盖 B 组间距的大部分；
-/// 2. B 组同理覆盖 A 组间距；
-/// 3. 两组之间不能夹着一条"居中且横穿"的同向线段（两颗棋子的接缝就是这种线）。
+/// **绱ц嚧鎬э紙2026-10-17锛?*锛氱洿绾挎鏉ヨ嚜 [detectLines]锛屽凡甯︽湁闄愮鐐?
+/// `(ax,ay)-(bx,by)`銆傝嫢鍙敤鏃犻檺鐩寸嚎閰嶅锛屼細鎶婁袱棰楃浉閭绘瀛愬悇鑷殑涓€鏉″杈?
+/// 褰撴垚鐭╁舰涓よ竟锛屽緱鍒拌法涓ゅ瓙鐨?骞堕泦"銆傚洜姝よ繖閲屽湪鏃犻檺鐩寸嚎閰嶅涔嬪锛岃繕瑕佹眰锛?
+/// 1. A 缁勭殑姣忔潯绾挎娌?B 鏂瑰悜鐨勫疄闄呰法搴﹁瑕嗙洊 B 缁勯棿璺濈殑澶ч儴鍒嗭紱
+/// 2. B 缁勫悓鐞嗚鐩?A 缁勯棿璺濓紱
+/// 3. 涓ょ粍涔嬮棿涓嶈兘澶圭潃涓€鏉?灞呬腑涓旀í绌?鐨勫悓鍚戠嚎娈碉紙涓ら妫嬪瓙鐨勬帴缂濆氨鏄繖绉嶇嚎锛夈€?
 ///
-/// 这样矩形由**实际线段**围成，而不是由线的无限延长围成；并集会被第 3 条挡掉，
-/// 两颗棋子分别由“外边 + 接缝”围成两个紧四边形。
+/// 杩欐牱鐭╁舰鐢?*瀹為檯绾挎**鍥存垚锛岃€屼笉鏄敱绾跨殑鏃犻檺寤堕暱鍥存垚锛涘苟闆嗕細琚 3 鏉℃尅鎺夛紝
+/// 涓ら妫嬪瓙鍒嗗埆鐢扁€滃杈?+ 鎺ョ紳鈥濆洿鎴愪袱涓揣鍥涜竟褰€?
 ///
-/// 若线段端点退化（旧调用方/手工构造的无限直线），自动回退到旧行为，
-/// 保证既有调用不受影响。
+/// 鑻ョ嚎娈电鐐归€€鍖栵紙鏃ц皟鐢ㄦ柟/鎵嬪伐鏋勯€犵殑鏃犻檺鐩寸嚎锛夛紝鑷姩鍥為€€鍒版棫琛屼负锛?
+/// 淇濊瘉鏃㈡湁璋冪敤涓嶅彈褰卞搷銆?
 ///
-/// **复杂度**：本实现是四重循环（O(n⁴)），且每次候选还要扫一遍线做紧致性检查
-/// （O(n)）。故**调用前必须先限制线数** —— 见 [selectLinesForRects]。
+/// **澶嶆潅搴?*锛氭湰瀹炵幇鏄洓閲嶅惊鐜紙O(n鈦?锛夛紝涓旀瘡娆″€欓€夎繕瑕佹壂涓€閬嶇嚎鍋氱揣鑷存€ф鏌?
+/// 锛圤(n)锛夈€傛晠**璋冪敤鍓嶅繀椤诲厛闄愬埗绾挎暟** 鈥斺€?瑙?[selectLinesForRects]銆?
 List<RectCandidate> candidateRects(
   List<LineSegment> lines, {
   double angleTolDeg = 12,
@@ -213,7 +223,7 @@ List<RectCandidate> candidateRects(
   double minExtentFrac = 0.30,
 }) {
   final bounded = lines.where(_hasEndpoints).toList(growable: false);
-  // 只要有一根线没有端点，就走旧路径：这是“线段范围退化”的兼容闸门。
+  // 鍙鏈変竴鏍圭嚎娌℃湁绔偣锛屽氨璧版棫璺緞锛氳繖鏄€滅嚎娈佃寖鍥撮€€鍖栤€濈殑鍏煎闂搁棬銆?
   if (bounded.length != lines.length || bounded.length < 4) {
     return _candidateRectsFromLines(
       lines,
@@ -228,8 +238,8 @@ List<RectCandidate> candidateRects(
     for (var j = i + 1; j < bounded.length; j++) {
       final a1 = bounded[i], a2 = bounded[j];
       if (_angDiff(a1.normalDeg, a2.normalDeg) > angleTolDeg) continue;
-      // 非严格平行时 |rho 差| 会高估/低估实际边长；只用它做宽松预筛，
-      // 真正的边长由四条直线的交点算出（与主机原型一致）。
+      // 闈炰弗鏍煎钩琛屾椂 |rho 宸畖 浼氶珮浼?浣庝及瀹為檯杈归暱锛涘彧鐢ㄥ畠鍋氬鏉鹃绛涳紝
+      // 鐪熸鐨勮竟闀跨敱鍥涙潯鐩寸嚎鐨勪氦鐐圭畻鍑猴紙涓庝富鏈哄師鍨嬩竴鑷达級銆?
       final rhoSepA = (a1.rho - a2.rho).abs();
       if (rhoSepA < minSidePx * 0.25 || rhoSepA > maxSidePx * 3.0) continue;
 
@@ -266,7 +276,7 @@ List<RectCandidate> candidateRects(
           if (mn < minSidePx || mx > maxSidePx) continue;
           final aspect = mx / math.max(1e-6, mn);
           if (aspect < minAspectRatio || aspect > maxAspectRatio) continue;
-          // 对边长度差（非平行四边形/透视）过大 -> 不是单颗棋子的紧四边形。
+          // 瀵硅竟闀垮害宸紙闈炲钩琛屽洓杈瑰舰/閫忚锛夎繃澶?-> 涓嶆槸鍗曢妫嬪瓙鐨勭揣鍥涜竟褰€?
           if ((sides[0] - sides[2]).abs() / math.max(sides[0], sides[2]) >
               0.35) {
             continue;
@@ -275,10 +285,10 @@ List<RectCandidate> candidateRects(
               0.35) {
             continue;
           }
-          // 四角接近直角（70°–110°）。
-          // 长宽比 >2 的候选只能是"两颗棋子短边相接的并集"——应是矩形。
-          // 若角度明显偏离直角，说明四条线围成的是斜框（不是并集），必须拒绝，
-          // 否则会被 splitUnionQuadBySeam 误切成半颗棋子（实测：排长只框一个字）。
+          // 鍥涜鎺ヨ繎鐩磋锛?0掳鈥?10掳锛夈€?
+          // 闀垮姣?>2 鐨勫€欓€夊彧鑳芥槸"涓ら妫嬪瓙鐭竟鐩告帴鐨勫苟闆?鈥斺€斿簲鏄煩褰€?
+          // 鑻ヨ搴︽槑鏄惧亸绂荤洿瑙掞紝璇存槑鍥涙潯绾垮洿鎴愮殑鏄枩妗嗭紙涓嶆槸骞堕泦锛夛紝蹇呴』鎷掔粷锛?
+          // 鍚﹀垯浼氳 splitUnionQuadBySeam 璇垏鎴愬崐棰楁瀛愶紙瀹炴祴锛氭帓闀垮彧妗嗕竴涓瓧锛夈€?
           final isUnionLike = aspect > 2.0;
           const loDeg = 70.0, hiDeg = 110.0;
           const unionLoDeg = 76.0, unionHiDeg = 104.0;
@@ -301,7 +311,7 @@ List<RectCandidate> candidateRects(
           }
           if (!anglesOk) continue;
 
-          // 端点覆盖（保留原判据，防止远隔平行线凭无限延长外扩成并集）
+          // 绔偣瑕嗙洊锛堜繚鐣欏師鍒ゆ嵁锛岄槻姝㈣繙闅斿钩琛岀嚎鍑棤闄愬欢闀垮鎵╂垚骞堕泦锛?
           final aLo = math.min(a1.rho, a2.rho);
           final aHi = math.max(a1.rho, a2.rho);
           final a1Span = _span(a1, a1.normalDeg, alongNormal: false);
@@ -320,8 +330,8 @@ List<RectCandidate> candidateRects(
           final cb2 = _coverage(b2Span.$1, b2Span.$2, aLo, aHi);
           if (cb1 < minExtentFrac || cb2 < minExtentFrac) continue;
 
-          // sideA 沿 a1.normalDeg：取方向最接近它的一对对边求平均；
-          // sideB 取另一对。这样非严格平行线的实际交点边长才被保留。
+          // sideA 娌?a1.normalDeg锛氬彇鏂瑰悜鏈€鎺ヨ繎瀹冪殑涓€瀵瑰杈规眰骞冲潎锛?
+          // sideB 鍙栧彟涓€瀵广€傝繖鏍烽潪涓ユ牸骞宠绾跨殑瀹為檯浜ょ偣杈归暱鎵嶈淇濈暀銆?
           final dirs = <double>[];
           for (var q = 0; q < 4; q++) {
             final p = pts[q], r = pts[(q + 1) % 4];
@@ -369,7 +379,7 @@ List<RectCandidate> candidateRects(
   return [for (final s in seeds) s.rect];
 }
 
-/// 四个交点按绕中心的角度排序（保证顶点循环顺序）。
+/// 鍥涗釜浜ょ偣鎸夌粫涓績鐨勮搴︽帓搴忥紙淇濊瘉椤剁偣寰幆椤哄簭锛夈€?
 List<(double, double)> _orderQuad(List<(double, double)> pts) {
   var cx = 0.0, cy = 0.0;
   for (final p in pts) {
@@ -385,7 +395,7 @@ List<(double, double)> _orderQuad(List<(double, double)> pts) {
   });
 }
 
-/// 旧的无端点（无限直线）配对逻辑。端点缺失时作为兼容回退。
+/// 鏃х殑鏃犵鐐癸紙鏃犻檺鐩寸嚎锛夐厤瀵归€昏緫銆傜鐐圭己澶辨椂浣滀负鍏煎鍥為€€銆?
 List<RectCandidate> _candidateRectsFromLines(
   List<LineSegment> lines, {
   required double angleTolDeg,
@@ -433,7 +443,7 @@ List<RectCandidate> _candidateRectsFromLines(
 bool _hasEndpoints(LineSegment l) =>
     l.ax != null && l.ay != null && l.bx != null && l.by != null;
 
-/// 线段在 [angleDeg] 坐标系下的跨度：沿法向（n）或沿切向（t）。
+/// 绾挎鍦?[angleDeg] 鍧愭爣绯讳笅鐨勮法搴︼細娌挎硶鍚戯紙n锛夋垨娌垮垏鍚戯紙t锛夈€?
 (double, double) _span(
   LineSegment l,
   double angleDeg, {
@@ -472,7 +482,7 @@ double _coverage(
   return overlap <= 0 ? 0 : overlap / len;
 }
 
-/// 候选 + 四条边的线段覆盖质量（用于区分“紧四边形”和局部/外扩框）。
+/// 鍊欓€?+ 鍥涙潯杈圭殑绾挎瑕嗙洊璐ㄩ噺锛堢敤浜庡尯鍒嗏€滅揣鍥涜竟褰⑩€濆拰灞€閮?澶栨墿妗嗭級銆?
 class _QuadSeed {
   final RectCandidate rect;
   final double coverage;
@@ -499,19 +509,19 @@ List<_QuadSeed> _dedupeSeeds(List<_QuadSeed> seeds) {
   return kept;
 }
 
-/// 去掉“由两颗棋子拼成的并集”候选。
+/// 鍘绘帀鈥滅敱涓ら妫嬪瓙鎷兼垚鐨勫苟闆嗏€濆€欓€夈€?
 ///
-/// 仅有端点跨度还不够：两颗棋子相邻时，外侧边可能在 Hough 阶段连成一条长线，
-/// 于是“左上外边 + 右下外边 + 两条短边”也能围出一个合法的、端点覆盖良好的
-/// 大矩形——但它跨过了两子。这里做**候选级**校验：若某个候选恰好能被两个
-/// 面积更小的候选沿一条轴拼出来（同向、共享长边、短边相加、中心分居两侧），
-/// 则它是并集，丢弃。文字笔画造成的小内线不会凭空生成两个可拼接的子候选，
-/// 因此不会像“检查内部线”那样误杀单颗棋子。
-/// 去掉“由两颗棋子拼成的并集”候选（在打分之后调用）。
+/// 浠呮湁绔偣璺ㄥ害杩樹笉澶燂細涓ら妫嬪瓙鐩搁偦鏃讹紝澶栦晶杈瑰彲鑳藉湪 Hough 闃舵杩炴垚涓€鏉￠暱绾匡紝
+/// 浜庢槸鈥滃乏涓婂杈?+ 鍙充笅澶栬竟 + 涓ゆ潯鐭竟鈥濅篃鑳藉洿鍑轰竴涓悎娉曠殑銆佺鐐硅鐩栬壇濂界殑
+/// 澶х煩褰⑩€斺€斾絾瀹冭法杩囦簡涓ゅ瓙銆傝繖閲屽仛**鍊欓€夌骇**鏍￠獙锛氳嫢鏌愪釜鍊欓€夋伆濂借兘琚袱涓?
+/// 闈㈢Н鏇村皬鐨勫€欓€夋部涓€鏉¤酱鎷煎嚭鏉ワ紙鍚屽悜銆佸叡浜暱杈广€佺煭杈圭浉鍔犮€佷腑蹇冨垎灞呬袱渚э級锛?
+/// 鍒欏畠鏄苟闆嗭紝涓㈠純銆傛枃瀛楃瑪鐢婚€犳垚鐨勫皬鍐呯嚎涓嶄細鍑┖鐢熸垚涓や釜鍙嫾鎺ョ殑瀛愬€欓€夛紝
+/// 鍥犳涓嶄細鍍忊€滄鏌ュ唴閮ㄧ嚎鈥濋偅鏍疯鏉€鍗曢妫嬪瓙銆?
+/// 鍘绘帀鈥滅敱涓ら妫嬪瓙鎷兼垚鐨勫苟闆嗏€濆€欓€夛紙鍦ㄦ墦鍒嗕箣鍚庤皟鐢級銆?
 ///
-/// 两颗棋子的子候选本身就是高置信棋子（`score` 与父框同量级）；而单颗棋子
-/// 内部由文字/局部边拼出来的假子框分数明显更低。用这个差异避免把单颗棋子
-/// 误判成并集。`score` 必须已由 [scoreRect] 填好。
+/// 涓ら妫嬪瓙鐨勫瓙鍊欓€夋湰韬氨鏄珮缃俊妫嬪瓙锛坄score` 涓庣埗妗嗗悓閲忕骇锛夛紱鑰屽崟棰楁瀛?
+/// 鍐呴儴鐢辨枃瀛?灞€閮ㄨ竟鎷煎嚭鏉ョ殑鍋囧瓙妗嗗垎鏁版槑鏄炬洿浣庛€傜敤杩欎釜宸紓閬垮厤鎶婂崟棰楁瀛?
+/// 璇垽鎴愬苟闆嗐€俙score` 蹇呴』宸茬敱 [scoreRect] 濉ソ銆?
 List<RectCandidate> suppressCompositeRects(List<RectCandidate> rs) {
   final keep = List<bool>.filled(rs.length, true);
   for (var i = 0; i < rs.length; i++) {
@@ -519,7 +529,7 @@ List<RectCandidate> suppressCompositeRects(List<RectCandidate> rs) {
     for (var a = 0; a < rs.length && keep[i]; a++) {
       if (a == i || !keep[a]) continue;
       final ca = rs[a];
-      // 真并集：每个子框面积都接近父框的一半（父/子 ≥1.85）。
+      // 鐪熷苟闆嗭細姣忎釜瀛愭闈㈢Н閮芥帴杩戠埗妗嗙殑涓€鍗婏紙鐖?瀛?鈮?.85锛夈€?
       if (ca.area * 1.85 > r.area) continue;
       if (ca.score < r.score * 0.88) continue;
       for (var b = a + 1; b < rs.length; b++) {
@@ -540,11 +550,11 @@ List<RectCandidate> suppressCompositeRects(List<RectCandidate> rs) {
   ];
 }
 
-/// 两个子候选是否像“两颗同类棋子”（尺寸相近）。
+/// 涓や釜瀛愬€欓€夋槸鍚﹀儚鈥滀袱棰楀悓绫绘瀛愨€濓紙灏哄鐩歌繎锛夈€?
 ///
-/// 棋子面里也可能出现两个小内框恰好拼成一个“父框”，若不加尺寸相似约束，
-/// 会把单颗棋子误判成并集。相邻两子虽然大小可有差异，但长/短边都在
-/// 同一量级（实测两子长边比 ≤1.1、短边比 ≤1.2）。
+/// 妫嬪瓙闈㈤噷涔熷彲鑳藉嚭鐜颁袱涓皬鍐呮鎭板ソ鎷兼垚涓€涓€滅埗妗嗏€濓紝鑻ヤ笉鍔犲昂瀵哥浉浼肩害鏉燂紝
+/// 浼氭妸鍗曢妫嬪瓙璇垽鎴愬苟闆嗐€傜浉閭讳袱瀛愯櫧鐒跺ぇ灏忓彲鏈夊樊寮傦紝浣嗛暱/鐭竟閮藉湪
+/// 鍚屼竴閲忕骇锛堝疄娴嬩袱瀛愰暱杈规瘮 鈮?.1銆佺煭杈规瘮 鈮?.2锛夈€?
 bool _similarPieceSize(RectCandidate a, RectCandidate b) {
   final as = a.sideA < a.sideB ? (a.sideA, a.sideB) : (a.sideB, a.sideA);
   final bs = b.sideA < b.sideB ? (b.sideA, b.sideB) : (b.sideB, b.sideA);
@@ -563,7 +573,7 @@ bool _isComposite(RectCandidate parent, RectCandidate a, RectCandidate b) {
   bool nearlyFull(double len, double target) =>
       len >= target * 0.72 && len <= target * 1.28;
 
-  // 沿 v 轴拼接：两子都横跨整个 u，v 方向长度相加。
+  // 娌?v 杞存嫾鎺ワ細涓ゅ瓙閮芥í璺ㄦ暣涓?u锛寁 鏂瑰悜闀垮害鐩稿姞銆?
   final splitV =
       nearlyFull(ea.uLen, u) &&
       nearlyFull(eb.uLen, u) &&
@@ -577,7 +587,7 @@ bool _isComposite(RectCandidate parent, RectCandidate a, RectCandidate b) {
       ea.cv * eb.cv < 0 &&
       ((ea.cv - eb.cv).abs() - (ea.vLen + eb.vLen) / 2).abs() <= v * 0.20;
 
-  // 沿 u 轴拼接：两子都纵跨整个 v，u 方向长度相加。
+  // 娌?u 杞存嫾鎺ワ細涓ゅ瓙閮界旱璺ㄦ暣涓?v锛寀 鏂瑰悜闀垮害鐩稿姞銆?
   final splitU =
       nearlyFull(ea.vLen, v) &&
       nearlyFull(eb.vLen, v) &&
@@ -603,7 +613,7 @@ class _LocalExtent {
   double get cv => (vMin + vMax) / 2;
 }
 
-/// 子候选在父候选局部坐标系（u 沿父 sideA，v 沿父 sideB）中的范围。
+/// 瀛愬€欓€夊湪鐖跺€欓€夊眬閮ㄥ潗鏍囩郴锛坲 娌跨埗 sideA锛寁 娌跨埗 sideB锛変腑鐨勮寖鍥淬€?
 _LocalExtent _localExtent(RectCandidate parent, RectCandidate child) {
   final t = parent.angleDeg * math.pi / 180.0;
   final c = math.cos(t), s = math.sin(t);
@@ -628,11 +638,11 @@ double _angDiff(double a, double b) {
   return d;
 }
 
-/// 限制参与组矩形的线数，控制 [candidateRects] 的 O(n⁴) 代价。
+/// 闄愬埗鍙備笌缁勭煩褰㈢殑绾挎暟锛屾帶鍒?[candidateRects] 鐨?O(n鈦? 浠ｄ环銆?
 ///
-/// 做法：先按 support（落在该线上的梯度像素数）取前 [maxLines] 条。
-/// 这**不是**"排除法"——它不按任何类别筛掉东西，只是限制计算量；
-/// support 低本就是弱边（不构成"强边界"，与用户判据一致）。
+/// 鍋氭硶锛氬厛鎸?support锛堣惤鍦ㄨ绾夸笂鐨勬搴﹀儚绱犳暟锛夊彇鍓?[maxLines] 鏉°€?
+/// 杩?*涓嶆槸**"鎺掗櫎娉?鈥斺€斿畠涓嶆寜浠讳綍绫诲埆绛涙帀涓滆タ锛屽彧鏄檺鍒惰绠楅噺锛?
+/// support 浣庢湰灏辨槸寮辫竟锛堜笉鏋勬垚"寮鸿竟鐣?锛屼笌鐢ㄦ埛鍒ゆ嵁涓€鑷达級銆?
 List<LineSegment> selectLinesForRects(
   List<LineSegment> lines, {
   int maxLines = 40,
@@ -642,7 +652,7 @@ List<LineSegment> selectLinesForRects(
   return sorted.take(maxLines).toList();
 }
 
-/// 四条线围成的矩形中心：两组的交点取平均。
+/// 鍥涙潯绾垮洿鎴愮殑鐭╁舰涓績锛氫袱缁勭殑浜ょ偣鍙栧钩鍧囥€?
 (double, double)? _intersectCenter(
   LineSegment a1,
   LineSegment a2,
@@ -664,38 +674,38 @@ List<LineSegment> selectLinesForRects(
   return (sx / n, sy / n);
 }
 
-/// 两条法式直线的交点：`x·cos(normalDeg) + y·sin(normalDeg) = rho`。
+/// 涓ゆ潯娉曞紡鐩寸嚎鐨勪氦鐐癸細`x路cos(normalDeg) + y路sin(normalDeg) = rho`銆?
 (double, double)? _intersect(LineSegment l1, LineSegment l2) {
   final t1 = l1.normalDeg * math.pi / 180.0;
   final t2 = l2.normalDeg * math.pi / 180.0;
   final det = math.cos(t1) * math.sin(t2) - math.sin(t1) * math.cos(t2);
-  if (det.abs() < 1e-6) return null; // 平行
+  if (det.abs() < 1e-6) return null; // 骞宠
   final x = (l1.rho * math.sin(t2) - l2.rho * math.sin(t1)) / det;
   final y = (l2.rho * math.cos(t1) - l1.rho * math.cos(t2)) / det;
   return (x, y);
 }
 
-/// 四条边落在**强边缘且方向一致**的采样比例 —— 即用户说的"强边界"。
+/// 鍥涙潯杈硅惤鍦?*寮鸿竟缂樹笖鏂瑰悜涓€鑷?*鐨勯噰鏍锋瘮渚?鈥斺€?鍗崇敤鎴疯鐨?寮鸿竟鐣?銆?
 ///
-/// 沿每条边等距采样；在每个采样点的 **±[searchRadius] 邻域**内取最强梯度像素，
-/// 若其 `mag >= magThreshold` 且线段方向与这条边的方向差在 [angleTolDeg] 内，记为命中。
-/// 返回四边命中的总比例。
+/// 娌挎瘡鏉¤竟绛夎窛閲囨牱锛涘湪姣忎釜閲囨牱鐐圭殑 **卤[searchRadius] 閭诲煙**鍐呭彇鏈€寮烘搴﹀儚绱狅紝
+/// 鑻ュ叾 `mag >= magThreshold` 涓旂嚎娈垫柟鍚戜笌杩欐潯杈圭殑鏂瑰悜宸湪 [angleTolDeg] 鍐咃紝璁颁负鍛戒腑銆?
+/// 杩斿洖鍥涜竟鍛戒腑鐨勬€绘瘮渚嬨€?
 ///
-/// **为什么必须做邻域搜索（不是可选优化）**：
-/// 上游直线检测有量化误差——法线角桶宽 5°（±2.5°）、rho 桶 3px。
-/// 对一条长 L 的边，法线角误差会让检出的线相对真实边缘偏移最多
-/// `L·sin(2.5°) ≈ L/23`（L=60 时约 2.6px）。若采样点只按 `round()` 取单像素，
-/// 大量采样点会落进棋子**面内**（此处无梯度）而不是落在 1~3px 宽的真实边缘上，
-/// 导致真方块的支持率被严重低估（实测仅 0.275）。
-/// 邻域搜索正是"这条边附近有没有强边缘"的忠实实现。
+/// **涓轰粈涔堝繀椤诲仛閭诲煙鎼滅储锛堜笉鏄彲閫変紭鍖栵級**锛?
+/// 涓婃父鐩寸嚎妫€娴嬫湁閲忓寲璇樊鈥斺€旀硶绾胯妗跺 5掳锛埪?.5掳锛夈€乺ho 妗?3px銆?
+/// 瀵逛竴鏉￠暱 L 鐨勮竟锛屾硶绾胯璇樊浼氳妫€鍑虹殑绾跨浉瀵圭湡瀹炶竟缂樺亸绉绘渶澶?
+/// `L路sin(2.5掳) 鈮?L/23`锛圠=60 鏃剁害 2.6px锛夈€傝嫢閲囨牱鐐瑰彧鎸?`round()` 鍙栧崟鍍忕礌锛?
+/// 澶ч噺閲囨牱鐐逛細钀借繘妫嬪瓙**闈㈠唴**锛堟澶勬棤姊害锛夎€屼笉鏄惤鍦?1~3px 瀹界殑鐪熷疄杈圭紭涓婏紝
+/// 瀵艰嚧鐪熸柟鍧楃殑鏀寔鐜囪涓ラ噸浣庝及锛堝疄娴嬩粎 0.275锛夈€?
+/// 閭诲煙鎼滅储姝ｆ槸"杩欐潯杈归檮杩戞湁娌℃湁寮鸿竟缂?鐨勫繝瀹炲疄鐜般€?
 double edgeSupport(
   RectCandidate r,
   Gradients g,
   int w,
   int h, {
-  // 虽已切到颜色梯度，但此阈值在 d98c1d8 上调为 120 后 A/B 净回归
-  // （PASS 21→20、仅颜色错 22→24，仅少子 1→0），按评审判据**保持 48** 原值；
-  // 颜色 mag 大只会让本就不受限的命中更稳，阈值 48 已被 0.35 分数门约束。
+  // 铏藉凡鍒囧埌棰滆壊姊害锛屼絾姝ら槇鍊煎湪 d98c1d8 涓婅皟涓?120 鍚?A/B 鍑€鍥炲綊
+  // 锛圥ASS 21鈫?0銆佷粎棰滆壊閿?22鈫?4锛屼粎灏戝瓙 1鈫?锛夛紝鎸夎瘎瀹″垽鎹?*淇濇寔 48** 鍘熷€硷紱
+  // 棰滆壊 mag 澶у彧浼氳鏈氨涓嶅彈闄愮殑鍛戒腑鏇寸ǔ锛岄槇鍊?48 宸茶 0.35 鍒嗘暟闂ㄧ害鏉熴€?
   double magThreshold = 48,
   double angleTolDeg = 20,
   int searchRadius = 3,
@@ -709,7 +719,7 @@ double edgeSupport(
     final dy = p1.$2 - p0.$2;
     final len = math.sqrt(dx * dx + dy * dy);
     final steps = math.max(8, len ~/ 3);
-    // 该边方向（模 180）
+    // 璇ヨ竟鏂瑰悜锛堟ā 180锛?
     var edgeAng = math.atan2(dy, dx) * 180.0 / math.pi % 180.0;
     if (edgeAng < 0) edgeAng += 180.0;
     for (var s = 0; s < steps; s++) {
@@ -717,7 +727,7 @@ double edgeSupport(
       final x0 = (p0.$1 + dx * t).round();
       final y0 = (p0.$2 + dy * t).round();
       total++;
-      // 在 ±searchRadius 邻域内找最强且方向一致者
+      // 鍦?卤searchRadius 閭诲煙鍐呮壘鏈€寮轰笖鏂瑰悜涓€鑷磋€?
       var ok = false;
       for (var oy = -searchRadius; oy <= searchRadius && !ok; oy++) {
         for (var ox = -searchRadius; ox <= searchRadius; ox++) {
@@ -737,14 +747,14 @@ double edgeSupport(
   return total == 0 ? 0 : hit / total;
 }
 
-/// 给候选打分（当前 `score = edgeSupport`）。
+/// 缁欏€欓€夋墦鍒嗭紙褰撳墠 `score = edgeSupport`锛夈€?
 RectCandidate scoreRect(RectCandidate r, Gradients g, int w, int h) {
   final s = edgeSupport(r, g, w, h);
   return r.copyWith(edgeSupport: s, score: s);
 }
 
 double _rectIou(RectCandidate a, RectCandidate b) {
-  // 用轴对齐包围盒近似（候选可旋转，但 IoU 只用于去重，近似足够）
+  // 鐢ㄨ酱瀵归綈鍖呭洿鐩掕繎浼硷紙鍊欓€夊彲鏃嬭浆锛屼絾 IoU 鍙敤浜庡幓閲嶏紝杩戜技瓒冲锛?
   List<double> bbox(RectCandidate r) {
     final cs = r.corners();
     var x0 = cs[0].$1, x1 = cs[0].$1, y0 = cs[0].$2, y1 = cs[0].$2;
@@ -769,10 +779,10 @@ double _rectIou(RectCandidate a, RectCandidate b) {
   return inter / (ua + ub - inter);
 }
 
-/// 两个四边形（凸、顶点有序）的真实交并比（Sutherland–Hodgman 裁剪）。
+/// 涓や釜鍥涜竟褰紙鍑搞€侀《鐐规湁搴忥級鐨勭湡瀹炰氦骞舵瘮锛圫utherland鈥揌odgman 瑁佸壀锛夈€?
 ///
-/// `_rectIou` 用轴对齐包围盒近似；旋转棋子相邻时 AABB 会重叠过多，可能把
-/// 两颗不同的棋子误判为重叠。紧四边形选择与最终两颗互斥检查用本函数。
+/// `_rectIou` 鐢ㄨ酱瀵归綈鍖呭洿鐩掕繎浼硷紱鏃嬭浆妫嬪瓙鐩搁偦鏃?AABB 浼氶噸鍙犺繃澶氾紝鍙兘鎶?
+/// 涓ら涓嶅悓鐨勬瀛愯鍒や负閲嶅彔銆傜揣鍥涜竟褰㈤€夋嫨涓庢渶缁堜袱棰椾簰鏂ユ鏌ョ敤鏈嚱鏁般€?
 double _quadIou(RectCandidate a, RectCandidate b) =>
     _quadIouPts(a.corners(), b.corners());
 
@@ -841,7 +851,7 @@ List<(double, double)> _ccw(List<(double, double)> p) =>
   return (a.$1 + t * rX, a.$2 + t * rY);
 }
 
-/// 重叠候选去重：IoU 超阈者只留分高者（打分相同则留先出现的）。
+/// 閲嶅彔鍊欓€夊幓閲嶏細IoU 瓒呴槇鑰呭彧鐣欏垎楂樿€咃紙鎵撳垎鐩稿悓鍒欑暀鍏堝嚭鐜扮殑锛夈€?
 List<RectCandidate> suppressOverlaps(
   List<RectCandidate> rs, {
   double iouThreshold = 0.5,
@@ -877,7 +887,7 @@ PieceColor? _pieceBgColorOf(HSVColor c) {
 /// quad pixels. A tight per-piece quad is dominated by one colour; a union of
 /// two pieces (or a box that includes the table) is mixed and scores low.
 ///
-/// When the whole-quad fill is low (edge/occluded piece), the 4–14px-equivalent
+/// When the whole-quad fill is low (edge/occluded piece), the 4鈥?4px-equivalent
 /// inner ring is also measured: a single piece is still one clean face there,
 /// while a union splits the ring between both pieces.
 ({PieceColor color, double purity, double bandPurity})? tightQuadFill(
@@ -917,16 +927,16 @@ PieceColor? _pieceBgColorOf(HSVColor c) {
     }
   }
   if (best == PieceColor.unknown) return null;
-  // 纯度只在**被归为棋子底色的像素**里算（与主机原型 fmax/(fmax+other) 同口径）。
-  // 若分母用四边形内全部像素，文字/眩光/桌面等 null 像素会把一颗正常棋子
-  // 的纯度压到 0.3–0.5（CAP1471 蓝子），可信门就会误杀真紧四边形。
+  // 绾害鍙湪**琚綊涓烘瀛愬簳鑹茬殑鍍忕礌**閲岀畻锛堜笌涓绘満鍘熷瀷 fmax/(fmax+other) 鍚屽彛寰勶級銆?
+  // 鑻ュ垎姣嶇敤鍥涜竟褰㈠唴鍏ㄩ儴鍍忕礌锛屾枃瀛?鐪╁厜/妗岄潰绛?null 鍍忕礌浼氭妸涓€棰楁甯告瀛?
+  // 鐨勭函搴﹀帇鍒?0.3鈥?.5锛圕AP1471 钃濆瓙锛夛紝鍙俊闂ㄥ氨浼氳鏉€鐪熺揣鍥涜竟褰€?
   final classified = counts.values.fold<int>(0, (a, b) => a + b);
   final purity = classified == 0 ? 0.0 : bestN / classified;
 
   var bandPurity = 1.0;
   var bandColor = best;
   if (purity < 0.55) {
-    // Match the colour detector's 4–14px original-resolution inner ring
+    // Match the colour detector's 4鈥?4px original-resolution inner ring
     // (working resolution is ~1/3.5 of the original here).
     final shortSide = math.min(r.sideA, r.sideB);
     final lo = shortSide * 0.015;
@@ -1234,11 +1244,11 @@ bool _pointInQuadPts(double x, double y, List<(double, double)> cs) {
   return inside;
 }
 
-/// 棋子底色分类（0=非底色, 1=blue, 2=green, 3=yellow, 4=white）。
+/// 妫嬪瓙搴曡壊鍒嗙被锛?=闈炲簳鑹? 1=blue, 2=green, 3=yellow, 4=white锛夈€?
 class _ColorBodies {
   final Uint8List labels;
 
-  /// 每个像素所属连通域 id（0=不在任何连通域）；id 从 1 开始，全局唯一。
+  /// 姣忎釜鍍忕礌鎵€灞炶繛閫氬煙 id锛?=涓嶅湪浠讳綍杩為€氬煙锛夛紱id 浠?1 寮€濮嬶紝鍏ㄥ眬鍞竴銆?
   final Int32List compId;
   final List<int> compLabel = <int>[0];
   final List<int> compSize = <int>[0];
@@ -1260,12 +1270,12 @@ PieceColor _colorOfLabel(int l) {
   }
 }
 
-/// 紧四边形选择专用的底色掩码（对齐主机原型的 cv2 HSV 范围）。
+/// 绱у洓杈瑰舰閫夋嫨涓撶敤鐨勫簳鑹叉帺鐮侊紙瀵归綈涓绘満鍘熷瀷鐨?cv2 HSV 鑼冨洿锛夈€?
 ///
-/// 不能用 [_pieceBgColorOf] 的全量分类：它把暖色木桌/背景也算成 yellow
-/// （h<80 且 r>g），导致背景连通域巨大，棋子的 recall 被压到 0.05。
-/// 这里的范围更严（黄 36–80°、S≥0.39、V≥0.35；绿 70–170°；蓝 170–230°；
-/// 白 = 低饱和高亮），只用于"哪块区域是棋子实体"的参照，不参与最终取色。
+/// 涓嶈兘鐢?[_pieceBgColorOf] 鐨勫叏閲忓垎绫伙細瀹冩妸鏆栬壊鏈ㄦ/鑳屾櫙涔熺畻鎴?yellow
+/// 锛坔<80 涓?r>g锛夛紝瀵艰嚧鑳屾櫙杩為€氬煙宸ㄥぇ锛屾瀛愮殑 recall 琚帇鍒?0.05銆?
+/// 杩欓噷鐨勮寖鍥存洿涓ワ紙榛?36鈥?0掳銆丼鈮?.39銆乂鈮?.35锛涚豢 70鈥?70掳锛涜摑 170鈥?30掳锛?
+/// 鐧?= 浣庨ケ鍜岄珮浜級锛屽彧鐢ㄤ簬"鍝潡鍖哄煙鏄瀛愬疄浣?鐨勫弬鐓э紝涓嶅弬涓庢渶缁堝彇鑹层€?
 int _maskLabel(HSVColor c) {
   if (c.s <= 0.20 && c.v >= 0.75) return 4; // white
   if (c.h >= 170 && c.h < 230 && c.s >= 0.31 && c.v >= 0.27) return 1;
@@ -1276,11 +1286,11 @@ int _maskLabel(HSVColor c) {
   return 0;
 }
 
-/// 全图底色分类 + 每种底色的**所有**连通域（对应主机原型的 color component）。
+/// 鍏ㄥ浘搴曡壊鍒嗙被 + 姣忕搴曡壊鐨?*鎵€鏈?*杩為€氬煙锛堝搴斾富鏈哄師鍨嬬殑 color component锛夈€?
 ///
-/// 用连通域而不是"每种底色只留最大域"：同一张照片里可能有两颗同色棋子
-/// （例如两个白子），只留最大域会让第二颗的 recall 恒为 0。
-/// recall 取"与该四边形重叠最多的同色连通域"的覆盖率。
+/// 鐢ㄨ繛閫氬煙鑰屼笉鏄?姣忕搴曡壊鍙暀鏈€澶у煙"锛氬悓涓€寮犵収鐗囬噷鍙兘鏈変袱棰楀悓鑹叉瀛?
+/// 锛堜緥濡備袱涓櫧瀛愶級锛屽彧鐣欐渶澶у煙浼氳绗簩棰楃殑 recall 鎭掍负 0銆?
+/// recall 鍙?涓庤鍥涜竟褰㈤噸鍙犳渶澶氱殑鍚岃壊杩為€氬煙"鐨勮鐩栫巼銆?
 _ColorBodies _buildColorBodies(Uint8List rgba, int w, int h) {
   final n = w * h;
   final labels = Uint8List(n);
@@ -1333,9 +1343,9 @@ class _TightMetrics {
   const _TightMetrics(this.color, this.fmax, this.recall, this.purity, this.score);
 }
 
-/// 主机原型同口径的紧四边形打分：填充分数 + 颜色实体 recall + 边支持 +
-/// 形状/尺寸先验。recall 是关键项：它让"覆盖整颗棋子实体"的框胜过
-///  inscribed（只盖住一部分）或 loose（盖到邻子/桌面）的框。
+/// 涓绘満鍘熷瀷鍚屽彛寰勭殑绱у洓杈瑰舰鎵撳垎锛氬～鍏呭垎鏁?+ 棰滆壊瀹炰綋 recall + 杈规敮鎸?+
+/// 褰㈢姸/灏哄鍏堥獙銆俽ecall 鏄叧閿」锛氬畠璁?瑕嗙洊鏁撮妫嬪瓙瀹炰綋"鐨勬鑳滆繃
+///  inscribed锛堝彧鐩栦綇涓€閮ㄥ垎锛夋垨 loose锛堢洊鍒伴偦瀛?妗岄潰锛夌殑妗嗐€?
 _TightMetrics? _tightQuadMetrics(
   RectCandidate r,
   _ColorBodies bodies,
@@ -1353,9 +1363,9 @@ _TightMetrics? _tightQuadMetrics(
   final counts = List<int>.filled(5, 0);
   final compHits = <int, int>{};
   var total = 0;
-  // 采样网格与 _buildColorBodies 的 evenSize 同奇偶（x/y 均为偶数），
-  // 否则 recall 的分母（偶数网格像素）与分子（偏移 1px 的网格）不一致，
-  // 会出现 recall>1 的假高分。
+  // 閲囨牱缃戞牸涓?_buildColorBodies 鐨?evenSize 鍚屽鍋讹紙x/y 鍧囦负鍋舵暟锛夛紝
+  // 鍚﹀垯 recall 鐨勫垎姣嶏紙鍋舵暟缃戞牸鍍忕礌锛変笌鍒嗗瓙锛堝亸绉?1px 鐨勭綉鏍硷級涓嶄竴鑷达紝
+  // 浼氬嚭鐜?recall>1 鐨勫亣楂樺垎銆?
   final yStart = (y0.round() + 1) ~/ 2 * 2;
   final xStart = (x0.round() + 1) ~/ 2 * 2;
   for (var y = yStart; y <= y1.round(); y += 2) {
@@ -1386,8 +1396,8 @@ _TightMetrics? _tightQuadMetrics(
   }
   final fmax = domN / total;
   final second = secondN / total;
-  // 与该四边形重叠最多的同底色连通域（按绝对命中数选，避免小而噪的
-  // 连通域用极小分母刷出 recall>1）。同色双子各自成域，不能只取最大域。
+  // 涓庤鍥涜竟褰㈤噸鍙犳渶澶氱殑鍚屽簳鑹茶繛閫氬煙锛堟寜缁濆鍛戒腑鏁伴€夛紝閬垮厤灏忚€屽櫔鐨?
+  // 杩為€氬煙鐢ㄦ瀬灏忓垎姣嶅埛鍑?recall>1锛夈€傚悓鑹插弻瀛愬悇鑷垚鍩燂紝涓嶈兘鍙彇鏈€澶у煙銆?
   var recall = 0.0;
   var bestHits = 0, bestEven = 0;
   for (final e in compHits.entries) {
@@ -1417,19 +1427,19 @@ _TightMetrics? _tightQuadMetrics(
   final score = 0.20 * math.min(fmax / 0.65, 1.0) +
       0.28 * math.min(recall / 0.95, 1.0) +
       0.22 * r.edgeSupport +
-      0.10 * 1.0 + // 候选已通过 70°–110° 角检查
+      0.10 * 1.0 + // 鍊欓€夊凡閫氳繃 70掳鈥?10掳 瑙掓鏌?
       0.06 * aspectScore +
       0.06 * sizeScore +
       0.08 * purity;
   return _TightMetrics(_colorOfLabel(dom), fmax, recall, purity, score);
 }
 
-/// 选紧 per-piece 四边形（主机原型同口径）。
+/// 閫夌揣 per-piece 鍥涜竟褰紙涓绘満鍘熷瀷鍚屽彛寰勶級銆?
 ///
-/// 不再按 `edgeScore * purity² * area` 排（那会偏向"大而纯"的桌面/并集框），
-/// 而是按"覆盖颜色实体 recall + 填充 fmax + 边支持 + 尺寸/形状"打分；
-/// 过滤 `fmax < 0.25 || recall < 0.55`，再按颜色做 IoU 去重（同一物理棋子只留
-/// 分数最高的一个）。返回的 `RectCandidate.score` 是综合分，供下游可信门使用。
+/// 涓嶅啀鎸?`edgeScore * purity虏 * area` 鎺掞紙閭ｄ細鍋忓悜"澶ц€岀函"鐨勬闈?骞堕泦妗嗭級锛?
+/// 鑰屾槸鎸?瑕嗙洊棰滆壊瀹炰綋 recall + 濉厖 fmax + 杈规敮鎸?+ 灏哄/褰㈢姸"鎵撳垎锛?
+/// 杩囨护 `fmax < 0.25 || recall < 0.55`锛屽啀鎸夐鑹插仛 IoU 鍘婚噸锛堝悓涓€鐗╃悊妫嬪瓙鍙暀
+/// 鍒嗘暟鏈€楂樼殑涓€涓級銆傝繑鍥炵殑 `RectCandidate.score` 鏄患鍚堝垎锛屼緵涓嬫父鍙俊闂ㄤ娇鐢ㄣ€?
 List<RectCandidate> selectTightPieceCandidates(
   List<RectCandidate> rs,
   Uint8List rgba,
@@ -1469,8 +1479,8 @@ List<RectCandidate> selectTightPieceCandidates(
   if (uniq.isEmpty) return const [];
   if (uniq.length == 1) return [uniq.single.rect];
 
-  // 选"一对"：不重叠、中心距与尺寸可比（同色双子也可配对）。
-  // 返回两颗而不是全部候选，避免下游对同一颗棋子的局部框重复 OCR。
+  // 閫?涓€瀵?锛氫笉閲嶅彔銆佷腑蹇冭窛涓庡昂瀵稿彲姣旓紙鍚岃壊鍙屽瓙涔熷彲閰嶅锛夈€?
+  // 杩斿洖涓ら鑰屼笉鏄叏閮ㄥ€欓€夛紝閬垮厤涓嬫父瀵瑰悓涓€棰楁瀛愮殑灞€閮ㄦ閲嶅 OCR銆?
   final long = math.max(w, h).toDouble();
   final minDist = 0.07 * long, maxDist = 0.55 * long;
   _TightPick? bestA, bestB;
@@ -1505,17 +1515,17 @@ List<RectCandidate> selectTightPieceCandidates(
   return [bestA.rect, bestB.rect];
 }
 
-/// 从候选里选一对：面积相近 + 中心距不过远 + 不重叠，取分数和最大者。
+/// 浠庡€欓€夐噷閫変竴瀵癸細闈㈢Н鐩歌繎 + 涓績璺濅笉杩囪繙 + 涓嶉噸鍙狅紝鍙栧垎鏁板拰鏈€澶ц€呫€?
 ///
-/// 面积比以两候选自身边长为尺度（`max(A,B)/min(A,B)`），
-/// 中心距以较大者的对角线为尺度（[maxCenterDistFactor] 倍），
-/// **两者都与绝对像素尺寸无关** —— 对应"棋子尺寸无规范"这一约束。
+/// 闈㈢Н姣斾互涓ゅ€欓€夎嚜韬竟闀夸负灏哄害锛坄max(A,B)/min(A,B)`锛夛紝
+/// 涓績璺濅互杈冨ぇ鑰呯殑瀵硅绾夸负灏哄害锛圼maxCenterDistFactor] 鍊嶏級锛?
+/// **涓よ€呴兘涓庣粷瀵瑰儚绱犲昂瀵告棤鍏?* 鈥斺€?瀵瑰簲"妫嬪瓙灏哄鏃犺鑼?杩欎竴绾︽潫銆?
 ///
-/// **默认阈值的取值依据**（Task 8 诊断：对 12 张 rank 不同的实拍照按真值对账）：
-/// - `maxAreaRatio = 2.5`：正确对 `CAP5044` 实测面积比 **2.03**，原 2.0 会误杀（差 1.5%）。
-/// - IoU 门 **0.35**：正确对 `CAP3588` 实测 IoU **0.212**，原 0.2 会误杀——两颗**相邻**棋子
-///   的检测框本就会自然重叠，"重叠的不算两颗"用 0.2 过严。
-/// - `maxCenterDistFactor = 3.0` **保持不变**：诊断显示该条件在 609 对里一次都没触发。
+/// **榛樿闃堝€肩殑鍙栧€间緷鎹?*锛圱ask 8 璇婃柇锛氬 12 寮?rank 涓嶅悓鐨勫疄鎷嶇収鎸夌湡鍊煎璐︼級锛?
+/// - `maxAreaRatio = 2.5`锛氭纭 `CAP5044` 瀹炴祴闈㈢Н姣?**2.03**锛屽師 2.0 浼氳鏉€锛堝樊 1.5%锛夈€?
+/// - IoU 闂?**0.35**锛氭纭 `CAP3588` 瀹炴祴 IoU **0.212**锛屽師 0.2 浼氳鏉€鈥斺€斾袱棰?*鐩搁偦**妫嬪瓙
+///   鐨勬娴嬫鏈氨浼氳嚜鐒堕噸鍙狅紝"閲嶅彔鐨勪笉绠椾袱棰?鐢?0.2 杩囦弗銆?
+/// - `maxCenterDistFactor = 3.0` **淇濇寔涓嶅彉**锛氳瘖鏂樉绀鸿鏉′欢鍦?609 瀵归噷涓€娆￠兘娌¤Е鍙戙€?
 (RectCandidate, RectCandidate)? bestPair(
   List<RectCandidate> rs, {
   double maxAreaRatio = 2.5,
@@ -1545,7 +1555,7 @@ List<RectCandidate> selectTightPieceCandidates(
       }
 
       if (_rectIou(a, b) > 0.35) {
-        continue; // 重叠的不算两颗（0.35：实测 0.212 的相邻真对不该被拒）
+        continue; // 閲嶅彔鐨勪笉绠椾袱棰楋紙0.35锛氬疄娴?0.212 鐨勭浉閭荤湡瀵逛笉璇ヨ鎷掞級
       }
 
       final s = a.score + b.score;
@@ -1558,14 +1568,14 @@ List<RectCandidate> selectTightPieceCandidates(
   return best;
 }
 
-/// 兜底选取：按分数降序，贪心取两两互不重叠（IoU ≤ [iouThreshold]）者，至多 [max] 颗。
+/// 鍏滃簳閫夊彇锛氭寜鍒嗘暟闄嶅簭锛岃椽蹇冨彇涓や袱浜掍笉閲嶅彔锛圛oU 鈮?[iouThreshold]锛夎€咃紝鑷冲 [max] 棰椼€?
 ///
-/// 用于 [PieceLocator.locate] 在 [bestPair] 选不出对时的返回。
-/// 应用只需要两颗，**绝不能把 `confirmed` 全量（实测可达 9 颗）吐给下游**——那必然过检。
-/// 若连一颗都取不到（`confirmed` 为空）返回 `[]`。
+/// 鐢ㄤ簬 [PieceLocator.locate] 鍦?[bestPair] 閫変笉鍑哄鏃剁殑杩斿洖銆?
+/// 搴旂敤鍙渶瑕佷袱棰楋紝**缁濅笉鑳芥妸 `confirmed` 鍏ㄩ噺锛堝疄娴嬪彲杈?9 棰楋級鍚愮粰涓嬫父**鈥斺€旈偅蹇呯劧杩囨銆?
+/// 鑻ヨ繛涓€棰楅兘鍙栦笉鍒帮紙`confirmed` 涓虹┖锛夎繑鍥?`[]`銆?
 ///
-/// 注意：这是"绕开几何门"（选不出时也不超发），与"放宽 [bestPair] 几何门"
-/// （让真对能被选上）互补，两者都要。
+/// 娉ㄦ剰锛氳繖鏄?缁曞紑鍑犱綍闂?锛堥€変笉鍑烘椂涔熶笉瓒呭彂锛夛紝涓?鏀惧 [bestPair] 鍑犱綍闂?
+/// 锛堣鐪熷鑳借閫変笂锛変簰琛ワ紝涓よ€呴兘瑕併€?
 List<LocatedPiece> _topNonOverlapping(
   List<LocatedPiece> items, {
   int max = 2,
@@ -1582,36 +1592,59 @@ List<LocatedPiece> _topNonOverlapping(
   return kept;
 }
 
-/// 一颗被定位并确认了军衔的棋子。
+/// 涓€棰楄瀹氫綅骞剁‘璁や簡鍐涜鐨勬瀛愩€?
 class LocatedPiece {
   final RectCandidate rect;
   final String rawText;
   final Rank rank;
 
-  /// True only for a quad that passed [isTrustedTightQuad]. Downstream may
-  /// direct-read colour and crop OCR straight from [rect.corners()] only when
-  /// this is true.
+  /// Wall-enclosed boundary. This is the region truth used by colour and OCR;
+  /// [rect] is only a legacy selection/bbox carrier.
+  final List<(double, double)>? polygon;
+
+  /// True only for a piece verified by the locator. Downstream may direct-read
+  /// colour and crop OCR straight from [polygon] only when this is true.
   final bool tightTrusted;
   const LocatedPiece({
     required this.rect,
     required this.rawText,
     required this.rank,
+    this.polygon,
     this.tightTrusted = false,
   });
 }
 
-/// 工作分辨率长边（像素）。所有几何阈值相对它，故与棋子绝对尺寸无关。
+/// 宸ヤ綔鍒嗚鲸鐜囬暱杈癸紙鍍忕礌锛夈€傛墍鏈夊嚑浣曢槇鍊肩浉瀵瑰畠锛屾晠涓庢瀛愮粷瀵瑰昂瀵告棤鍏炽€?
 ///
-/// 取值依据：`integration_test/experiments/probe_locator_test.dart` 在 51 张实拍
-/// 上遍历 `[0,480,640,720,960,1280,1600]` 的实测结果（`pieces==2` 照片数 / 51）：
-/// `0→45, 480→50, 640→48, 720→48, 960→48, 1280→47, 1600→48`，错误均为 0。
-/// 480 档最高（50/51），故取之。**不得凭直觉改这个值。**
+/// 鍙栧€间緷鎹細`integration_test/experiments/probe_locator_test.dart` 鍦?51 寮犲疄鎷?
+/// 涓婇亶鍘?`[0,480,640,720,960,1280,1600]` 鐨勫疄娴嬬粨鏋滐紙`pieces==2` 鐓х墖鏁?/ 51锛夛細
+/// `0鈫?5, 480鈫?0, 640鈫?8, 720鈫?8, 960鈫?8, 1280鈫?7, 1600鈫?8`锛岄敊璇潎涓?0銆?
+/// 480 妗ｆ渶楂橈紙50/51锛夛紝鏁呭彇涔嬨€?*涓嶅緱鍑洿瑙夋敼杩欎釜鍊笺€?*
 const int kWorkingLongSide = 480;
 
-/// 【主路径】用"边缘区域 → 相似相邻区域配对 → 四边形"定位棋子。
-/// 找不到一对可用棋子时直接跳过本张（不再回退旧路径）；设为 `false` 则整条
-/// 区域四边形主路径关闭，[PieceLocator.locate] 不再产出任何棋子。
+/// 銆愪富璺緞銆戠敤"杈圭紭鍖哄煙 鈫?鐩镐技鐩搁偦鍖哄煙閰嶅 鈫?鍥涜竟褰?瀹氫綅妫嬪瓙銆?
+/// 鎵句笉鍒颁竴瀵瑰彲鐢ㄦ瀛愭椂鐩存帴璺宠繃鏈紶锛堜笉鍐嶅洖閫€鏃ц矾寰勶級锛涜涓?`false` 鍒欐暣鏉?
+/// 鍖哄煙鍥涜竟褰富璺緞鍏抽棴锛孾PieceLocator.locate] 涓嶅啀浜у嚭浠讳綍妫嬪瓙銆?
 const bool kUseRegionQuads = true;
+
+/// 鑹插潡鍑稿寘瀹為獙寮€鍏筹細缂栬瘧鏈熼粯璁ゅ叧闂紝涓荤嚎浠嶈蛋 [edgeRegions] 杈圭紭璺緞銆?
+/// 閫氳繃 `--dart-define=USE_COLOR_BLOB_HULL=true` 鍚敤锛涙祴璇曞彲鏀?
+/// [debugUseColorBlobHull] 鍗曠嫭楠岃瘉銆?
+const bool kUseColorBlobHull = bool.fromEnvironment('USE_COLOR_BLOB_HULL');
+
+/// 杩愯鏈熷彲鍙樺紑鍏筹紝鍒濆€煎彇鑷?[kUseColorBlobHull]銆?
+bool debugUseColorBlobHull = kUseColorBlobHull;
+
+/// Magenta NMS edge grid fitting (two adjacent cells sharing one seam).
+const bool kUseEdgeGridFit =
+    bool.fromEnvironment('USE_EDGE_GRID_FIT', defaultValue: true);
+bool debugUseEdgeGridFit = kUseEdgeGridFit;
+
+/// 鍝佺孩绾垮眬閮ㄨ繛閫氶摼鎷熷悎锛堟瘡鏉￠摼鐙珛 RANSAC 鍑鸿竟绾匡紝鍐嶇粍鍥涜竟褰級銆?
+/// 榛樿寮€鍚紱璁?`USE_LOCAL_LINE_FIT=false` 鍙洖閫€鍒扮綉鏍?鏃ц竟缂樿矾寰勩€?
+const bool kUseLocalLineFit =
+    bool.fromEnvironment('USE_LOCAL_LINE_FIT', defaultValue: true);
+bool debugUseLocalLineFit = kUseLocalLineFit;
 
 class PieceLocator {
   PieceLocator({required OcrService ocr, required void Function(String) log})
@@ -1621,19 +1654,19 @@ class PieceLocator {
   final OcrService _ocr;
   final void Function(String) _log;
 
-  /// 检测成功门：定位结果里至少 2 个可信紧四边形，才算真正"看到两颗棋子"。
+  /// 妫€娴嬫垚鍔熼棬锛氬畾浣嶇粨鏋滈噷鑷冲皯 2 涓彲淇＄揣鍥涜竟褰紝鎵嶇畻鐪熸"鐪嬪埌涓ら妫嬪瓙"銆?
   ///
-  /// 中心区变化 >20% 的门太宽松（墙角/阴影/手都会触发），生产在开闪光灯前
-  /// 用本判据把关，避免误触发与空跑。
+  /// 涓績鍖哄彉鍖?>20% 鐨勯棬澶鏉撅紙澧欒/闃村奖/鎵嬮兘浼氳Е鍙戯級锛岀敓浜у湪寮€闂厜鐏墠
+  /// 鐢ㄦ湰鍒ゆ嵁鎶婂叧锛岄伩鍏嶈瑙﹀彂涓庣┖璺戙€?
   static bool hasTwoTrustedPieces(List<LocatedPiece> pieces) =>
       pieces.where((p) => p.tightTrusted).length >= 2;
 
-  /// 军衔判定：与生产同口径（`ocr_processor.dart` 的 `blockRanks` 收集），
-  /// 覆盖全部合法军衔，不做任何特殊化。
+  /// 鍐涜鍒ゅ畾锛氫笌鐢熶骇鍚屽彛寰勶紙`ocr_processor.dart` 鐨?`blockRanks` 鏀堕泦锛夛紝
+  /// 瑕嗙洊鍏ㄩ儴鍚堟硶鍐涜锛屼笉鍋氫换浣曠壒娈婂寲銆?
   ///
-  /// 生产是**三重门**：`filterToKnownChars` 清洗 → `isValidTextForAnyRank`
-  /// （长度 ≤2、字属某军衔标签）→ `fromText != unknown`。三者缺一不可，
-  /// 否则 `fromText` 的子串匹配会把 `'司令长'` 这类跨子噪声错误救成 commander。
+  /// 鐢熶骇鏄?*涓夐噸闂?*锛歚filterToKnownChars` 娓呮礂 鈫?`isValidTextForAnyRank`
+  /// 锛堥暱搴?鈮?銆佸瓧灞炴煇鍐涜鏍囩锛夆啋 `fromText != unknown`銆備笁鑰呯己涓€涓嶅彲锛?
+  /// 鍚﹀垯 `fromText` 鐨勫瓙涓插尮閰嶄細鎶?`'鍙镐护闀?` 杩欑被璺ㄥ瓙鍣０閿欒鏁戞垚 commander銆?
   static bool hasValidRank(String raw) {
     final cleaned = CharDeduction.filterToKnownChars(raw);
     if (cleaned.isEmpty) return false;
@@ -1641,14 +1674,14 @@ class PieceLocator {
     return RankMapping.fromText(cleaned) != Rank.unknown;
   }
 
-  /// 定位两颗棋子。
+  /// 瀹氫綅涓ら妫嬪瓙銆?
   ///
-  /// **坐标空间（关键）**：线段/矩形检测在**缩放后**的工作分辨率下进行（快），
-  /// 但**返回值统一换算回原图像素坐标**。这样下游的 `processImageRegion`
-  /// 与 `processPhoto(imagePath: 原图)` 始终在同一个坐标系里，不会错位。
+  /// **鍧愭爣绌洪棿锛堝叧閿級**锛氱嚎娈?鐭╁舰妫€娴嬪湪**缂╂斁鍚?*鐨勫伐浣滃垎杈ㄧ巼涓嬭繘琛岋紙蹇級锛?
+  /// 浣?*杩斿洖鍊肩粺涓€鎹㈢畻鍥炲師鍥惧儚绱犲潗鏍?*銆傝繖鏍蜂笅娓哥殑 `processImageRegion`
+  /// 涓?`processPhoto(imagePath: 鍘熷浘)` 濮嬬粓鍦ㄥ悓涓€涓潗鏍囩郴閲岋紝涓嶄細閿欎綅銆?
   ///
-  /// [workingLongSide]：所有几何阈值都相对它，故与棋子绝对尺寸无关。
-  /// 传 `<= 0` 表示"用原图长边"（不缩放）。
+  /// [workingLongSide]锛氭墍鏈夊嚑浣曢槇鍊奸兘鐩稿瀹冿紝鏁呬笌妫嬪瓙缁濆灏哄鏃犲叧銆?
+  /// 浼?`<= 0` 琛ㄧず"鐢ㄥ師鍥鹃暱杈?锛堜笉缂╂斁锛夈€?
   Future<List<LocatedPiece>> locate(
     String imagePath, {
     int workingLongSide = kWorkingLongSide,
@@ -1668,7 +1701,7 @@ class PieceLocator {
       origH = frame0.image.height;
       final origLong = origW > origH ? origW : origH;
 
-      // 工作分辨率
+      // 宸ヤ綔鍒嗚鲸鐜?
       final target = workingLongSide <= 0 ? origLong : workingLongSide;
       var frame = frame0;
       if (origLong != target) {
@@ -1684,7 +1717,7 @@ class PieceLocator {
         w = origW;
         h = origH;
       }
-      // 工作坐标 -> 原图坐标的倍率（用于把结果换算回去）
+      // 宸ヤ綔鍧愭爣 -> 鍘熷浘鍧愭爣鐨勫€嶇巼锛堢敤浜庢妸缁撴灉鎹㈢畻鍥炲幓锛?
       back = origW / w;
 
       final bd = await frame.image.toByteData(format: ImageByteFormat.rawRgba);
@@ -1698,11 +1731,61 @@ class PieceLocator {
       return [];
     }
 
-    // 【主路径】边缘区域四边形：先聚出块状区域，再挑最像同一颗棋子的一对。
+    // 銆愪富璺緞銆戣竟缂樺尯鍩熷洓杈瑰舰锛氬厛鑱氬嚭鍧楃姸鍖哄煙锛屽啀鎸戞渶鍍忓悓涓€棰楁瀛愮殑涓€瀵广€?
     if (kUseRegionQuads) {
-      final regions = edgeRegions(rgba, w, h);
-      // 按 RegionQuad 实例缓存确认结果（含 null）：配对校验与最终取值共用
-      // 同一次 OCR，避免胜出的一对被重复识别两遍；也避免同一区域被反复扫描。
+      // 瀹為獙鍒嗘敮锛氳壊鍧楀嚫鍖呮渶灏忓鎺ョ煩褰紱榛樿鍏抽棴锛屼粛璧拌竟缂樺尯鍩熴€?
+      // 浼樺厛鐢ㄥ凡楠岃瘉鐨勫鍍忕礌瀹氫綅鍣紙CAP51 51/51銆乺EAL18 18/18锛夈€?
+      // WallPieceLocator 作主路径：设备端已验证恰好两枚（CAP51 51/51、
+      // REAL18 18/18，且配对框经人工确认正确）。它给出 2 枚就直接采用，
+      // 否则回落到下方 debug/边缘区域路径。
+      final wallBoxes = WallPieceLocator.locate(rgba, w, h);
+      final usedWallLocator = wallBoxes.length == 2;
+      final List<RegionQuad> regions;
+      if (usedWallLocator) {
+        regions = [
+          for (final bx in wallBoxes)
+            RegionQuad(
+              bx.rect,
+              (bx.longSide * bx.shortSide).round(),
+              bx.aspect,
+              bx.rect.map((p) => p.$1.round()).reduce(math.min),
+              bx.rect.map((p) => p.$2.round()).reduce(math.min),
+              bx.rect.map((p) => p.$1.round()).reduce(math.max),
+              bx.rect.map((p) => p.$2.round()).reduce(math.max),
+            ),
+        ];
+      } else {
+        regions = debugUseColorBlobHull
+            ? colorBlobRegions(rgba, w, h)
+                // 閰嶅鏂归潰绉敤 matchArea锛堝杈瑰舰/琛ュ叏闈㈢Н锛夛紝涓嶈兘鐢ㄨ繛閫氬煙鍍忕礌鏁般€?
+                .map((b) => RegionQuad(b.minAreaRect, b.matchArea.round(),
+                    b.aspect, b.minX, b.minY, b.maxX, b.maxY))
+                .toList()
+            : debugUseLocalLineFit
+                ? _wallRegionsOrFallback(rgba, w, h)
+                : debugUseEdgeGridFit
+                    ? fitEdgeGridQuads(rgba, w, h)
+                    : edgeRegions(rgba, w, h);
+      }
+      final polygonOf = <RegionQuad, List<(double, double)>>{};
+      if (usedWallLocator) {
+        // Wall-piece 矩形已是准确紧框，直接用作 OCR 裁切多边形，避免精修改歪。
+        for (final r in regions) {
+          polygonOf[r] = r.quad;
+        }
+      } else {
+        final polygons = fitEdgePolygonsForSeeds(
+          rgba,
+          w,
+          h,
+          [for (final r in regions) r.quad],
+        );
+        for (var i = 0; i < regions.length && i < polygons.length; i++) {
+          polygonOf[regions[i]] = polygons[i].points;
+        }
+      }
+      // 鎸?RegionQuad 瀹炰緥缂撳瓨纭缁撴灉锛堝惈 null锛夛細閰嶅鏍￠獙涓庢渶缁堝彇鍊煎叡鐢?
+      // 鍚屼竴娆?OCR锛岄伩鍏嶈儨鍑虹殑涓€瀵硅閲嶅璇嗗埆涓ら亶锛涗篃閬垮厤鍚屼竴鍖哄煙琚弽澶嶆壂鎻忋€?
       final confirmedCache = <RegionQuad, LocatedPiece?>{};
       Future<LocatedPiece?> confirm(RegionQuad r) async {
         if (confirmedCache.containsKey(r)) return confirmedCache[r];
@@ -1713,26 +1796,47 @@ class PieceLocator {
           origW,
           origH,
           trusted: true,
+          polygon: polygonOf[r],
         );
         confirmedCache[r] = p;
         return p;
       }
 
-      // 配对时先用 OCR 结果做校验，筛掉读不出军衔的区域。
+      // 閰嶅鏃跺厛鐢?OCR 缁撴灉鍋氭牎楠岋紝绛涙帀璇讳笉鍑哄啗琛旂殑鍖哄煙銆?
+      if (usedWallLocator && regions.length == 2) {
+        // WallPieceLocator 已给出恰好两枚且均已校验；直接各自 OCR 确认，
+        // 避开 selectRegionPair 的 gap>=10 / 长宽差>0.4 等几何约束误杀有效对
+        // （定位器允许平移配对 gap<=45，与此处阈值不一致）。
+        final pa = await confirm(regions[0]);
+        final pb = await confirm(regions[1]);
+        if (pa != null && pb != null) {
+          final top = _topNonOverlapping([pa, pb]);
+          if (top.length >= 2) {
+            _log('PieceLocator: wall-locator direct pair -> ${top.length}');
+            return top;
+          }
+        }
+      }
       final pair = await selectRegionPair(
         regions,
         (r) async => (await confirm(r))?.rawText,
+        // 鑹插潡鍒嗘敮鐨勭幆褰㈠潡锛堝弽鍏夋媶闈級闈㈢Н宸彲鑳借緝澶э紝鏀惧閰嶅姣斻€?
+        minAreaRatio: usedWallLocator
+            ? 1 / 3
+            : debugUseColorBlobHull
+                ? 1 / 2.5
+                : 1 / 1.3,
       );
       if (pair != null) {
-        // 配对校验已确认这对区域可读，直接复用缓存里的 LocatedPiece。
-        // selectRegionPair 只在两者 rawText 都非空时返回，故缓存值必然非空。
+        // 閰嶅鏍￠獙宸茬‘璁よ繖瀵瑰尯鍩熷彲璇伙紝鐩存帴澶嶇敤缂撳瓨閲岀殑 LocatedPiece銆?
+        // selectRegionPair 鍙湪涓よ€?rawText 閮介潪绌烘椂杩斿洖锛屾晠缂撳瓨鍊煎繀鐒堕潪绌恒€?
         final confirmed = <LocatedPiece>[
           confirmedCache[pair.a]!,
           confirmedCache[pair.b]!,
         ];
         if (confirmed.length >= 2) {
           final top = _topNonOverlapping(confirmed);
-          // locate 的两颗棋子契约：不足两颗一律返回空，交由上游决定是否重试。
+          // locate 鐨勪袱棰楁瀛愬绾︼細涓嶈冻涓ら涓€寰嬭繑鍥炵┖锛屼氦鐢变笂娓稿喅瀹氭槸鍚﹂噸璇曘€?
           if (top.length < 2) {
             _log('PieceLocator: region-quad top insufficient '
                 '(n=${top.length}), skip');
@@ -1749,17 +1853,17 @@ class PieceLocator {
       }
     }
 
-    // 单张找不到一对可用棋子则跳过往下（<2 张成功才由上层重试）。
+    // 鍗曞紶鎵句笉鍒颁竴瀵瑰彲鐢ㄦ瀛愬垯璺宠繃寰€涓嬶紙<2 寮犳垚鍔熸墠鐢变笂灞傞噸璇曪級銆?
     return const [];
   }
 
-  /// 对一个候选框做 OCR 军衔确认，成功返回 [LocatedPiece]，失败返回 null。
+  /// 瀵逛竴涓€欓€夋鍋?OCR 鍐涜纭锛屾垚鍔熻繑鍥?[LocatedPiece]锛屽け璐ヨ繑鍥?null銆?
   ///
-  /// 多重试次：基础 3 试次（shrinkRatio 0/0.15/0.25）——每试次的候选文本全部
-  /// 丢给 [voteRankFromTexts] 投票，[hasValidRank] 过滤噪音（与生产三重门一致）。
-  /// 若基础 3 试次一个有效军衔都没读出（棋子文字可能大角度倾斜，实测斜排
-  /// ~45°），追加旋转试次（把裁剪旋到水平再 OCR）；仅在前 3 试次全空时触发，
-  /// 正常候选零额外开销。
+  /// 澶氶噸璇曟锛氬熀纭€ 3 璇曟锛坰hrinkRatio 0/0.15/0.25锛夆€斺€旀瘡璇曟鐨勫€欓€夋枃鏈叏閮?
+  /// 丢给按 confidence/收缩比加权的 [voteRankFromCandidates] 投票，[hasValidRank] 过滤噪音（与生产三重门一致）。
+  /// 鑻ュ熀纭€ 3 璇曟涓€涓湁鏁堝啗琛旈兘娌¤鍑猴紙妫嬪瓙鏂囧瓧鍙兘澶ц搴﹀€炬枩锛屽疄娴嬫枩鎺?
+  /// ~45掳锛夛紝杩藉姞鏃嬭浆璇曟锛堟妸瑁佸壀鏃嬪埌姘村钩鍐?OCR锛夛紱浠呭湪鍓?3 璇曟鍏ㄧ┖鏃惰Е鍙戯紝
+  /// 姝ｅ父鍊欓€夐浂棰濆寮€閿€銆?
   ///
   Future<LocatedPiece?> _confirmRect(
     String imagePath,
@@ -1768,51 +1872,91 @@ class PieceLocator {
     int origW,
     int origH, {
     required bool trusted,
+    List<(double, double)>? polygon,
   }) async {
-    // OCR the oriented quad with everything outside it masked. A rotated
-    // piece's axis-aligned bbox (and 12% pad) reaches into the adjacent piece,
-    // so ML Kit merges two ranks ("排长排长") and confirmation fails.
-    final quad = _quadScaled(r, back);
+    // OCR the wall polygon with everything outside it masked. A rotated piece's
+    // bbox reaches into the adjacent piece, so ML Kit would merge two ranks.
+    final poly = polygon == null
+        ? null
+        : [
+            for (final p in polygon) Offset(p.$1 * back, p.$2 * back),
+          ];
+    final quad = poly ?? _quadScaled(r, back);
     final scan = _bboxOfQuad(quad, origW, origH);
     if (scan.width < 8 || scan.height < 8) return null;
     final rawTexts = <String>[];
     final allTexts = <String>[];
-    void collect(List<RecognizedText> out) {
+    final votes = <RankVote>[];
+    void collect(List<RecognizedText> out, double shrink) {
       for (final o in out) {
         final t = o.text.trim();
         if (t.isEmpty) continue;
         allTexts.add(t);
-        if (hasValidRank(t)) rawTexts.add(t);
+        if (hasValidRank(t)) {
+          rawTexts.add(t);
+          votes.add(
+              RankVote(t, confidence: o.confidence, shrinkRatio: shrink));
+        }
       }
     }
 
     // Only a trusted tight quad is the physical piece boundary, so only it may
     // be used directly as the rank crop. A bad/legacy box must not guide OCR.
     if (trusted) {
-      final base = _expandQuad(quad, 1.04);
-      // Oriented crop only. Try the exact quad, a small pad, and a higher
-      // rectification scale. No axis-aligned fallback: a rotated piece's AABB
-      // includes its neighbour and can assign the neighbour's rank.
-      final attempts = <({List<Offset> q, double pad, double scale})>[
-        (q: base, pad: 0.0, scale: 360),
-        (q: base, pad: 0.05, scale: 360),
-        (q: base, pad: 0.10, scale: 360),
-        (q: quad, pad: 0.05, scale: 360),
-        (q: quad, pad: 0.10, scale: 360),
-        (q: quad, pad: 0.16, scale: 360),
-        (q: base, pad: 0.10, scale: 560),
-        (q: base, pad: 0.16, scale: 560),
-      ];
-      for (final a in attempts) {
-        try {
-          collect(await _ocr.processQuadRegion(
-            imagePath,
-            a.q,
-            padRatio: a.pad,
-            minShortSide: a.scale,
-          ));
-        } catch (_) {}
-        if (rawTexts.isNotEmpty) break;
+      if (poly != null) {
+        for (final scale in const [360.0, 560.0]) {
+          try {
+            collect(await _ocr.processPolygonRegion(
+              imagePath,
+              poly,
+              minShortSide: scale,
+              fast: true,
+            ), 0);
+          } catch (_) {}
+          if (rawTexts.isNotEmpty) break;
+        }
+        if (rawTexts.isEmpty) {
+          for (final sh in const [0.0, 0.15, 0.25]) {
+            try {
+              collect(await _ocr.processImageRegion(
+                imagePath,
+                scan,
+                shrinkRatio: sh,
+                rotations: const [90.0, 180.0, 270.0, 45.0, 135.0],
+              ), sh);
+            } catch (_) {}
+            if (rawTexts.isNotEmpty) break;
+          }
+        }
+      }
+      // 多边形精确裁切读不到字时（如紧贴墙的窄边棋子、字贴边/反光），
+      // 追加带外扩与多角度旋转的四边形裁切兜底，避免 WALL 紧框使 OCR 失败。
+      if (poly == null || rawTexts.isEmpty) {
+        final base = _expandQuad(quad, 1.04);
+        // Oriented crop only. Try the exact quad, a small pad, and a higher
+        // rectification scale. No axis-aligned fallback: a rotated piece's AABB
+        // includes its neighbour and can assign the neighbour's rank.
+        final attempts = <({List<Offset> q, double pad, double scale})>[
+          (q: base, pad: 0.0, scale: 360),
+          (q: base, pad: 0.05, scale: 360),
+          (q: base, pad: 0.10, scale: 360),
+          (q: quad, pad: 0.05, scale: 360),
+          (q: quad, pad: 0.10, scale: 360),
+          (q: quad, pad: 0.16, scale: 360),
+          (q: base, pad: 0.10, scale: 560),
+          (q: base, pad: 0.16, scale: 560),
+        ];
+        for (final a in attempts) {
+          try {
+            collect(await _ocr.processQuadRegion(
+              imagePath,
+              a.q,
+              padRatio: a.pad,
+              minShortSide: a.scale,
+            ), 0);
+          } catch (_) {}
+          if (rawTexts.isNotEmpty) break;
+        }
       }
     }
     if (!trusted && rawTexts.isEmpty) {
@@ -1831,7 +1975,7 @@ class PieceLocator {
         } catch (_) {
           continue;
         }
-        collect(out);
+        collect(out, sh);
       }
       if (rawTexts.isEmpty) {
         for (final angle in const [225.0, 45.0, 135.0, 90.0, 180.0, 270.0]) {
@@ -1846,43 +1990,55 @@ class PieceLocator {
           } catch (_) {
             continue;
           }
-          collect(out);
+          collect(out, 0.15);
           if (rawTexts.isNotEmpty) break;
         }
       }
     }
     if (rawTexts.isEmpty && allTexts.isNotEmpty) {
       // Vertical ranks are often split by ML Kit into one character per line
-      // ("排" + "长"). Try every ordered pair and the full concatenation.
+      // ("鎺? + "闀?). Try every ordered pair and the full concatenation.
       for (var i = 0; i < allTexts.length; i++) {
         for (var j = 0; j < allTexts.length; j++) {
           if (i == j) continue;
           final joined = allTexts[i] + allTexts[j];
-          if (hasValidRank(joined)) rawTexts.add(joined);
+          if (hasValidRank(joined)) {
+            rawTexts.add(joined);
+            // 拼接候选无 ML Kit 置信度，用中性 conf=1/shrink=0（与旧计分等价）。
+            votes.add(RankVote(joined));
+          }
         }
       }
       final joinedAll = allTexts.join();
-      if (hasValidRank(joinedAll)) rawTexts.add(joinedAll);
+      if (hasValidRank(joinedAll)) {
+        rawTexts.add(joinedAll);
+        votes.add(RankVote(joinedAll));
+      }
     }
     _log('confirm center=(${r.cx.toStringAsFixed(0)},'
         '${r.cy.toStringAsFixed(0)}) '
         'sides=${r.sideA.toStringAsFixed(0)}x${r.sideB.toStringAsFixed(0)} '
         'texts=$allTexts valid=$rawTexts');
-    final rk = voteRankFromTexts(rawTexts);
+    final rk = voteRankFromCandidates(votes);
     if (rk == Rank.unknown) return null;
-    // 不在这里钳制返回矩形：钳制只应作用于"本棋子采样"（在 analyzeColor
-    // 内对角点做），不能改变定位框的原始几何——否则一颗探出画面的棋子的
-    // 钳制会改动它相邻那颗棋子的接缝/邻域几何，把邻居结果也带翻（解耦）。
+    // 涓嶅湪杩欓噷閽冲埗杩斿洖鐭╁舰锛氶挸鍒跺彧搴斾綔鐢ㄤ簬"鏈瀛愰噰鏍?锛堝湪 analyzeColor
+    // 鍐呭瑙掔偣鍋氾級锛屼笉鑳芥敼鍙樺畾浣嶆鐨勫師濮嬪嚑浣曗€斺€斿惁鍒欎竴棰楁帰鍑虹敾闈㈢殑妫嬪瓙鐨?
+    // 閽冲埗浼氭敼鍔ㄥ畠鐩搁偦閭ｉ妫嬪瓙鐨勬帴缂?閭诲煙鍑犱綍锛屾妸閭诲眳缁撴灉涔熷甫缈伙紙瑙ｈ€︼級銆?
     return LocatedPiece(
       rect: _rectScaled(r, back),
       rawText: bestRawFromTexts(rawTexts, rk),
       rank: rk,
+      polygon: polygon == null
+          ? null
+          : [
+              for (final p in polygon) (p.$1 * back, p.$2 * back),
+            ],
       tightTrusted: trusted,
     );
   }
 }
 
-/// 把候选的包围盒按 [k] 缩放到目标坐标空间。
+/// 鎶婂€欓€夌殑鍖呭洿鐩掓寜 [k] 缂╂斁鍒扮洰鏍囧潗鏍囩┖闂淬€?
 List<Offset> _quadScaled(RectCandidate r, double k) => [
   for (final c in r.corners()) Offset(c.$1 * k, c.$2 * k),
 ];
@@ -1918,7 +2074,7 @@ Rect _bboxOfQuad(List<Offset> quad, int w, int h) {
   );
 }
 
-/// 把候选（中心/边长/朝向）按 [k] 缩放到目标坐标空间。
+/// 鎶婂€欓€夛紙涓績/杈归暱/鏈濆悜锛夋寜 [k] 缂╂斁鍒扮洰鏍囧潗鏍囩┖闂淬€?
 RectCandidate _rectScaled(RectCandidate r, double k) => RectCandidate(
   cx: r.cx * k,
   cy: r.cy * k,
