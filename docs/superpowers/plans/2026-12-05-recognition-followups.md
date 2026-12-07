@@ -1,27 +1,24 @@
 # 识别鲁棒性 — 后续工单 (Follow-ups)
 
-来源：计划 `docs/superpowers/plans/2026-12-03-recognition-robustness-and-ci-gate.md` 执行后，最终评审 + ledger 遗留的非阻塞项。状态：TU-3 已在本批处理；TU-1、TU-2 待排期。
+来源：计划 `docs/superpowers/plans/2026-12-03-recognition-robustness-and-ci-gate.md` 执行后，最终评审 + ledger 遗留的非阻塞项。状态：**全部关闭**——TU-3 已修复；TU-1、TU-2 经作者确认属"本就不该做"（见各条理由），关闭为 WON'T FIX。
 
 ---
 
 ## TU-1 — C6 残留：水平缝过度分割未被捕获
-**优先级**：中（真实但当前未观测到）
-**现象**：`wall_piece_locator._halvesOfOnePiece` 用"两半都是细长条(aspect≥2.2)"作为保守判据，能抓**竖直缝**把一个棋子切成左右两半（半枚 aspect≈3.0）。但若棋子是两个**上下堆叠**的字、被**水平缝**切成上下两半，每半 aspect≈1.3（非细长条）→ 不被捕获 → 仍可能误配成两枚 → 假平局。
-**为何不做**：并集长宽比判据无法区分它和"短边相贴的真实两枚"（两者并集长宽比都落在 ~1.3–1.9），强做会误杀真实对（回归）。
-**建议方向**：改用"接缝梯度/内部边"判据——检测两框之间是否存在一条**笔直、连续、贯穿**的高梯度内部边（笔画/反光缝），而非依赖并集外形；或对"非墙连通面"做**外轮廓闭合归并**（同一外轮廓内的多个面视为一枚）。
-**验收**：新增合成"水平缝两半"用例 → `locate` 返回 ≤1；`wall_piece_locator_test`/`mainpath_accuracy_test` 14/14 不回归；真机 CAP51/REAL18 不回归。
+**状态**：❌ 已关闭（WON'T FIX）——经与作者确认，端到端不可能发生。
+**关闭理由**：洪水填充取"闭合非墙面"作为棋子面后，半个棋子只含残缺笔画，OCR **读不出完整军衔**；而下游 `PieceLocator` 直通确认要求**两枚各自 OCR 出有效军衔**才放行。因此即便定位器几何上把一枚切成两半输出，这两半也过不了"2 可信"门禁 → **假平局在端到端不可能发生**。水平缝那种"非细长条两半"无需更复杂判据。（Task 2.1 的细长条复核保留，属减少定位器无谓输出的加固，无害。）
+**（原分析保留备查）**
+**现象**：`wall_piece_locator._halvesOfOnePiece` 用"两半都是细长条(aspect≥2.2)"作为保守判据，能抓**竖直缝**把一个棋子切成左右两半（半枚 aspect≈3.0）。但若棋子是两个**上下堆叠**的字、被**水平缝**切成上下两半，每半 aspect≈1.3（非细长条）→ 不被捕获。
+**为何现在判定无需处理**：见上——OCR 门禁已在端到端拦截，几何层不必再兜。
 
 ---
 
 ## TU-2 — CI 可移植：57 个遗留测试仍写死 `D:\` 绝对路径
-**优先级**：中（仅影响 CI/换机；本机不受影响）
-**现象**：`grep -R "D:\\" test` 命中 ~57 个文件（多为历史实验/诊断 test，如 `cap1252_*`、`diag_*`、`mirror_*`、`bridge_*`、`color_white_red_test`、`truth_offline_accuracy_test` 等）。本计划新增的 5 个闸门文件（`fixture_paths`、`mainpath_accuracy`、`wall_piece_locator` 等）已仓库相对，干净。
-**影响**：在没有 `D:\junqi_refereeimages` 的机器/CI 上，这些 test 会因找不到图而**报错**（非跳过），`flutter test test/` 全量跑不绿。
-**建议方向**（二选一或结合）：
-1. **数据缺失即跳过**：仿 `color_region_accuracy_test`（已加 `skip:` 当 `colorRegionRoots` 不可用）。给依赖 `D:\...images` 的 test 统一加"目录不存在→skip"。
-2. **集中数据根解析**：新增 `test/utils/data_root.dart`，从环境变量 `JUNQI_FULL_IMAGES` 取全量图目录、否则回退 `test/fixtures/recognition`；把各 test 的绝对路径替换为该解析器。
-3. **CI 只跑闸门子集**：CI 命令限定为 5 个闸门文件，遗留诊断 test 不进 CI。
-**验收**：在一台无 `D:\junqi_refereeimages` 的机器上 `flutter test test/`（或 CI 限定子集）全绿或合理 skip，无因缺数据而 error。
+**状态**：❌ 已关闭（WON'T FIX）——经与作者确认，这些是临时调试脚手架。
+**关闭理由**：那批图与依赖它们的测试是**为减少真机往返调试而设的自动化脚手架**，识别调试完成后即失去意义，不值得为其做 CI 可移植化。真正的可移植闸门（`fixture_paths`/`mainpath_accuracy`/`wall_piece_locator`/`wall_overseg`/`rank_voting_weighted`）已仓库相对、干净。
+**（原分析保留备查）**
+**现象**：`grep -R "D:\\" test` 命中 ~57 个文件（多为历史实验/诊断 test）。
+**影响**：仅在没有 `D:\junqi_refereeimages` 的机器上会 error；本机不受影响；且这些 test 属过渡用途。
 
 ---
 
