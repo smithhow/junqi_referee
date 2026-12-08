@@ -1887,6 +1887,10 @@ class PieceLocator {
     final rawTexts = <String>[];
     final allTexts = <String>[];
     final votes = <RankVote>[];
+    // 每枚棋子 OCR 确认的时间预算：多边形内部已限 2s；这里再对后续
+    // "收缩/旋转/四边形"兜底梯子封顶，避免读不出的帧把整轮拖到几十秒。
+    final swPiece = Stopwatch()..start();
+    const pieceBudgetMs = 3000;
     void collect(List<RecognizedText> out, double shrink) {
       for (final o in out) {
         final t = o.text.trim();
@@ -1914,8 +1918,9 @@ class PieceLocator {
             ), 0);
           } catch (_) {}
           if (rawTexts.isNotEmpty) break;
+          if (swPiece.elapsedMilliseconds > pieceBudgetMs) break;
         }
-        if (rawTexts.isEmpty) {
+        if (rawTexts.isEmpty && swPiece.elapsedMilliseconds <= pieceBudgetMs) {
           for (final sh in const [0.0, 0.15, 0.25]) {
             try {
               collect(await _ocr.processImageRegion(
@@ -1924,14 +1929,16 @@ class PieceLocator {
                 shrinkRatio: sh,
                 rotations: const [90.0, 180.0, 270.0, 45.0, 135.0],
               ), sh);
-            } catch (_) {}
-            if (rawTexts.isNotEmpty) break;
-          }
+          } catch (_) {}
+          if (rawTexts.isNotEmpty) break;
+          if (swPiece.elapsedMilliseconds > pieceBudgetMs) break;
+        }
         }
       }
       // 多边形精确裁切读不到字时（如紧贴墙的窄边棋子、字贴边/反光），
       // 追加带外扩与多角度旋转的四边形裁切兜底，避免 WALL 紧框使 OCR 失败。
-      if (poly == null || rawTexts.isEmpty) {
+      if (poly == null ||
+          (rawTexts.isEmpty && swPiece.elapsedMilliseconds <= pieceBudgetMs)) {
         final base = _expandQuad(quad, 1.04);
         // Oriented crop only. Try the exact quad, a small pad, and a higher
         // rectification scale. No axis-aligned fallback: a rotated piece's AABB

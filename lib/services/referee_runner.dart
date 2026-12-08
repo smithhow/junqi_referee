@@ -333,7 +333,9 @@ class RefereeRunner {
       // 每张照片独立配对的结果（3 张用于投票/确认；某张分割或 OCR 失败时由其它张补）。
       final photoAsms = <PieceAssemblyResult>[];
 
-      for (int photoIdx = 0; photoIdx < 3; photoIdx++) {
+      final swCall = Stopwatch()..start();
+      debugPrint('LIVE call: photo loop start');
+      for (int photoIdx = 0; photoIdx < 4; photoIdx++) {
         if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
 
         if (photoIdx == 0) {
@@ -343,9 +345,11 @@ class RefereeRunner {
         }
 
         String? imagePath;
+        final swShot = Stopwatch()..start();
         try {
           imagePath = await camera.takePicture();
-          debugPrint('takePicture[$photoIdx]: $imagePath');
+          debugPrint('LIVE call: photo$photoIdx takePicture='
+              '${swShot.elapsedMilliseconds}ms ($imagePath)');
         } catch (e) {
           debugPrint('takePicture error: $e');
         }
@@ -372,9 +376,13 @@ class RefereeRunner {
           // 生产定位器路径：直线/颜色边 → 紧四边形 → 直接取色 + 定向 OCR。
           // 定位器已给出每颗棋子的定向四边形与原文，无需整图 OCR 分块。
           List<LocatedPiece> located = const [];
+          final swLoc = Stopwatch()..start();
           try {
             located = await _pieceLocator.locate(imagePath);
             ocrResults = located.map(_locatedPieceToBlock).toList();
+            debugPrint('LIVE call: photo$photoIdx locate='
+                '${swLoc.elapsedMilliseconds}ms pieces=${located.length} '
+                'trusted=${located.where((p) => p.tightTrusted).length}');
             _log('Locator[$photoIdx]: found ${ocrResults.length} pieces');
           } catch (e) {
             debugPrint('Locator error: $e');
@@ -389,6 +397,14 @@ class RefereeRunner {
               'Locator[$photoIdx]: 可信紧四边形不足 2'
               '（located=${located.length}），跳过本帧',
             );
+            // D 共识放宽：已有一张有效装配、而本帧定位失败（场景在变差/遮挡/糊），
+            // 不再白拍后续帧，直接用已有结果裁决（例：photo0 已识别连长+军旗，
+            // photo1 失败即应据此出"全军覆没"，而非死等凑不齐的第二张一致）。
+            if (photoAsms.isNotEmpty) {
+              _log('Locator[$photoIdx]: 已有 ${photoAsms.length} 张有效装配且本帧失败 '
+                  '-> 提前结束，用现有结果裁决');
+              break;
+            }
             continue;
           }
           anyTwoTrusted = true;
@@ -430,6 +446,8 @@ class RefereeRunner {
             allDebugPhotos.add(p);
           }
           photosWithResults++;
+          debugPrint('LIVE call: photo$photoIdx complete total+'
+              '${swCall.elapsedMilliseconds}ms');
         }
         // 自适应提前停：已拍≥2张且其中两张独立结论一致（顺序无关）→ 多数已定，
         // 不再拍第3张（干净场景提速；两张不一致才继续拍第3张做多数票）。
@@ -548,6 +566,8 @@ class RefereeRunner {
         debugPrint('=== Step 4: Pieces assembled from multiple photos ===');
 
         _setState(() => processingStep = '5. 裁决胜负');
+        debugPrint('LIVE call: reaching judge after '
+            '${swCall.elapsedMilliseconds}ms (photosWithResults=$photosWithResults)');
         final result = refereeService.judge(assembly.piece1, assembly.piece2);
 
         _setState(() => processingStep = '8. 保存记录');

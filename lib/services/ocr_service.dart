@@ -699,6 +699,11 @@ class OcrService {
           });
 
       var merged = <RecognizedText>[];
+      // 单枚多边形 OCR 时间预算：正常帧第一趟(或少数几趟)即命中 hasRank 提前 break，
+      // 根本用不到；只有"读不出军衔"的帧才会把整条旋转/faceData 兜底梯子跑满
+      // (最多 ~16 次 ML Kit)，在慢设备上会拖到 40s+。超预算即停兜底，避免整轮卡死。
+      final swOcr = Stopwatch()..start();
+      const ocrBudgetMs = 2000;
       for (final turns in const [0, 1, 3, 2]) {
         final (d, dw, dh) = turns == 0
             ? (data, mw, mh)
@@ -706,9 +711,15 @@ class OcrService {
         final part = await _runCropOcr(d, dw, dh, fast: fast);
         if (part.isNotEmpty) merged = _mergeResults(merged, part);
         if (hasRank(merged)) break;
+        if (swOcr.elapsedMilliseconds > ocrBudgetMs) {
+          debugPrint('LIVE ocr: budget hit in turns loop '
+              '(${swOcr.elapsedMilliseconds}ms), stop fallback');
+          break;
+        }
       }
       final tilt = _polygonTilt(polygon);
-      if (!hasRank(merged) && tilt.abs() > 3 && tilt.abs() < 87) {
+      if (!hasRank(merged) && swOcr.elapsedMilliseconds <= ocrBudgetMs &&
+          tilt.abs() > 3 && tilt.abs() < 87) {
         for (final deg in [-tilt, 180 - tilt]) {
           final rotated = await _rotateRgbaDegrees(data, mw, mh, deg);
           if (rotated == null) continue;
@@ -717,7 +728,8 @@ class OcrService {
           if (hasRank(merged)) break;
         }
       }
-      if (!hasRank(merged) && fn > 0) {
+      if (!hasRank(merged) && fn > 0 &&
+          swOcr.elapsedMilliseconds <= ocrBudgetMs) {
         for (final turns in const [0, 1, 3, 2]) {
           final (d, dw, dh) = turns == 0
               ? (faceData, mw, mh)
@@ -725,8 +737,10 @@ class OcrService {
           final part = await _runCropOcr(d, dw, dh, fast: fast);
           if (part.isNotEmpty) merged = _mergeResults(merged, part);
           if (hasRank(merged)) break;
+          if (swOcr.elapsedMilliseconds > ocrBudgetMs) break;
         }
-        if (!hasRank(merged) && tilt.abs() > 3 && tilt.abs() < 87) {
+        if (!hasRank(merged) && swOcr.elapsedMilliseconds <= ocrBudgetMs &&
+            tilt.abs() > 3 && tilt.abs() < 87) {
           for (final deg in [-tilt, 180 - tilt]) {
             final rotated = await _rotateRgbaDegrees(faceData, mw, mh, deg);
             if (rotated == null) continue;

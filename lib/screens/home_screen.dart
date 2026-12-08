@@ -16,7 +16,6 @@ import '../services/contour_detector.dart';
 import '../services/flip_detector.dart';
 import '../services/history_service.dart';
 import '../services/ocr_service.dart';
-import '../services/piece_locator.dart';
 import '../services/rectangle_detector.dart';
 import '../services/referee_service.dart';
 export '../services/referee_service.dart' show LandmineRule;
@@ -97,10 +96,6 @@ class _HomeScreenState extends State<HomeScreen> {
   // 翻转感知器（sensors_plus 加速度计）
   final FlipDetector _flipDetector = FlipDetector();
 
-  // 参考帧净空校验：倒扣后、放棋子前拍；若已拍到棋子则重拍。
-  late final PieceLocator _referenceLocator =
-      PieceLocator(ocr: _ocrService, log: _log);
-
   // 自动检测控制器
   late final DetectionController _detectionController = DetectionController(
     camera: _cameraService,
@@ -109,10 +104,9 @@ class _HomeScreenState extends State<HomeScreen> {
     onCapture: _callReferee,
     onRefresh: () { if (mounted) setState(() {}); },
     onReferenceFrame: (path) { _refereeRunner.allDebugPhotos.add(path); },
-    isReferenceEmpty: (path) async {
-      final located = await _referenceLocator.locate(path);
-      return located.isEmpty;
-    },
+    // 倒扣后镜头朝上，净空帧拍的是天花板（上空），本就无棋子，无需校验：
+    // 拍一张即定为参考帧。（几何校验会把天花板灯带/边缘误判为"有子"，白白重试拖时。）
+    isReferenceEmpty: (path) async => true,
   );
 
   // OCR 处理器
@@ -200,12 +194,15 @@ class _HomeScreenState extends State<HomeScreen> {
       // 不再使用固定定时器，防止在翻转过程中拍摄净空照
       // 导致参考帧与检测时视野不一致，产生误检测
       debugPrint('_startGame: waiting for face-down flip...');
+      final swGame = Stopwatch()..start();
       if (!_flipDetector.isFaceDown) {
         for (int i = 0; i < 150; i++) {
           await Future.delayed(const Duration(milliseconds: 200));
           if (_flipDetector.isFaceDown) break;
         }
       }
+      debugPrint('LIVE game: faceDown=${_flipDetector.isFaceDown} '
+          'after ${swGame.elapsedMilliseconds}ms');
       if (!_flipDetector.isFaceDown) {
         debugPrint('_startGame: face-down timeout after 30s, starting anyway');
       } else {
@@ -225,6 +222,8 @@ class _HomeScreenState extends State<HomeScreen> {
         await Future.delayed(const Duration(milliseconds: 200));
       }
       // 开始自动检测（先拍净空照作为参考帧）
+      debugPrint('LIVE game: stableFaceDown=${_flipDetector.isStableFaceDown} '
+          'start detection @+${swGame.elapsedMilliseconds}ms');
       _detectionController.start();
     } else {
       setState(() => _refereeRunner.errorMessage = '无法启动摄像头，请检查权限设置');

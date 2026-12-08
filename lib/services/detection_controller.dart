@@ -146,6 +146,8 @@ class DetectionController {
   // ==================== 内部 ====================
 
   Future<void> _takeReferenceFrame() async {
+    final swRef = Stopwatch()..start();
+    debugPrint('LIVE ref: start');
     try {
       try { await camera.turnOff(); } catch (_) {}
       await Future.delayed(const Duration(milliseconds: 100));
@@ -153,20 +155,30 @@ class DetectionController {
       String? imagePath;
       String? lastImage;
       var accepted = false;
-      for (var attempt = 0; attempt < 5; attempt++) {
+      // 净空校验最多试 2 帧：桌面纹理常被几何误判为"有子"，重试多了纯属拖时
+      // （旧版试 5 帧 ≈6.5s）。试不到就用最后一帧（本就是空桌），不阻塞。
+      for (var attempt = 0; attempt < 2; attempt++) {
+        final swCap = Stopwatch()..start();
         final captured = await camera.captureFrame();
-        if (captured == null) break;
+        final capMs = swCap.elapsedMilliseconds;
+        if (captured == null) {
+          debugPrint('LIVE ref: attempt ${attempt + 1} captureFrame=NULL '
+              'cap=${capMs}ms total+${swRef.elapsedMilliseconds}ms');
+          break;
+        }
         lastImage = captured;
+        final swEmp = Stopwatch()..start();
         final empty = isReferenceEmpty == null
             ? true
             : await isReferenceEmpty!(captured);
+        debugPrint('LIVE ref: attempt ${attempt + 1} cap=${capMs}ms '
+            'emptyCheck=${swEmp.elapsedMilliseconds}ms empty=$empty '
+            'total+${swRef.elapsedMilliseconds}ms');
         if (empty) {
           imagePath = captured;
           accepted = true;
           break;
         }
-        debugPrint('DetectionController: reference not empty '
-            '(attempt ${attempt + 1}/5), retake');
         await Future.delayed(const Duration(milliseconds: 300));
         if (warEnded) return;
       }
@@ -182,9 +194,13 @@ class DetectionController {
       }
       referenceFramePath = imagePath;
       onReferenceFrame?.call(imagePath);
+      final swSet = Stopwatch()..start();
       final ok = await detector.setReferenceFromPath(imagePath);
+      debugPrint('LIVE ref: setReference ok=$ok '
+          'setMs=${swSet.elapsedMilliseconds} total+${swRef.elapsedMilliseconds}ms');
       if (ok) {
         await Future.delayed(const Duration(milliseconds: 400));
+        debugPrint('LIVE ref: ttsCharge @+${swRef.elapsedMilliseconds}ms');
         await tts.speak(AppConstants.ttsCharge);
       }
     } catch (e, st) {
@@ -224,14 +240,17 @@ class DetectionController {
       onRefresh?.call();
 
       if (result != null && result.objectDetected) {
-        debugPrint('DetectionController: OBJECT DETECTED');
+        debugPrint('LIVE detect: OBJECT DETECTED after $detectionCount polls '
+            'changed=${result.changedRatio.toStringAsFixed(3)}');
         stop();
         _triggerCapture();
         return;
       } else if (result != null && detector.hasReference) {
         detectionCount++;
-        if (detectionCount % 5 == 0) {
-          debugPrint('DetectionController: clear (changed=${result.changedRatio.toStringAsFixed(3)})');
+        if (detectionCount == 1 || detectionCount % 5 == 0) {
+          debugPrint('LIVE detect: poll=$detectionCount '
+              'changed=${result.changedRatio.toStringAsFixed(3)} '
+              'dark=${result.centerDarkRatio.toStringAsFixed(3)}');
         }
       }
     } catch (e, st) {
