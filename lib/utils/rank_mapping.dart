@@ -150,8 +150,9 @@ class RankMapping {
     const keywordToRank = {
       // 司令
       '司': Rank.commander, '閾': Rank.commander, '令': Rank.commander,
-      // 军长
-      '军': Rank.general,
+      // 军长/军旗：单字"军"是二者共用首字，残缺只剩"军"无法区分，
+      // 故**不设** '军' 单字键（否则"军旗"糊成"军族"→丢"族"→"军"→误判军长）。
+      // 完整"军长"/"军旗"仍由上面精确/子串匹配命中。
       // 师长
       '师': Rank.divisionCommander, '甯傞': Rank.divisionCommander,
       // 旅长
