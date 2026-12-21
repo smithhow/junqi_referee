@@ -18,6 +18,7 @@ import '../services/ocr_processor.dart';
 import '../services/piece_assembler.dart';
 import '../services/piece_locator.dart';
 import '../services/referee_service.dart';
+import '../utils/image_sharpness.dart';
 import '../services/tts_service.dart';
 
 /// 裁判流程执行结果，告知调用方下一步动作。
@@ -106,6 +107,10 @@ class RefereeRunner {
   /// Step0"验证帧"开关。默认关闭以省时：该帧只用于日志/10cm 提示，不拦截
   /// 识别流程，却要多拍一张并跑一次 locate。需要排查时置 true 打开。
   static bool debugVerifyFrame = false;
+
+  /// 清晰度门（拉普拉斯方差）：低于此值判为糊帧，丢弃重拍。
+  /// 实测标定：清晰帧 ~80–88，明显糊帧 ~34，取 50 分界。
+  static const double _sharpnessMin = 50.0;
 
   /// 本轮裁判的调试文件名前缀（每次 [call] 重新生成）。
   String _debugRunId = '';
@@ -335,7 +340,7 @@ class RefereeRunner {
 
       final swCall = Stopwatch()..start();
       debugPrint('LIVE call: photo loop start');
-      for (int photoIdx = 0; photoIdx < 4; photoIdx++) {
+      for (int photoIdx = 0; photoIdx < 6; photoIdx++) {
         if (warEnded) return RefereeRunResult(action: RunnerAction.abort);
 
         if (photoIdx == 0) {
@@ -355,6 +360,17 @@ class RefereeRunner {
         }
 
         if (imagePath == null) continue;
+
+        // 清晰度门：拍完立刻测清晰度；糊帧删除、不保存、直接重拍（直到拍到清晰）。
+        final sharp = await imageSharpness(imagePath);
+        debugPrint('LIVE call: photo$photoIdx sharp=${sharp.toStringAsFixed(1)}');
+        if (sharp < _sharpnessMin) {
+          debugPrint('LIVE call: photo$photoIdx BLURRY -> discard & retake');
+          try {
+            await File(imagePath).delete();
+          } catch (_) {}
+          continue;
+        }
 
         debugPhotos.add(imagePath);
         allDebugPhotos.add(imagePath);

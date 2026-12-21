@@ -703,7 +703,7 @@ class OcrService {
       // 根本用不到；只有"读不出军衔"的帧才会把整条旋转/faceData 兜底梯子跑满
       // (最多 ~16 次 ML Kit)，在慢设备上会拖到 40s+。超预算即停兜底，避免整轮卡死。
       final swOcr = Stopwatch()..start();
-      const ocrBudgetMs = 2000;
+      const ocrBudgetMs = 1500;
       for (final turns in const [0, 1, 3, 2]) {
         final (d, dw, dh) = turns == 0
             ? (data, mw, mh)
@@ -948,6 +948,20 @@ class OcrService {
         merged = _mergeResults(merged, binRes);
         final binRanks = _ranksOf(binRes);
         if (binRanks.length == 1 && binRanks.first == rawRanks.first) {
+          return merged;
+        }
+      } else {
+        // raw 没读出唯一军衔时，binary（高对比黑白化）对阴刻彩底彩字最有救场
+        // 价值，提前于 red/gamma：读出唯一军衔即返回，省掉多半无效的两趟。
+        final binRes = await _extractResults(InputImage.fromBitmap(
+          bitmap: binary,
+          width: rw,
+          height: rh,
+        ));
+        binaryDone = true;
+        merged = _mergeResults(merged, binRes);
+        final binRanks = _ranksOf(binRes);
+        if (binRanks.length == 1) {
           return merged;
         }
       }

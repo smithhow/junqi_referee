@@ -1909,6 +1909,8 @@ class PieceLocator {
     if (trusted) {
       if (poly != null) {
         for (final scale in const [360.0, 560.0]) {
+          // 第一趟已吃掉大半预算时，不再跑第二趟(560)，把余量留给收缩/四边形梯子。
+          if (swPiece.elapsedMilliseconds > pieceBudgetMs / 2) break;
           try {
             collect(await _ocr.processPolygonRegion(
               imagePath,
@@ -1922,6 +1924,7 @@ class PieceLocator {
         }
         if (rawTexts.isEmpty && swPiece.elapsedMilliseconds <= pieceBudgetMs) {
           for (final sh in const [0.0, 0.15, 0.25]) {
+            if (swPiece.elapsedMilliseconds > pieceBudgetMs) break;
             try {
               collect(await _ocr.processImageRegion(
                 imagePath,
